@@ -36,8 +36,8 @@
     }
   },
   "dependencies": {
-    "@ai-sdk/harness": "1.0.190",
-    "@ai-sdk/provider-utils": "5.0.83",
+    "@ai-sdk/harness": "1.0.195",
+    "@ai-sdk/provider-utils": "5.0.85",
     "@earendil-works/pi-coding-agent": "^1.6.0",
     "typebox": "^1.4.7",
     "zod": "^3.25.76 || ^4.1.8"
