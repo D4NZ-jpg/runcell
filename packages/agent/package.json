@@ -54,14 +54,14 @@
   },
   "devDependencies": {
     "@ai-sdk/sandbox-vercel": "1.0.190",
-    "@napi-rs/canvas": "^1.1.1",
-    "@types/node": "^26.6.6",
+    "@napi-rs/canvas": "^1.2.1",
+    "@types/node": "^26.6.11",
     "ai": "7.0.179",
     "del-cli": "^8.0.1",
     "pdfjs-dist": "^6.5.438",
     "tsup": "^9.0.0",
     "typescript": "^6.0.3",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "keywords": [
     "ai",
