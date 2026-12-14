@@ -39,7 +39,7 @@
     "@ai-sdk/harness": "1.0.190",
     "@ai-sdk/provider-utils": "5.0.83",
     "@earendil-works/pi-coding-agent": "^1.6.0",
-    "typebox": "^1.4.7",
+    "typebox": "^1.4.9",
     "zod": "^3.25.76 || ^4.1.8"
   },
   "devDependencies": {
