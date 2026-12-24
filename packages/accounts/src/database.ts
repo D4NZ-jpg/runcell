@@ -96,7 +96,24 @@ export function openDatabase({
   const ensure = () =>
     (ensured ??= (async () => {
       if (!ensureSchema) return;
-      for (const statement of statements(tables)) await run(statement);
+      const client = await pool.connect();
+      try {
+        // `IF NOT EXISTS` is not safe when several processes create the same
+        // table at once, so an advisory lock runs them one at a time.
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          `runcell-accounts-schema:${table}`,
+        ]);
+        for (const statement of statements(tables)) {
+          await client.query(statement);
+        }
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
     })().catch((error: unknown) => {
       ensured = undefined;
       throw error;

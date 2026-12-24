@@ -272,22 +272,22 @@ export function createAccounts(options: AccountsOptions): Accounts {
 
   const lend = (row: AccountRow, provider: AccountProvider) => {
     const key = keyOf(row.id);
-    let refreshToken: string | undefined;
+    let accessToken: string | undefined;
     let writes: Promise<unknown> = Promise.resolve();
     const observed: CredentialStore = {
       withLock: (lockKey, fn) =>
         store.withLock(lockKey, async current => {
-          refreshToken = oauthOf(current, provider.id)?.refresh;
+          accessToken = oauthOf(current, provider.id)?.access;
           const update = await fn(current);
           if (update.next) {
-            refreshToken = oauthOf(update.next, provider.id)?.refresh;
+            accessToken = oauthOf(update.next, provider.id)?.access;
           }
           return update;
         }),
     };
     const settle = async (failure: AccountFailure) => {
       if (failure.kind === 'login_lost') {
-        await loseLogin(row.id, refreshToken);
+        await confirmLogin(row, provider, accessToken);
         return;
       }
       const known = isFuture(row.quotaResetsAt) ? row.quotaResetsAt : null;
@@ -387,6 +387,25 @@ export function createAccounts(options: AccountsOptions): Accounts {
       if (remaining < URGENT_REFRESH_MS) return true;
       const age = Date.now() - (account.refreshedAt?.getTime() ?? 0);
       return remaining < provider.refreshBeforeMs && age > REFRESH_INTERVAL_MS;
+    }
+  };
+
+  /**
+   * A run reported a refused login. Its error text can also come from
+   * elsewhere, such as a tool, so only a refused refresh takes the account
+   * out.
+   */
+  const confirmLogin = async (
+    row: AccountRow,
+    provider: AccountProvider,
+    accessToken: string | undefined,
+  ): Promise<void> => {
+    const seen: { refresh?: string | undefined } = {};
+    try {
+      await currentLogin(row, provider, seen, accessToken);
+    } catch (error) {
+      if (!(error instanceof LoginRejectedError)) throw error;
+      await loseLogin(row.id, seen.refresh);
     }
   };
 

@@ -1,0 +1,186 @@
+# @runcell/accounts
+
+Run [runcell](https://github.com/D4NZ-jpg/runcell) agents on several provider accounts, and manage them from your own admin
+dashboard. The package picks an account for each run, watches quotas, keeps
+logins fresh, and lets a person reconnect an account without database access or
+the encryption secret.
+
+It supports ChatGPT subscriptions through Codex (`openai-codex/...` models).
+
+```bash
+npm install @runcell/accounts
+```
+
+## Set it up
+
+```ts
+// accounts.ts
+import pg from 'pg';
+import { createAccounts } from '@runcell/accounts';
+
+export const accounts = createAccounts({
+  pool: new pg.Pool({ connectionString: process.env.DATABASE_URL }),
+  encryptionKey: process.env.ACCOUNTS_SECRET!,
+  onEvent: async event => {
+    if (event.type === 'account.login_lost') {
+      await notifyTeam(`${event.account.name} needs a new login`);
+    }
+  },
+});
+```
+
+1. Use the accounts in your agents:
+
+   ```ts
+   const agent = createAgent({
+     model: 'openai-codex/gpt-6-sol',
+     credentials: accounts.credentials(),
+   });
+   ```
+
+2. Run the check on a schedule, for example every 15 minutes:
+
+   ```ts
+   const { failures } = await accounts.check();
+   for (const { accountId, error } of failures) log.error(accountId, error);
+   ```
+
+   Run it only where the production `encryptionKey` is set. A check with
+   another key reports every account as `unreadable`.
+
+3. Serve the admin API from one route:
+
+   ```ts
+   // app/api/accounts/route.ts
+   export const { GET, POST } = accounts.handler({
+     authorize: async request => {
+       const user = await getUser(request);
+       return user?.isSuperAdmin ? user.id : null;
+     },
+   });
+   ```
+
+   Anyone who passes `authorize` can replace the logins that production uses.
+   The handler sends no tokens to the browser.
+
+4. Add the panel to your dashboard. See [Components](#components).
+
+## How a run uses an account
+
+Each run uses one account. Accounts with more quota left and fewer runs in the
+process get more of the runs. If the account is out of quota or its login is
+refused, the run moves to another account, unless it already produced text or
+executed a tool.
+
+When no account can serve the run, it fails with `NoAccountAvailableError`,
+which has `nextResetAt`. The error extends `CredentialError`, so you can add a
+paid API key as a fallback:
+
+```ts
+credentials: [accounts.credentials(), { type: 'env' }];
+```
+
+## Status
+
+| Status       | Meaning                                     | What to do                 |
+| ------------ | ------------------------------------------- | -------------------------- |
+| `ready`      | Runs can use the account.                   |                            |
+| `paused`     | The provider asked to slow down.            | Wait. It lasts minutes.    |
+| `exhausted`  | The quota is used up.                       | Wait for the reset.        |
+| `login_lost` | The provider refuses the login.             | Reconnect the account.     |
+| `unreadable` | The last check could not decrypt the login. | Fix the key, or reconnect. |
+| `disabled`   | Someone took the account out.               | Enable it.                 |
+
+An encryption key that is wrong in one process never takes the account from
+the others. That process skips the account for five minutes.
+
+## Events
+
+| Event                                                                         | When                                         |
+| ----------------------------------------------------------------------------- | -------------------------------------------- |
+| `account.quota_low`                                                           | The account used 90 % of its quota.          |
+| `account.exhausted`, `account.login_lost`, `account.unreadable`               | The account stopped working.                 |
+| `account.recovered`                                                           | It works again.                              |
+| `pool.empty`, `pool.recovered`                                                | No account can serve runs, or one can again. |
+| `account.added`, `account.reconnected`, `account.enabled`, `account.disabled` | Someone changed it. Has `actor`.             |
+
+State changes are sent once across all processes. If `onEvent` rejects, the
+next check sends the event again. Keep an audit log by storing the events that
+have an `actor`.
+
+No event can tell you that the check itself stopped. Alert on your scheduler,
+or on `pool.lastCheckedAt` from `accounts.list()`.
+
+## Components
+
+The package has two React hooks and no UI dependencies. React is an optional
+peer dependency.
+
+```tsx
+const { accounts, pool, status, isStale, refresh, actions } = useAccounts({
+  endpoint: '/api/accounts',
+});
+const { state, start, cancel } = useConnectAccount({
+  endpoint: '/api/accounts',
+});
+```
+
+For a ready-made panel, copy the components into your project and change them
+as you like:
+
+```bash
+cp -r node_modules/@runcell/accounts/components src/components/accounts
+```
+
+```tsx
+import { AccountsPanel } from '@/components/accounts/AccountsPanel';
+
+export default function AccountsPage() {
+  return <AccountsPanel endpoint="/api/accounts" />;
+}
+```
+
+| Component              | What it shows                                                   |
+| ---------------------- | --------------------------------------------------------------- |
+| `AccountsPanel`        | Everything, with loading, empty, and error states.              |
+| `PoolSummary`          | Usable accounts, the next reset, and the age of the last check. |
+| `AccountRow`           | One account.                                                    |
+| `AccountStatusBadge`   | The status as text.                                             |
+| `QuotaMeter`           | Quota used, and when it resets.                                 |
+| `AccountActions`       | Reconnect, disable, and enable.                                 |
+| `ConnectAccountDialog` | The device code and the result of the login.                    |
+| `DisableAccountDialog` | A confirmation that asks for the reason.                        |
+
+They use plain HTML elements and one CSS file, `accounts.css`. Set its
+`--rc-*` variables to match your design, or replace the elements with your
+own. In a framework with server components, add `'use client'` to
+`AccountsPanel.tsx`. Copied files do not change when you update the package.
+
+## Options
+
+| Option             | Default               | Description                                                      |
+| ------------------ | --------------------- | ---------------------------------------------------------------- |
+| `pool`             | required              | A `pg.Pool` or compatible pool. One connection is enough.        |
+| `encryptionKey`    | required              | Encrypts the stored logins.                                      |
+| `onEvent`          |                       | Receives every [event](#events).                                 |
+| `providers`        | `[codexAccounts()]`   | Implement `AccountProvider` to add another provider.             |
+| `table`            | `runcell_accounts`    | Table of the accounts. `<table>_state` is created too.           |
+| `credentialsTable` | `runcell_credentials` | Table of the encrypted logins.                                   |
+| `ensureSchema`     | `true`                | Create the tables on first use. Or run `accountsSql()` yourself. |
+| `lockTimeoutMs`    | `30000`               | Longest wait for another process that refreshes the same login.  |
+
+## Before you use it
+
+- **Provider terms apply.** Terms for subscriptions differ and change, and API
+  keys are the supported path for deployed and commercial work. Read the terms
+  of your provider before you share subscriptions between users or runs.
+- **Use each account in one environment only.** Two databases that refresh the
+  same login log each other out. The same goes for a login that is also used by
+  a CLI: sign in through the panel instead of copying `auth.json`.
+- **Device login must be on.** For ChatGPT, turn on device code login in the
+  security settings, or in the workspace permissions for a business account.
+- **Request limits are separate.** The package does not limit concurrent
+  requests for each account. See [Concurrency limits](https://runcell.run/concurrency).
+- **Two logouts remain possible.** A process can stop between a refresh and its
+  save, and two processes can refresh the same login while the database is
+  down. The early refresh makes both rare.

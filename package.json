@@ -11,7 +11,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w @local/harness-pi-raw && npm run build -w runcell && npm run build -w @runcell/postgres-credentials && npm run build -w @runcell/postgres-concurrency",
+    "build": "npm run build -w @local/harness-pi-raw && npm run build -w runcell && npm run build -w @runcell/postgres-credentials && npm run build -w @runcell/postgres-concurrency && npm run build -w @runcell/accounts",
     "typecheck": "npm run typecheck --workspaces --if-present && node node_modules/@typescript/native/bin/tsc -p examples/tsconfig.json --noEmit",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",

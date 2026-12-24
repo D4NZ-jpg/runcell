@@ -1,0 +1,139 @@
+.rc-accounts,
+.rc-dialog,
+.rc-note {
+  --rc-border: color-mix(in srgb, currentColor 18%, transparent);
+  --rc-muted: color-mix(in srgb, currentColor 65%, transparent);
+  --rc-radius: 8px;
+  --rc-ok: #16803c;
+  --rc-warn: #a15c00;
+  --rc-bad: #c0262d;
+  font: inherit;
+}
+
+.rc-header,
+.rc-summary,
+.rc-actions,
+.rc-quota {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.rc-header {
+  justify-content: space-between;
+  margin-block-end: 1rem;
+}
+
+.rc-summary span,
+.rc-name span,
+.rc-detail,
+.rc-quota time {
+  color: var(--rc-muted);
+  font-size: 0.875em;
+}
+
+.rc-summary .rc-overdue,
+.rc-warning {
+  color: var(--rc-warn);
+}
+
+.rc-list {
+  display: grid;
+  grid-template-columns: minmax(8rem, 1fr) auto minmax(14rem, 2fr) auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--rc-border);
+  border-radius: var(--rc-radius);
+}
+
+.rc-row {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  padding: 0.75rem 1rem;
+}
+
+.rc-row + .rc-row {
+  border-block-start: 1px solid var(--rc-border);
+}
+
+.rc-name {
+  display: flex;
+  flex-direction: column;
+  overflow-wrap: anywhere;
+}
+
+.rc-badge {
+  color: var(--rc-muted);
+}
+
+.rc-badge[data-status='ready'] {
+  color: var(--rc-ok);
+}
+
+.rc-badge:is([data-status='paused'], [data-status='exhausted']) {
+  color: var(--rc-warn);
+}
+
+.rc-badge:is([data-status='login_lost'], [data-status='unreadable']) {
+  color: var(--rc-bad);
+}
+
+.rc-quota {
+  font-variant-numeric: tabular-nums;
+}
+
+.rc-quota progress {
+  flex: 1 1 6rem;
+  max-width: 12rem;
+  accent-color: var(--rc-ok);
+}
+
+.rc-quota[data-low] progress {
+  accent-color: var(--rc-warn);
+}
+
+.rc-actions button[data-primary],
+.rc-dialog button[data-primary] {
+  font-weight: 600;
+}
+
+.rc-dialog {
+  width: min(26rem, calc(100vw - 2rem));
+  border: 1px solid var(--rc-border);
+  border-radius: var(--rc-radius);
+  padding: 1.25rem;
+}
+
+.rc-dialog h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1.125em;
+}
+
+.rc-dialog label {
+  display: grid;
+  gap: 0.25rem;
+  margin-block: 0.75rem;
+}
+
+.rc-code {
+  display: block;
+  margin-block: 0.75rem;
+  font-size: 1.75em;
+  letter-spacing: 0.1em;
+  user-select: all;
+}
+
+@media (max-width: 48rem) {
+  .rc-list {
+    grid-template-columns: 1fr auto;
+  }
+
+  .rc-row > :nth-child(n + 3) {
+    grid-column: 1 / -1;
+  }
+}

@@ -21,6 +21,8 @@
   no credential an agent can generate.
 - Production with shared refreshable credentials:
   `credentials: { type: 'shared' }` with `@runcell/postgres-credentials`.
+- Several subscription accounts with quota checks and an admin API:
+  `@runcell/accounts`. Docs: https://runcell.run/accounts
 - Fallback: pass an array (`credentials: [sourceA, sourceB]`) to try
   sources in order. The run moves to the next source only on a credential
   error before any tool runs. `onCredentialFallback` reports each move.

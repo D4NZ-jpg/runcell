@@ -10,30 +10,38 @@ import {
   type QuotaReading,
 } from './provider.js';
 
+/** Starting PGlite is slow, so the tests of a file share one database. */
+const sql = new PGlite();
+let setups = 0;
+
 /** A pool with one connection, so a nested checkout deadlocks the test. */
-export function createPool(): { pool: PostgresPool; sql: PGlite } {
-  const sql = new PGlite();
+function createPool(): PostgresPool {
   let tail: Promise<void> = Promise.resolve();
   return {
-    sql,
-    pool: {
-      async connect() {
-        const previous = tail;
-        let release: () => void = () => undefined;
-        tail = new Promise(resolve => (release = resolve));
-        await previous;
-        return {
-          query: async (text, params) => ({
-            rows: (
-              await sql.query<Record<string, unknown>>(text, [
-                ...(params ?? []),
-              ])
-            ).rows,
-          }),
-          release,
-        };
-      },
+    async connect() {
+      const previous = tail;
+      let release: () => void = () => undefined;
+      tail = new Promise(resolve => (release = resolve));
+      await previous;
+      return {
+        query: async (text, params) => ({
+          rows: (
+            await sql.query<Record<string, unknown>>(text, [...(params ?? [])])
+          ).rows,
+        }),
+        release,
+      };
     },
+  };
+}
+
+/** A pool and tables that no other test uses. */
+export function createDatabase() {
+  setups += 1;
+  return {
+    pool: createPool(),
+    table: `accounts_${setups}`,
+    credentialsTable: `credentials_${setups}`,
   };
 }
 
@@ -123,11 +131,11 @@ export function createProvider(id = 'fake') {
 }
 
 export function setup(options: Partial<AccountsOptions> = {}) {
-  const { pool, sql } = createPool();
+  const database = createDatabase();
   const fake = createProvider();
   const events: AccountsEvent[] = [];
   const base: AccountsOptions = {
-    pool,
+    ...database,
     encryptionKey: 'secret',
     providers: [fake.provider],
     onEvent: event => {
@@ -143,6 +151,7 @@ export function setup(options: Partial<AccountsOptions> = {}) {
     events,
     fake,
     sql,
+    tables: database,
     /** Another process on the same database. */
     another: (overrides: Partial<AccountsOptions> = {}) =>
       createAccounts({ ...base, ...overrides }),

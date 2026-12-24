@@ -4,6 +4,15 @@ All notable changes to `runcell` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- Credential source `{ type: 'pool' }`. A `CredentialPool` lends one login to
+  each run, sees provider responses, and can move the run to another login
+  before it has produced text or executed a tool. `@runcell/accounts` provides
+  one.
+
 ## 1.15.0 - 2026-11-21
 
 ### Added

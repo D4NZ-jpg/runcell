@@ -19,7 +19,7 @@ const request = (triedKeys: string[] = []) => ({
 
 describe('device login', () => {
   it('adds an account without exposing or storing its tokens in clear', async () => {
-    const { accounts, add, eventTypes, sql } = setup();
+    const { accounts, add, eventTypes, sql, tables } = setup();
     const account = await add('a');
 
     expect(account).toMatchObject({
@@ -29,7 +29,9 @@ describe('device login', () => {
       status: 'ready',
     });
     expect(eventTypes()).toEqual(['account.added']);
-    const { rows } = await sql.query('SELECT * FROM runcell_credentials');
+    const { rows } = await sql.query(
+      `SELECT * FROM ${tables.credentialsTable}`,
+    );
     expect(JSON.stringify(rows)).not.toMatch(/access-|refresh-|secret-device/);
     expect(JSON.stringify(await accounts.list())).not.toMatch(
       /access-|refresh-/,
@@ -150,12 +152,12 @@ describe('device login', () => {
 
 describe('check', () => {
   it('refreshes a login long before it expires, and only once', async () => {
-    const { accounts, add, fake, sql } = setup();
+    const { accounts, add, fake, sql, tables } = setup();
     await add('a', 24 * HOUR);
     expect(fake.calls.refresh).toBe(0); // The login is new.
 
     await sql.query(
-      `UPDATE runcell_accounts SET refreshed_at = now() - interval '2 days'`,
+      `UPDATE ${tables.table} SET refreshed_at = now() - interval '2 days'`,
     );
     await accounts.check();
     await accounts.check();
@@ -300,9 +302,21 @@ describe('credentials', () => {
     expect((error as NoAccountAvailableError).nextResetAt).not.toBeNull();
   });
 
-  it('marks a refused login as lost', async () => {
+  it('keeps an account when a run error only looks like a lost login', async () => {
     const { accounts, add, statuses } = setup();
     await add('a');
+    const lease = await poolOf(accounts).acquire(request());
+    await lease.store.withLock(lease.key, () =>
+      Promise.resolve({ result: undefined }),
+    );
+    await lease.release({ error: new Error('refused by another API') });
+    await expect(statuses()).resolves.toEqual({ a: 'ready' });
+  });
+
+  it('marks a refused login as lost', async () => {
+    const { accounts, add, fake, statuses } = setup();
+    await add('a');
+    fake.revoke('a');
     const lease = await poolOf(accounts).acquire(request());
     await lease.store.withLock(lease.key, () =>
       Promise.resolve({ result: undefined }),
