@@ -4,8 +4,9 @@ import {
   randomBytes,
   scrypt as scryptCallback,
 } from 'node:crypto';
-import { promisify } from 'node:util';
-import type { AuthBlob, CredentialStore } from 'runcell';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { isDeepStrictEqual, promisify } from 'node:util';
+import { CredentialError, type AuthBlob, type CredentialStore } from 'runcell';
 
 const scrypt = promisify(scryptCallback) as (
   password: string,
@@ -65,20 +66,58 @@ export interface PostgresCredentialStoreOptions {
    * derived from this secret (scrypt, random salt per write). Existing
    * plaintext rows stay readable and are encrypted on their next write.
    * Reading an encrypted row without the secret — or with the wrong one —
-   * fails with a clear error. Losing the secret means losing the stored
-   * credentials; there is no recovery path.
+   * throws {@link CredentialDecryptError}. Losing the secret means losing the
+   * stored credentials: log in again and save the new login with
+   * {@link PostgresCredentialStore.replace}.
    */
   encryptionKey?: string;
 
   /**
    * When the database is unreachable, serve the last blob this process
    * successfully read or wrote for the key, so agents keep running through
-   * a store outage. Updates made during the outage stay in-process and are
-   * never written back (the next healthy call re-reads the database as the
-   * source of truth and refreshes tokens again if needed). Defaults to
-   * `true`.
+   * a store outage. An update made during the outage stays in this process
+   * until the next healthy call, which saves it if the stored row has not
+   * changed in the meantime. Defaults to `true`.
    */
   cacheFallback?: boolean;
+}
+
+export interface ReplaceCredentialsOptions {
+  /**
+   * Also replace a row that this store cannot decrypt, for example one saved
+   * with another `encryptionKey`. Every process that still uses the other key
+   * loses access to the row. Defaults to `false`.
+   */
+  overwriteUnreadable?: boolean;
+}
+
+/** The store returned by {@link createPostgresCredentialStore}. */
+export interface PostgresCredentialStore extends CredentialStore {
+  /**
+   * Replace every credential stored under `key`, for example after a new
+   * login. Waits for a refresh in progress, so neither write is lost midway.
+   *
+   * @throws {CredentialDecryptError} when the current row cannot be decrypted
+   * and `overwriteUnreadable` is not set.
+   */
+  replace(
+    key: string,
+    blob: AuthBlob,
+    options?: ReplaceCredentialsOptions,
+  ): Promise<void>;
+}
+
+/**
+ * The stored credentials cannot be decrypted with this store's
+ * `encryptionKey`. The login itself may still be valid: another process with
+ * the right key can use it. Extends runcell's `CredentialError`, so a
+ * credentials chain moves on to its next source.
+ */
+export class CredentialDecryptError extends CredentialError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'CredentialDecryptError';
+  }
 }
 
 /**
@@ -105,10 +144,14 @@ export function postgresCredentialStoreSql(
  * so a token refresh in one deployment can never clobber a rotation
  * committed by another: whoever wins the lock sees the loser's committed
  * blob before deciding to refresh.
+ *
+ * Failed saves: a refresh consumes the old refresh token, so a rotated blob
+ * that fails to save is kept in memory and saved again as long as the row
+ * still holds the blob it replaces. The callback never runs twice.
  */
 export function createPostgresCredentialStore(
   options: PostgresCredentialStoreOptions,
-): CredentialStore {
+): PostgresCredentialStore {
   const {
     pool,
     table = 'runcell_credentials',
@@ -121,7 +164,11 @@ export function createPostgresCredentialStore(
   const quotedTable = quoteIdentifier(table);
   const cipher =
     encryptionKey !== undefined ? createBlobCipher(encryptionKey) : undefined;
-  const cache = new Map<string, AuthBlob | undefined>();
+  /** Last known row value and blob per key. */
+  const cache = new Map<string, Snapshot>();
+  /** Rotated blobs that are not confirmed in the database yet. */
+  const unsaved = new Map<string, Snapshot>();
+  const offlineQueues = new Map<string, Promise<unknown>>();
   let ensured: Promise<void> | undefined;
 
   const ensure = async (): Promise<void> => {
@@ -142,47 +189,23 @@ export function createPostgresCredentialStore(
     return ensured;
   };
 
-  const locked = async <T>(
-    key: string,
-    fn: (
-      current: AuthBlob | undefined,
-    ) => Promise<{ result: T; next?: AuthBlob }>,
+  const transaction = async <T>(
+    timeoutMs: number,
+    body: (client: PostgresClient) => Promise<T>,
   ): Promise<T> => {
     await ensure();
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      if (lockTimeoutMs > 0) {
+      if (timeoutMs > 0) {
         // `SET LOCAL` cannot take a parameter; the value is a validated
         // integer.
         await client.query(
-          `SET LOCAL lock_timeout = '${Math.floor(lockTimeoutMs)}ms'`,
+          `SET LOCAL lock_timeout = '${Math.floor(timeoutMs)}ms'`,
         );
       }
-      // Ensure the row exists so FOR UPDATE has something to lock. A
-      // concurrent first insert for the same key serializes here as well.
-      await client.query(
-        `INSERT INTO ${quotedTable} (key) VALUES ($1) ON CONFLICT (key) DO NOTHING`,
-        [key],
-      );
-      const selected = await client.query(
-        `SELECT blob FROM ${quotedTable} WHERE key = $1 FOR UPDATE`,
-        [key],
-      );
-      const stored = selected.rows[0]?.blob ?? undefined;
-      const current = await readStoredBlob(stored, cipher);
-
-      const { result, next } = await fn(current);
-
-      if (next !== undefined) {
-        const payload = cipher ? await cipher.encrypt(next) : next;
-        await client.query(
-          `UPDATE ${quotedTable} SET blob = $2::jsonb, updated_at = now() WHERE key = $1`,
-          [key, JSON.stringify(payload)],
-        );
-      }
+      const result = await body(client);
       await client.query('COMMIT');
-      cache.set(key, next ?? current);
       return result;
     } catch (err) {
       await client.query('ROLLBACK').catch(() => undefined);
@@ -192,25 +215,178 @@ export function createPostgresCredentialStore(
     }
   };
 
-  return {
-    async withLock(key, fn) {
-      try {
-        return await locked(key, fn);
-      } catch (err) {
-        if (cacheFallback && isUnavailableError(err) && cache.has(key)) {
-          const { result, next } = await fn(cache.get(key));
-          if (next !== undefined) {
-            // Keep the rotation visible to this process so subsequent turns
-            // use the fresh token, but never persist state produced without
-            // the lock: the database stays the source of truth.
-            cache.set(key, next);
-          }
-          return result;
+  const lockRow = async (
+    client: PostgresClient,
+    key: string,
+  ): Promise<unknown> => {
+    // Ensure the row exists so FOR UPDATE has something to lock. A
+    // concurrent first insert for the same key serializes here as well.
+    await client.query(
+      `INSERT INTO ${quotedTable} (key) VALUES ($1) ON CONFLICT (key) DO NOTHING`,
+      [key],
+    );
+    const selected = await client.query(
+      `SELECT blob FROM ${quotedTable} WHERE key = $1 FOR UPDATE`,
+      [key],
+    );
+    return selected.rows[0]?.blob ?? null;
+  };
+
+  /** Write the locked row and return the value it now holds. */
+  const writeRow = async (
+    client: PostgresClient,
+    key: string,
+    blob: AuthBlob,
+  ): Promise<unknown> => {
+    const json = JSON.stringify(cipher ? await cipher.encrypt(blob) : blob);
+    await client.query(
+      `UPDATE ${quotedTable} SET blob = $2::jsonb, updated_at = now() WHERE key = $1`,
+      [key, json],
+    );
+    return JSON.parse(json);
+  };
+
+  const locked = async <T>(
+    key: string,
+    fn: CredentialUpdate<T>,
+    timeoutMs = lockTimeoutMs,
+  ): Promise<T> => {
+    const { result, snapshot, saved } = await transaction(
+      timeoutMs,
+      async client => {
+        const stored = await lockRow(client, key);
+        let pending = unsaved.get(key);
+        if (pending && !isDeepStrictEqual(pending.stored, stored)) {
+          // The save did land, or another writer replaced the row since.
+          unsaved.delete(key);
+          pending = undefined;
         }
-        throw err;
+        const current = pending
+          ? pending.blob
+          : await readStoredBlob(stored, cipher);
+
+        const { result, next } = await fn(current);
+        if (next !== undefined) {
+          pending = { stored, blob: next };
+          unsaved.set(key, pending);
+          cache.set(key, pending);
+        }
+        return {
+          result,
+          snapshot: pending?.blob
+            ? {
+                stored: await writeRow(client, key, pending.blob),
+                blob: pending.blob,
+              }
+            : { stored, blob: current },
+          saved: pending,
+        };
+      },
+    );
+    if (unsaved.get(key) === saved) unsaved.delete(key);
+    cache.set(key, snapshot);
+    return result;
+  };
+
+  /** Retry a failed save. Returns whether nothing is left to save. */
+  const saveUnsaved = async (key: string): Promise<boolean> => {
+    for (const delayMs of SAVE_RETRY_DELAYS_MS) {
+      if (!unsaved.has(key)) return true;
+      await sleep(delayMs);
+      await locked(
+        key,
+        () => Promise.resolve({ result: undefined }),
+        SAVE_LOCK_TIMEOUT_MS,
+      ).catch(() => undefined);
+    }
+    return !unsaved.has(key);
+  };
+
+  /**
+   * Run `fn` on the cached blob. Calls for a key run one at a time, so two
+   * runs in this process never refresh with the same token.
+   */
+  const offline = <T>(key: string, fn: CredentialUpdate<T>): Promise<T> => {
+    const call = (offlineQueues.get(key) ?? Promise.resolve()).then(
+      async () => {
+        const cached = cache.get(key);
+        const { result, next } = await fn(cached?.blob);
+        if (next !== undefined) {
+          const rotated = { stored: cached?.stored ?? null, blob: next };
+          unsaved.set(key, rotated);
+          cache.set(key, rotated);
+        }
+        return result;
+      },
+    );
+    const tail = call
+      .catch(() => undefined)
+      .then(() => {
+        if (offlineQueues.get(key) === tail) offlineQueues.delete(key);
+      });
+    offlineQueues.set(key, tail);
+    return call;
+  };
+
+  return {
+    async withLock<T>(key: string, fn: CredentialUpdate<T>): Promise<T> {
+      await offlineQueues.get(key);
+      const call: { started: boolean; finished?: { result: T } } = {
+        started: false,
+      };
+      try {
+        return await locked(key, async current => {
+          call.started = true;
+          const update = await fn(current);
+          call.finished = update;
+          return update;
+        });
+      } catch (err) {
+        const outage = cacheFallback && isUnavailableError(err);
+        if (call.finished !== undefined) {
+          // Only the save or the commit failed.
+          if ((await saveUnsaved(key)) || outage) return call.finished.result;
+          throw err;
+        }
+        if (call.started || !outage || !cache.has(key)) throw err;
+        return offline(key, fn);
       }
     },
+
+    async replace(key, blob, { overwriteUnreadable = false } = {}) {
+      const stored = await transaction(lockTimeoutMs, async client => {
+        const current = await lockRow(client, key);
+        try {
+          await readStoredBlob(current, cipher);
+        } catch (err) {
+          const replaceable =
+            overwriteUnreadable &&
+            cipher !== undefined &&
+            err instanceof CredentialDecryptError;
+          if (!replaceable) throw err;
+        }
+        return writeRow(client, key, blob);
+      });
+      cache.set(key, { stored, blob });
+    },
   };
+}
+
+/** Waits before each attempt to save a rotated blob again. */
+const SAVE_RETRY_DELAYS_MS = [0, 250, 1000];
+const SAVE_LOCK_TIMEOUT_MS = 5000;
+
+type CredentialUpdate<T> = (
+  current: AuthBlob | undefined,
+) => Promise<{ result: T; next?: AuthBlob }>;
+
+/**
+ * A blob and the row value it belongs to. For an unsaved blob, `stored` is
+ * the row value it replaces.
+ */
+interface Snapshot {
+  stored: unknown;
+  blob: AuthBlob | undefined;
 }
 
 /** Marker property of an encrypted blob envelope. */
@@ -289,10 +465,11 @@ function createBlobCipher(secret: string): BlobCipher {
           decipher.final(),
         ]).toString('utf8');
         return JSON.parse(plain) as AuthBlob;
-      } catch {
-        throw new Error(
+      } catch (cause) {
+        throw new CredentialDecryptError(
           'Failed to decrypt the stored credential blob: wrong ' +
             '"encryptionKey" or corrupted data.',
+          { cause },
         );
       }
     },
@@ -313,7 +490,7 @@ async function readStoredBlob(
   }
   if (isEncryptedEnvelope(stored)) {
     if (cipher === undefined) {
-      throw new Error(
+      throw new CredentialDecryptError(
         'The stored credential blob is encrypted; pass "encryptionKey" to ' +
           'createPostgresCredentialStore.',
       );
@@ -324,7 +501,8 @@ async function readStoredBlob(
 }
 
 /** Postgres error classes 08 (connection exception) and 57 (operator
- * intervention, e.g. shutdown), plus common socket-level errno codes. */
+ * intervention, e.g. shutdown), plus common socket-level errno codes and the
+ * connection errors of postgres.js. */
 const UNAVAILABLE_CODES = new Set([
   'ECONNREFUSED',
   'ECONNRESET',
@@ -332,6 +510,10 @@ const UNAVAILABLE_CODES = new Set([
   'ENOTFOUND',
   'EAI_AGAIN',
   'EPIPE',
+  'CONNECTION_CLOSED',
+  'CONNECTION_DESTROYED',
+  'CONNECTION_ENDED',
+  'CONNECT_TIMEOUT',
   '57P01',
   '57P02',
   '57P03',

@@ -36,9 +36,37 @@ rotated token is never overwritten with a stale one.
 
 When the database is unreachable, the store serves the last blob this process
 successfully read or wrote (per key), so agents keep running through an
-outage. Updates made during the outage stay in-process and are never written
-back; the next healthy call re-reads the database as the source of truth.
-Disable with `cacheFallback: false`.
+outage. Disable with `cacheFallback: false`.
+
+A refresh consumes the old refresh token, so a rotated blob must not get
+lost. If the save fails, or if the refresh happened during an outage, the
+store keeps the rotated blob in memory and saves it on a later attempt. It
+does so only while the row still holds the blob that the rotation replaces,
+so it never overwrites a newer login. The callback runs at most once per
+call.
+
+A login can still be lost, or a refresh can still fail, in these cases:
+
+- The process stops after the refresh and before the save.
+- Two processes refresh the same login during an outage.
+- After a failed save, another process locks the row before the retry. It then
+  sends the consumed token once, and its refresh fails. The retry still saves
+  the rotated blob, but a provider may revoke a login when it sees a consumed
+  token.
+
+## Replacing a login
+
+`replace` stores a new login under a key. It waits for a refresh in progress:
+
+```ts
+await store.replace('prod-agent-default', { 'openai-codex': credential });
+```
+
+The new blob replaces every provider under the key. If the current row cannot
+be decrypted, `replace` throws `CredentialDecryptError`. Pass
+`{ overwriteUnreadable: true }` to replace it anyway, for example after the
+encryption secret was lost. Every process that still uses the other secret
+then loses access to the row.
 
 ## Options
 
@@ -79,11 +107,16 @@ Blobs are encrypted with AES-256-GCM using a key derived from the secret via
 scrypt, with a random salt and IV per write. The `jsonb` column then holds an
 opaque envelope instead of token material. Pre-encryption plaintext rows stay
 readable and are encrypted on their next write, so the option can be
-introduced on an existing table. Reading an encrypted row without the secret,
-or with the wrong one, fails with a clear error.
+introduced on an existing table.
 
-Losing the secret means losing the stored credentials. There is no recovery
-path. Rotating the secret is not built in: read each blob with the old store
+Reading an encrypted row without the secret, or with the wrong one, throws
+`CredentialDecryptError`. It extends runcell's `CredentialError`, so a
+[fallback chain](https://runcell.run/credentials#fallback-chain) moves on to
+its next source. The login itself may still be valid for processes that have
+the right secret.
+
+Losing the secret means losing the stored credentials. Log in again and save
+the new login with `replace`. Rotating the secret is not built in: read each blob with the old store
 and write it back through a store created with the new secret.
 
 ## Connection poolers

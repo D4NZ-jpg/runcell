@@ -222,6 +222,8 @@ const store = createPostgresCredentialStore({
 It serializes concurrent refreshes across deployments on a Postgres row lock,
 so a rotated token is never clobbered. When the database is unreachable, it
 serves the last blob that the process read (`cacheFallback`, on by default).
+If a rotated token fails to save, the store keeps it and saves it later. To
+store a new login, call `store.replace(key, blob)`.
 For all options (`table`, `ensureTable`, `lockTimeoutMs`, `cacheFallback`,
 `encryptionKey`) and the manual migration SQL, see the
 [package README](https://www.npmjs.com/package/@runcell/postgres-credentials).
