@@ -1,0 +1,307 @@
+import {
+  postgresCredentialStoreSql,
+  type PostgresPool,
+} from '@runcell/postgres-credentials';
+
+export interface AccountRow {
+  id: string;
+  provider: string;
+  name: string;
+  /** Hash of the provider account id. */
+  identity: string;
+  plan: string | null;
+  quotaUsedPercent: number | null;
+  quotaResetsAt: Date | null;
+  exhaustedUntil: Date | null;
+  pausedUntil: Date | null;
+  loginLostAt: Date | null;
+  /** Changes with every reconnect. */
+  loginVersion: number;
+  unreadableAt: Date | null;
+  disabledAt: Date | null;
+  disabledReason: string | null;
+  refreshedAt: Date | null;
+  checkedAt: Date | null;
+}
+
+export interface TableOptions {
+  table?: string | undefined;
+  credentialsTable?: string | undefined;
+}
+
+function statements({
+  table = 'runcell_accounts',
+  credentialsTable,
+}: TableOptions): string[] {
+  return [
+    postgresCredentialStoreSql(credentialsTable),
+    `CREATE TABLE IF NOT EXISTS ${quote(table)} (
+  id text PRIMARY KEY,
+  provider text NOT NULL,
+  name text NOT NULL,
+  identity text NOT NULL,
+  plan text,
+  quota_used_percent double precision,
+  quota_resets_at timestamptz,
+  exhausted_until timestamptz,
+  paused_until timestamptz,
+  login_lost_at timestamptz,
+  login_version integer NOT NULL DEFAULT 1,
+  unreadable_at timestamptz,
+  disabled_at timestamptz,
+  disabled_reason text,
+  announced text NOT NULL DEFAULT 'ready',
+  refreshed_at timestamptz,
+  checked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (provider, identity)
+)`,
+    `CREATE TABLE IF NOT EXISTS ${quote(`${table}_state`)} (
+  key text PRIMARY KEY,
+  at timestamptz NOT NULL DEFAULT now()
+)`,
+  ];
+}
+
+/** The table definitions, for a migration when `ensureSchema` is `false`. */
+export function accountsSql(options: TableOptions = {}): string {
+  return statements(options)
+    .map(statement => `${statement};\n`)
+    .join('\n');
+}
+
+export function openDatabase({
+  pool,
+  ensureSchema,
+  ...tables
+}: TableOptions & { pool: PostgresPool; ensureSchema: boolean }) {
+  const { table = 'runcell_accounts', credentialsTable } = tables;
+  const accounts = quote(table);
+  const state = quote(`${table}_state`);
+  const credentials = quote(credentialsTable ?? 'runcell_credentials');
+  let ensured: Promise<void> | undefined;
+
+  const run = async (
+    sql: string,
+    params: readonly (string | number | null)[] = [],
+  ) => {
+    const client = await pool.connect();
+    try {
+      return (await client.query(sql, params)).rows;
+    } finally {
+      client.release();
+    }
+  };
+
+  const ensure = () =>
+    (ensured ??= (async () => {
+      if (!ensureSchema) return;
+      for (const statement of statements(tables)) await run(statement);
+    })().catch((error: unknown) => {
+      ensured = undefined;
+      throw error;
+    }));
+
+  const query: typeof run = async (sql, params) => {
+    await ensure();
+    return run(sql, params);
+  };
+
+  /** Update one account. Returns whether a row changed. */
+  const update = async (
+    id: string,
+    set: string,
+    params: readonly (string | number | null)[] = [],
+    where = 'true',
+  ) => {
+    const rows = await query(
+      `UPDATE ${accounts} SET ${set} WHERE id = $1 AND ${where} RETURNING id`,
+      [id, ...params],
+    );
+    return rows.length > 0;
+  };
+
+  return {
+    async accounts(id?: string): Promise<AccountRow[]> {
+      const rows = await query(
+        `SELECT * FROM ${accounts}
+         ${id === undefined ? '' : 'WHERE id = $1'} ORDER BY name, id`,
+        id === undefined ? [] : [id],
+      );
+      return rows.map(toRow);
+    },
+
+    async addAccount(account: {
+      id: string;
+      provider: string;
+      name: string;
+      identity: string;
+      plan: string | null;
+    }): Promise<boolean> {
+      const rows = await query(
+        `INSERT INTO ${accounts}
+           (id, provider, name, identity, plan, refreshed_at)
+         VALUES ($1, $2, $3, $4, $5::text, now())
+         ON CONFLICT (provider, identity) DO NOTHING RETURNING id`,
+        [
+          account.id,
+          account.provider,
+          account.name,
+          account.identity,
+          account.plan,
+        ],
+      );
+      return rows.length > 0;
+    },
+
+    setQuota: (
+      id: string,
+      quota: {
+        usedPercent: number;
+        resetsAt: Date | null;
+        exhaustedUntil: Date | null;
+        plan?: string;
+      },
+    ) =>
+      update(
+        id,
+        `quota_used_percent = $2::float8, quota_resets_at = $3::timestamptz,
+         exhausted_until = $4::timestamptz, plan = coalesce($5::text, plan)`,
+        [
+          quota.usedPercent,
+          quota.resetsAt?.toISOString() ?? null,
+          quota.exhaustedUntil?.toISOString() ?? null,
+          quota.plan ?? null,
+        ],
+      ),
+
+    setPaused: (id: string, until: Date) =>
+      update(id, 'paused_until = $2::timestamptz', [until.toISOString()]),
+
+    setLoginLost: (id: string, loginVersion: number) =>
+      update(
+        id,
+        'login_lost_at = now()',
+        [loginVersion],
+        'login_version = $2::int AND login_lost_at IS NULL',
+      ),
+
+    setReconnected: (id: string, plan: string | null) =>
+      update(
+        id,
+        `login_lost_at = NULL, unreadable_at = NULL, refreshed_at = now(),
+         login_version = login_version + 1, plan = coalesce($2::text, plan)`,
+        [plan],
+      ),
+
+    setRefreshed: (id: string) => update(id, 'refreshed_at = now()'),
+
+    setUnreadable: (id: string) =>
+      update(id, 'unreadable_at = coalesce(unreadable_at, now())'),
+
+    /** The login was readable and the provider accepted it. */
+    setChecked: (id: string) =>
+      update(id, 'checked_at = now(), unreadable_at = NULL'),
+
+    /** Disable with a reason, or enable with `null`. */
+    setDisabled: (id: string, reason: string | null) =>
+      reason === null
+        ? update(
+            id,
+            'disabled_at = NULL, disabled_reason = NULL',
+            [],
+            'disabled_at IS NOT NULL',
+          )
+        : update(
+            id,
+            'disabled_at = now(), disabled_reason = $2',
+            [reason],
+            'disabled_at IS NULL',
+          ),
+
+    /** Returns the previous state when this call changed it. */
+    async setAnnounced(id: string, next: string): Promise<string | undefined> {
+      const [row] = await query(
+        `UPDATE ${accounts} AS a SET announced = $2
+         FROM (SELECT id, announced FROM ${accounts} WHERE id = $1 FOR UPDATE) AS old
+         WHERE a.id = old.id AND old.announced <> $2
+         RETURNING old.announced AS previous`,
+        [id, next],
+      );
+      return row?.previous as string | undefined;
+    },
+
+    /** Returns whether this call changed the state. */
+    async setPoolEmpty(provider: string, isEmpty: boolean): Promise<boolean> {
+      const rows = await query(
+        isEmpty
+          ? `INSERT INTO ${state} (key) VALUES ($1)
+             ON CONFLICT (key) DO NOTHING RETURNING key`
+          : `DELETE FROM ${state} WHERE key = $1 RETURNING key`,
+        [`empty:${provider}`],
+      );
+      return rows.length > 0;
+    },
+
+    finishCheck: () =>
+      query(
+        `INSERT INTO ${state} (key) VALUES ('checked')
+         ON CONFLICT (key) DO UPDATE SET at = now()`,
+      ),
+
+    async lastCheckedAt(): Promise<Date | null> {
+      const [row] = await query(
+        `SELECT at FROM ${state} WHERE key = 'checked'`,
+      );
+      return toDate(row?.at);
+    },
+
+    deleteCredentials: (key: string) =>
+      query(`DELETE FROM ${credentials} WHERE key = $1`, [key]),
+
+    deleteOldLogins: () =>
+      query(
+        `DELETE FROM ${credentials}
+         WHERE key LIKE 'login:%' AND updated_at < now() - interval '1 hour'`,
+      ),
+  };
+}
+
+function toRow(row: Record<string, unknown>): AccountRow {
+  return {
+    id: row.id as string,
+    provider: row.provider as string,
+    name: row.name as string,
+    identity: row.identity as string,
+    plan: row.plan as string | null,
+    quotaUsedPercent: row.quota_used_percent as number | null,
+    quotaResetsAt: toDate(row.quota_resets_at),
+    exhaustedUntil: toDate(row.exhausted_until),
+    pausedUntil: toDate(row.paused_until),
+    loginLostAt: toDate(row.login_lost_at),
+    loginVersion: row.login_version as number,
+    unreadableAt: toDate(row.unreadable_at),
+    disabledAt: toDate(row.disabled_at),
+    disabledReason: row.disabled_reason as string | null,
+    refreshedAt: toDate(row.refreshed_at),
+    checkedAt: toDate(row.checked_at),
+  };
+}
+
+/** Some drivers return timestamps as strings. */
+function toDate(value: unknown): Date | null {
+  return value === null || value === undefined
+    ? null
+    : new Date(value as string | Date);
+}
+
+function quote(table: string): string {
+  const parts = table.split('.');
+  if (
+    parts.length > 2 ||
+    parts.some(part => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(part))
+  ) {
+    throw new Error(`Invalid table name ${JSON.stringify(table)}.`);
+  }
+  return parts.map(part => `"${part}"`).join('.');
+}

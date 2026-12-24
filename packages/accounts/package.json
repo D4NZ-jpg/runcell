@@ -1,0 +1,92 @@
+{
+  "name": "@runcell/accounts",
+  "version": "0.0.0",
+  "description": "Provider accounts for runcell: pooled subscription logins, quota tracking, device login, and an admin API with React hooks.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/D4NZ-jpg/runcell.git",
+    "directory": "packages/accounts"
+  },
+  "homepage": "https://runcell.run/accounts",
+  "bugs": {
+    "url": "https://github.com/D4NZ-jpg/runcell/issues"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "source": "./src/index.ts",
+  "files": [
+    "dist/**/*",
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "components",
+    "CHANGELOG.md",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "npm run clean && tsup --tsconfig tsconfig.build.json",
+    "clean": "del-cli dist *.tsbuildinfo",
+    "type-check": "npm run typecheck",
+    "typecheck": "node ../../node_modules/@typescript/native/bin/tsc --noEmit",
+    "test": "vitest --config vitest.node.config.js --run"
+  },
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js",
+      "default": "./dist/react.js"
+    }
+  },
+  "peerDependencies": {
+    "react": ">=18",
+    "runcell": "^1.15.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.5.17",
+    "@types/jsdom": "^27.0.0",
+    "@types/node": "^26.6.6",
+    "@types/pg": "^8.11.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "del-cli": "^8.0.1",
+    "jsdom": "^27.0.0",
+    "pg": "^8.23.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tsup": "^9.0.0",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.1"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "runcell",
+    "accounts",
+    "quota",
+    "oauth",
+    "codex",
+    "credentials"
+  ],
+  "private": true,
+  "dependencies": {
+    "@runcell/postgres-credentials": "^0.2.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  }
+}

@@ -1,0 +1,381 @@
+import { CredentialError, type CredentialPool } from 'runcell';
+import { describe, expect, it } from 'vitest';
+import { NoAccountAvailableError, type Accounts } from './accounts.js';
+import { HOUR, setup } from './testing.fixture.js';
+
+function poolOf(accounts: Accounts): CredentialPool {
+  const source = accounts.credentials();
+  if (typeof source === 'string' || source.type !== 'pool') {
+    throw new Error('expected a pool');
+  }
+  return source.pool;
+}
+
+const request = (triedKeys: string[] = []) => ({
+  provider: 'fake',
+  runId: 'run',
+  triedKeys,
+});
+
+describe('device login', () => {
+  it('adds an account without exposing or storing its tokens in clear', async () => {
+    const { accounts, add, eventTypes, sql } = setup();
+    const account = await add('a');
+
+    expect(account).toMatchObject({
+      name: 'a',
+      provider: 'fake',
+      plan: 'pro',
+      status: 'ready',
+    });
+    expect(eventTypes()).toEqual(['account.added']);
+    const { rows } = await sql.query('SELECT * FROM runcell_credentials');
+    expect(JSON.stringify(rows)).not.toMatch(/access-|refresh-|secret-device/);
+    expect(JSON.stringify(await accounts.list())).not.toMatch(
+      /access-|refresh-/,
+    );
+  });
+
+  it('waits until the user approves, and gives the result again', async () => {
+    const { accounts, actor, fake } = setup();
+    const { loginId } = await accounts.startLogin({}, { actor });
+
+    await expect(accounts.pollLogin(loginId, { actor })).resolves.toEqual({
+      status: 'waiting',
+      pollIntervalMs: 0,
+    });
+    fake.answerPoll(new Error('network'));
+    await expect(accounts.pollLogin(loginId, { actor })).resolves.toMatchObject(
+      { status: 'waiting' },
+    );
+
+    fake.approve('a');
+    const first = await accounts.pollLogin(loginId, { actor });
+    expect(first).toMatchObject({
+      status: 'connected',
+      account: { name: 'a@example.com' },
+    });
+    const polls = fake.calls.poll;
+    await expect(accounts.pollLogin(loginId, { actor })).resolves.toMatchObject(
+      { status: 'connected' },
+    );
+    expect(fake.calls.poll).toBe(polls);
+  });
+
+  it('polls the provider once for simultaneous requests', async () => {
+    const { accounts, actor, fake } = setup();
+    const { loginId } = await accounts.startLogin({}, { actor });
+    fake.approve('a');
+
+    const results = await Promise.all([
+      accounts.pollLogin(loginId, { actor }),
+      accounts.pollLogin(loginId, { actor }),
+    ]);
+    expect(fake.calls.poll).toBe(1);
+    expect(results.map(({ status }) => status).sort()).toEqual([
+      'connected',
+      'waiting',
+    ]);
+  });
+
+  it('refuses a login that another person started', async () => {
+    const { accounts, actor, fake } = setup();
+    const { loginId } = await accounts.startLogin({}, { actor });
+    fake.approve('a');
+    await expect(
+      accounts.pollLogin(loginId, { actor: 'someone-else' }),
+    ).resolves.toEqual({ status: 'failed', reason: 'expired' });
+  });
+
+  it('refuses to add the same provider account twice', async () => {
+    const { accounts, actor, add, fake } = setup();
+    await add('a');
+    fake.approve('a');
+    const { loginId } = await accounts.startLogin({}, { actor });
+    await expect(accounts.pollLogin(loginId, { actor })).resolves.toEqual({
+      status: 'failed',
+      reason: 'already_added',
+    });
+  });
+
+  it('reconnects only with the same provider account', async () => {
+    const { accounts, actor, add, fake, eventTypes, statuses } = setup();
+    const { id: accountId } = await add('a');
+    fake.revoke('a');
+    await accounts.check();
+    await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
+
+    fake.approve('b');
+    const wrong = await accounts.startLogin({ accountId }, { actor });
+    await expect(accounts.pollLogin(wrong.loginId, { actor })).resolves.toEqual(
+      { status: 'failed', reason: 'different_account' },
+    );
+    await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
+
+    fake.approve('a');
+    const right = await accounts.startLogin({ accountId }, { actor });
+    await expect(
+      accounts.pollLogin(right.loginId, { actor }),
+    ).resolves.toMatchObject({
+      status: 'connected',
+      account: { status: 'ready' },
+    });
+    expect(eventTypes()).toEqual([
+      'account.added',
+      'account.login_lost',
+      'pool.empty',
+      'account.recovered',
+      'pool.recovered',
+      'account.reconnected',
+    ]);
+  });
+
+  it('reconnects an account that was saved with another key', async () => {
+    const { actor, add, another, fake } = setup();
+    const { id: accountId } = await add('a');
+    const renamed = another({ encryptionKey: 'new-secret' });
+    await renamed.check();
+    await expect(renamed.list()).resolves.toMatchObject({
+      accounts: [{ status: 'unreadable' }],
+    });
+
+    fake.approve('a');
+    const { loginId } = await renamed.startLogin({ accountId }, { actor });
+    await expect(renamed.pollLogin(loginId, { actor })).resolves.toMatchObject({
+      status: 'connected',
+      account: { status: 'ready' },
+    });
+  });
+});
+
+describe('check', () => {
+  it('refreshes a login long before it expires, and only once', async () => {
+    const { accounts, add, fake, sql } = setup();
+    await add('a', 24 * HOUR);
+    expect(fake.calls.refresh).toBe(0); // The login is new.
+
+    await sql.query(
+      `UPDATE runcell_accounts SET refreshed_at = now() - interval '2 days'`,
+    );
+    await accounts.check();
+    await accounts.check();
+    expect(fake.calls.refresh).toBe(1);
+  });
+
+  it('refreshes when the provider refuses the access token', async () => {
+    const { accounts, add, fake, statuses } = setup();
+    await add('a');
+    const readQuota = fake.provider.readQuota.bind(fake.provider);
+    let refusals = 1;
+    fake.provider.readQuota = (credential, signal) =>
+      refusals-- > 0
+        ? readQuota({ ...credential, access: 'stale' }, signal)
+        : readQuota(credential, signal);
+
+    await expect(accounts.check()).resolves.toMatchObject({ failures: [] });
+    expect(fake.calls.refresh).toBe(1);
+    await expect(statuses()).resolves.toEqual({ a: 'ready' });
+  });
+
+  it('keeps the account when the provider is only unreachable', async () => {
+    const { accounts, add, fake, statuses } = setup();
+    const { id } = await add('a');
+    fake.provider.readQuota = () => Promise.reject(new Error('503'));
+
+    const { failures } = await accounts.check();
+    expect(failures).toMatchObject([{ accountId: id }]);
+    await expect(statuses()).resolves.toEqual({ a: 'ready' });
+  });
+
+  it('reports each quota change once across processes', async () => {
+    const { accounts, add, another, eventTypes, fake } = setup();
+    await add('a');
+    eventTypes();
+    const use = async (usedPercent: number) => {
+      const resetsAt = new Date(Date.now() + HOUR);
+      fake.quota.set('a', { usedPercent, resetsAt });
+      await accounts.check();
+      await another().check();
+      return eventTypes();
+    };
+
+    await expect(use(70)).resolves.toEqual([]);
+    await expect(use(92)).resolves.toEqual(['account.quota_low']);
+    await expect(use(100)).resolves.toEqual([
+      'account.exhausted',
+      'pool.empty',
+    ]);
+    await expect(use(3)).resolves.toEqual([
+      'account.recovered',
+      'pool.recovered',
+    ]);
+  });
+
+  it('sends an event again when the listener failed', async () => {
+    const seen: string[] = [];
+    let isDown = false;
+    const { accounts, add, fake } = setup({
+      onEvent: event => {
+        if (isDown) throw new Error('mail server down');
+        seen.push(event.type);
+      },
+    });
+    await add('a');
+    fake.quota.set('a', { usedPercent: 95, resetsAt: null });
+
+    isDown = true;
+    const { failures } = await accounts.check();
+    expect(failures).toHaveLength(1);
+    isDown = false;
+    await accounts.check();
+    expect(seen).toEqual(['account.added', 'account.quota_low']);
+  });
+
+  it('records when it ran and skips disabled accounts', async () => {
+    const { accounts, actor, add, fake } = setup();
+    const { id } = await add('a');
+    await accounts.disable(id, { actor, reason: 'maintenance' });
+    fake.revoke('a');
+
+    const { pool, failures } = await accounts.check();
+    expect(pool.lastCheckedAt).not.toBeNull();
+    expect(failures).toEqual([]);
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [{ status: 'disabled', disabledReason: 'maintenance' }],
+    });
+  });
+});
+
+describe('credentials', () => {
+  it('lends the login of a usable account', async () => {
+    const { accounts, add } = setup();
+    const { id } = await add('a');
+    const lease = await poolOf(accounts).acquire(request());
+
+    expect(lease.key).toBe(`account:${id}`);
+    const login = await lease.store.withLock(lease.key, current =>
+      Promise.resolve({ result: current?.fake }),
+    );
+    expect(login).toMatchObject({ type: 'oauth', accountId: 'a' });
+    await expect(lease.release({})).resolves.toBeUndefined();
+  });
+
+  it('spreads runs over the accounts', async () => {
+    const { accounts, add } = setup();
+    await add('a');
+    await add('b');
+    const leases = await Promise.all(
+      Array.from({ length: 40 }, () => poolOf(accounts).acquire(request())),
+    );
+    expect(new Set(leases.map(({ key }) => key)).size).toBe(2);
+  });
+
+  it('takes an exhausted account out and retries on another', async () => {
+    const { accounts, add, statuses } = setup();
+    await add('a');
+    const pool = poolOf(accounts);
+    const lease = await pool.acquire(request());
+    await add('b');
+
+    const cause = new Error('You have hit your usage limit');
+    await expect(
+      lease.release({ error: new Error('turn failed', { cause }) }),
+    ).resolves.toEqual({ retry: true });
+    await expect(statuses()).resolves.toEqual({ a: 'exhausted', b: 'ready' });
+
+    const next = await pool.acquire(request([lease.key]));
+    expect(next.key).not.toBe(lease.key);
+  });
+
+  it('fails with a credential error when no account is left', async () => {
+    const { accounts, add } = setup();
+    await add('a');
+    const pool = poolOf(accounts);
+    const lease = await pool.acquire(request());
+    await lease.release({ error: new Error('usage limit') });
+
+    const error = await pool.acquire(request()).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(NoAccountAvailableError);
+    expect(error).toBeInstanceOf(CredentialError);
+    expect((error as NoAccountAvailableError).nextResetAt).not.toBeNull();
+  });
+
+  it('marks a refused login as lost', async () => {
+    const { accounts, add, statuses } = setup();
+    await add('a');
+    const lease = await poolOf(accounts).acquire(request());
+    await lease.store.withLock(lease.key, () =>
+      Promise.resolve({ result: undefined }),
+    );
+    await lease.release({ error: new Error('refused') });
+    await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
+  });
+
+  it('keeps an account that was reconnected during the run', async () => {
+    const { accounts, actor, add, fake, statuses } = setup();
+    const { id: accountId } = await add('a');
+    const lease = await poolOf(accounts).acquire(request());
+    await lease.store.withLock(lease.key, () =>
+      Promise.resolve({ result: undefined }),
+    );
+    fake.approve('a');
+    const { loginId } = await accounts.startLogin({ accountId }, { actor });
+    await accounts.pollLogin(loginId, { actor });
+
+    await expect(
+      lease.release({ error: new Error('refused') }),
+    ).resolves.toEqual({ retry: true });
+    await expect(statuses()).resolves.toEqual({ a: 'ready' });
+  });
+
+  it('a wrong key excludes the account only in its own process', async () => {
+    const { accounts, add, another, statuses } = setup();
+    await add('a');
+    const wrong = poolOf(another({ encryptionKey: 'wrong' }));
+    const lease = await wrong.acquire(request());
+    const error = await lease.store
+      .withLock(lease.key, () => Promise.resolve({ result: undefined }))
+      .catch((e: unknown) => e);
+
+    await expect(lease.release({ error })).resolves.toEqual({ retry: true });
+    await expect(wrong.acquire(request())).rejects.toThrow('No fake account');
+    await expect(statuses()).resolves.toEqual({ a: 'ready' });
+    await expect(poolOf(accounts).acquire(request())).resolves.toBeDefined();
+  });
+
+  it('reads quota and rate limits from responses', async () => {
+    const { accounts, add } = setup();
+    await add('a');
+    const pool = poolOf(accounts);
+    const lease = await pool.acquire(request());
+    lease.onResponse?.({
+      status: 429,
+      headers: { 'Retry-After': '60', 'X-Used': '93' },
+    });
+    await lease.release({ error: new Error('rate limited') });
+
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [{ status: 'paused', quota: { usedPercent: 93 } }],
+    });
+    // A paused account still serves runs when it is the only one.
+    await expect(pool.acquire(request())).resolves.toBeDefined();
+  });
+
+  it('does not lend a disabled account', async () => {
+    const { accounts, actor, add, eventTypes } = setup();
+    const { id } = await add('a');
+    await accounts.disable(id, { actor, reason: 'test' });
+    await expect(poolOf(accounts).acquire(request())).rejects.toThrow(
+      'No fake account is available.',
+    );
+    await accounts.enable(id, { actor });
+    await expect(poolOf(accounts).acquire(request())).resolves.toBeDefined();
+    expect(eventTypes()).toEqual([
+      'account.added',
+      'account.disabled',
+      'pool.empty',
+      'account.enabled',
+      'pool.recovered',
+    ]);
+  });
+});

@@ -1,0 +1,813 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  CredentialError,
+  type AuthBlob,
+  type CredentialLease,
+  type CredentialPool,
+  type CredentialSource,
+  type CredentialStore,
+} from 'runcell';
+import {
+  createPostgresCredentialStore,
+  CredentialDecryptError,
+  type PostgresPool,
+} from '@runcell/postgres-credentials';
+import { codexAccounts } from './codex.js';
+import type { AccountsEvent } from './events.js';
+import { createHandler, type AccountsHandlerOptions } from './handler.js';
+import {
+  LoginRejectedError,
+  type AccountFailure,
+  type AccountProvider,
+  type LoginPoll,
+  type OAuthCredential,
+  type QuotaReading,
+} from './provider.js';
+import type {
+  Account,
+  AccountsSnapshot,
+  AccountStatus,
+  DeviceLogin,
+  LoginFailure,
+  LoginProgress,
+  LoginTarget,
+} from './protocol.js';
+import { openDatabase, type AccountRow } from './database.js';
+
+const LOW_QUOTA_PERCENT = 90;
+const DEFAULT_PAUSE_MS = 30_000;
+const UNKNOWN_RESET_MS = 60 * 60_000;
+const QUOTA_WRITE_INTERVAL_MS = 30_000;
+/** How long this process skips an account it could not use or update. */
+const EXCLUSION_MS = 5 * 60_000;
+/** Refresh now, whatever the last refresh time says. */
+const URGENT_REFRESH_MS = 10 * 60_000;
+const REFRESH_INTERVAL_MS = 12 * 60 * 60_000;
+const REFRESH_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MS = 15_000;
+/** Longer than one poll, so two requests never poll the same login. */
+const POLL_CLAIM_MS = 60_000;
+/** Accounts close to their limit still get a small share of the runs. */
+const MIN_HEADROOM = 0.1;
+
+export interface AccountsOptions {
+  /** A `pg.Pool` (or structurally compatible pool). */
+  pool: PostgresPool;
+  /** Secret that encrypts the stored logins. */
+  encryptionKey: string;
+  /**
+   * Receives every event. When it rejects for a state change, `check()` sends
+   * the event again. When it rejects for an admin action, so does the action.
+   */
+  onEvent?: (event: AccountsEvent) => void | Promise<void>;
+  /** Defaults to ChatGPT subscriptions through Codex. */
+  providers?: readonly AccountProvider[];
+  /** Table of the accounts. Defaults to `runcell_accounts`. */
+  table?: string;
+  /** Table of the encrypted logins. Defaults to `runcell_credentials`. */
+  credentialsTable?: string;
+  /**
+   * Create the tables on first use. Defaults to `true`. Set to `false` and
+   * run {@link accountsSql} as a migration when the role has no DDL right.
+   */
+  ensureSchema?: boolean;
+  /** Longest wait for another process that refreshes the same login. */
+  lockTimeoutMs?: number;
+}
+
+export interface ActionContext {
+  /** Who acts. Copied to the event. */
+  actor: string;
+}
+
+export interface CheckResult extends AccountsSnapshot {
+  /** Accounts that could not be checked, and why. */
+  failures: { accountId: string; error: unknown }[];
+}
+
+export interface Accounts {
+  /** Credential source for `createAgent`: picks an account for each run. */
+  credentials(): CredentialSource;
+  list(): Promise<AccountsSnapshot>;
+  /**
+   * Refresh logins that expire soon, read quotas, and send events. Run it on
+   * a schedule, for example every 15 minutes, and only from the deployment.
+   */
+  check(): Promise<CheckResult>;
+  disable(
+    accountId: string,
+    options: ActionContext & { reason: string },
+  ): Promise<Account>;
+  enable(accountId: string, options: ActionContext): Promise<Account>;
+  startLogin(target: LoginTarget, options: ActionContext): Promise<DeviceLogin>;
+  pollLogin(loginId: string, options: ActionContext): Promise<LoginProgress>;
+  /** Route handlers for the React hooks. */
+  handler(options: AccountsHandlerOptions): ReturnType<typeof createHandler>;
+}
+
+/** No account of the provider can serve a run now. */
+export class NoAccountAvailableError extends CredentialError {
+  /** When the next exhausted account gets its quota back. */
+  readonly nextResetAt: Date | null;
+
+  constructor(provider: string, nextResetAt: Date | null) {
+    super(
+      `No ${provider} account is available` +
+        (nextResetAt ? ` until ${nextResetAt.toISOString()}.` : '.'),
+    );
+    this.name = 'NoAccountAvailableError';
+    this.nextResetAt = nextResetAt;
+  }
+}
+
+export class AccountNotFoundError extends Error {
+  constructor(accountId: string) {
+    super(`Account ${JSON.stringify(accountId)} does not exist.`);
+    this.name = 'AccountNotFoundError';
+  }
+}
+
+export function createAccounts(options: AccountsOptions): Accounts {
+  const {
+    pool,
+    encryptionKey,
+    onEvent,
+    providers = [codexAccounts()],
+    lockTimeoutMs = 30_000,
+    ensureSchema = true,
+  } = options;
+  if (typeof encryptionKey !== 'string' || encryptionKey === '') {
+    throw new Error('createAccounts requires a non-empty "encryptionKey".');
+  }
+  const db = openDatabase({ ...options, ensureSchema });
+  const store = createPostgresCredentialStore({
+    pool,
+    encryptionKey,
+    lockTimeoutMs,
+    ensureTable: ensureSchema,
+    ...(options.credentialsTable ? { table: options.credentialsTable } : {}),
+  });
+  const inFlight = new Map<string, number>();
+  const excludedUntil = new Map<string, number>();
+  const quotaWrittenAt = new Map<string, number>();
+
+  const providerOf = (id: string): AccountProvider => {
+    const provider = providers.find(candidate => candidate.id === id);
+    if (!provider) throw new Error(`No account provider for "${id}".`);
+    return provider;
+  };
+
+  const find = async (accountId: string): Promise<AccountRow> => {
+    const [row] = await db.accounts(accountId);
+    if (!row) throw new AccountNotFoundError(accountId);
+    return row;
+  };
+
+  const emit = async (event: AccountsEvent) => {
+    await onEvent?.(event);
+  };
+
+  /**
+   * Send the event for the account's current state, once across processes.
+   * The database remembers the last state sent, and a failed `onEvent`
+   * restores it.
+   */
+  const announce = async (accountId: string): Promise<void> => {
+    const row = await find(accountId);
+    if (row.disabledAt) return;
+    const state = announcedStateOf(row);
+    const previous = await db.setAnnounced(accountId, state);
+    if (previous !== undefined) {
+      const event = stateEvent(toAccount(row), state, previous);
+      if (event) {
+        try {
+          await emit(event);
+        } catch (error) {
+          await db.setAnnounced(accountId, previous);
+          throw error;
+        }
+      }
+    }
+    await announcePool(row.provider);
+  };
+
+  const announcePool = async (provider: string): Promise<void> => {
+    const rows = (await db.accounts()).filter(row => row.provider === provider);
+    const isEmpty = rows.length > 0 && !rows.some(isUsable);
+    if (!(await db.setPoolEmpty(provider, isEmpty))) return;
+    try {
+      await emit(
+        isEmpty
+          ? {
+              type: 'pool.empty',
+              provider,
+              nextResetAt: nextResetOf(rows)?.toISOString() ?? null,
+            }
+          : { type: 'pool.recovered', provider },
+      );
+    } catch (error) {
+      await db.setPoolEmpty(provider, !isEmpty);
+      throw error;
+    }
+  };
+
+  const recordQuota = async (accountId: string, reading: QuotaReading) => {
+    await db.setQuota(accountId, {
+      ...reading,
+      exhaustedUntil:
+        reading.usedPercent >= 100
+          ? (reading.resetsAt ?? new Date(Date.now() + UNKNOWN_RESET_MS))
+          : null,
+    });
+    await announce(accountId);
+  };
+
+  /**
+   * Take the account out until someone reconnects it. Does nothing when the
+   * stored login is not the one that was refused, because another process
+   * refreshed it or a person reconnected it.
+   */
+  const loseLogin = async (accountId: string, refused: string | undefined) => {
+    const row = await find(accountId);
+    const stored = await store.withLock(keyOf(accountId), current =>
+      Promise.resolve({ result: oauthOf(current, row.provider)?.refresh }),
+    );
+    if (stored !== refused) return;
+    await db.setLoginLost(accountId, row.loginVersion);
+    await announce(accountId);
+  };
+
+  const credentials = (): CredentialSource => ({
+    type: 'pool',
+    pool: { acquire },
+  });
+
+  const acquire: CredentialPool['acquire'] = async ({
+    provider: providerId,
+    triedKeys,
+  }) => {
+    const provider = providerOf(providerId);
+    const now = Date.now();
+    const rows = (await db.accounts()).filter(
+      row => row.provider === providerId,
+    );
+    // Ignores `unreadableAt`: it says which key the last check used, and this
+    // process may have the right one.
+    const candidates = rows.filter(
+      row =>
+        !triedKeys.includes(keyOf(row.id)) &&
+        (excludedUntil.get(row.id) ?? 0) <= now &&
+        ['ready', 'paused'].includes(
+          statusOf({ ...row, unreadableAt: null }).status,
+        ),
+    );
+    const unpaused = candidates.filter(row => !isFuture(row.pausedUntil));
+    const row = pickAccount(unpaused.length ? unpaused : candidates, inFlight);
+    if (!row) {
+      await announcePool(providerId).catch(() => undefined);
+      throw new NoAccountAvailableError(providerId, nextResetOf(rows));
+    }
+    return lend(row, provider);
+  };
+
+  const lend = (row: AccountRow, provider: AccountProvider) => {
+    const key = keyOf(row.id);
+    let refreshToken: string | undefined;
+    let writes: Promise<unknown> = Promise.resolve();
+    const observed: CredentialStore = {
+      withLock: (lockKey, fn) =>
+        store.withLock(lockKey, async current => {
+          refreshToken = oauthOf(current, provider.id)?.refresh;
+          const update = await fn(current);
+          if (update.next) {
+            refreshToken = oauthOf(update.next, provider.id)?.refresh;
+          }
+          return update;
+        }),
+    };
+    const settle = async (failure: AccountFailure) => {
+      if (failure.kind === 'login_lost') {
+        await loseLogin(row.id, refreshToken);
+        return;
+      }
+      const known = isFuture(row.quotaResetsAt) ? row.quotaResetsAt : null;
+      await recordQuota(row.id, {
+        usedPercent: 100,
+        resetsAt: failure.resetsAt ?? known,
+      });
+    };
+
+    inFlight.set(row.id, (inFlight.get(row.id) ?? 0) + 1);
+    const lease: CredentialLease = {
+      key,
+      store: observed,
+      onResponse({ status, headers }) {
+        const lowercase = Object.fromEntries(
+          Object.entries(headers).map(([name, value]) => [
+            name.toLowerCase(),
+            value,
+          ]),
+        );
+        writes = writes
+          .then(async () => {
+            if (status === 429) {
+              await db.setPaused(row.id, pauseEnd(lowercase['retry-after']));
+            }
+            const reading = provider.quotaFromHeaders(lowercase);
+            if (!reading) return;
+            const last = quotaWrittenAt.get(row.id) ?? 0;
+            const isRecent = Date.now() - last < QUOTA_WRITE_INTERVAL_MS;
+            if (isRecent && reading.usedPercent < 100) return;
+            quotaWrittenAt.set(row.id, Date.now());
+            await recordQuota(row.id, reading);
+          })
+          // The next check reads the quota again.
+          .catch(() => undefined);
+      },
+      async release({ error }) {
+        const running = (inFlight.get(row.id) ?? 1) - 1;
+        if (running > 0) inFlight.set(row.id, running);
+        else inFlight.delete(row.id);
+        await writes;
+
+        const causes = causesOf(error);
+        if (causes.some(cause => cause instanceof CredentialDecryptError)) {
+          // Only this process is known to have the wrong key.
+          excludedUntil.set(row.id, Date.now() + EXCLUSION_MS);
+          return { retry: true };
+        }
+        const failure = causes
+          .map(cause => provider.classifyFailure(cause.message))
+          .find(found => found !== undefined);
+        if (!failure) return undefined;
+        await settle(failure).catch(() => {
+          excludedUntil.set(row.id, Date.now() + EXCLUSION_MS);
+        });
+        return { retry: true };
+      },
+    };
+    return lease;
+  };
+
+  /**
+   * The stored login, refreshed first when it is due. `seen` receives the
+   * refresh token that this call worked with.
+   */
+  const currentLogin = async (
+    row: AccountRow,
+    provider: AccountProvider,
+    seen: { refresh?: string | undefined },
+    refusedAccess?: string,
+  ): Promise<OAuthCredential> => {
+    const { credential, isRefreshed } = await store.withLock(
+      keyOf(row.id),
+      async current => {
+        const stored = oauthOf(current, provider.id);
+        seen.refresh = stored?.refresh;
+        if (!stored) throw new LoginRejectedError('No login is stored.');
+        if (stored.access !== refusedAccess && !isRefreshDue(row, stored)) {
+          return { result: { credential: stored, isRefreshed: false } };
+        }
+        const next = await provider.refresh(
+          stored,
+          AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+        );
+        seen.refresh = next.refresh;
+        return {
+          result: { credential: next, isRefreshed: true },
+          next: { ...current, [provider.id]: next },
+        };
+      },
+    );
+    if (isRefreshed) await db.setRefreshed(row.id);
+    return credential;
+
+    function isRefreshDue(account: AccountRow, login: OAuthCredential) {
+      const remaining = login.expires - Date.now();
+      if (remaining < URGENT_REFRESH_MS) return true;
+      const age = Date.now() - (account.refreshedAt?.getTime() ?? 0);
+      return remaining < provider.refreshBeforeMs && age > REFRESH_INTERVAL_MS;
+    }
+  };
+
+  const checkAccount = async (row: AccountRow): Promise<void> => {
+    const provider = providerOf(row.provider);
+    const readQuota = (credential: OAuthCredential) =>
+      provider.readQuota(credential, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
+    const seen: { refresh?: string | undefined } = {};
+    try {
+      const credential = await currentLogin(row, provider, seen);
+      const reading = await readQuota(credential).catch(
+        async (error: unknown) => {
+          if (!(error instanceof LoginRejectedError)) throw error;
+          // Only a refused refresh proves that the login is lost.
+          const renewed = await currentLogin(
+            row,
+            provider,
+            seen,
+            credential.access,
+          );
+          return readQuota(renewed).catch((cause: unknown) => {
+            throw new Error('The provider refuses a login it just renewed.', {
+              cause,
+            });
+          });
+        },
+      );
+      await db.setChecked(row.id);
+      if (reading) await recordQuota(row.id, reading);
+      else await announce(row.id);
+    } catch (error) {
+      if (error instanceof LoginRejectedError) {
+        await loseLogin(row.id, seen.refresh);
+      } else if (error instanceof CredentialDecryptError) {
+        await db.setUnreadable(row.id);
+        await announce(row.id);
+      } else {
+        throw error;
+      }
+    }
+  };
+
+  const list = async (): Promise<AccountsSnapshot> => {
+    const [rows, lastCheckedAt] = await Promise.all([
+      db.accounts(),
+      db.lastCheckedAt(),
+    ]);
+    return {
+      accounts: rows.map(toAccount),
+      pool: {
+        usable: rows.filter(isUsable).length,
+        total: rows.length,
+        nextResetAt: nextResetOf(rows)?.toISOString() ?? null,
+        lastCheckedAt: lastCheckedAt?.toISOString() ?? null,
+      },
+    };
+  };
+
+  const check = async (): Promise<CheckResult> => {
+    const failures: CheckResult['failures'] = [];
+    for (const row of await db.accounts()) {
+      if (row.disabledAt) continue;
+      try {
+        if (row.loginLostAt) await announce(row.id);
+        else await checkAccount(row);
+      } catch (error) {
+        failures.push({ accountId: row.id, error });
+      }
+    }
+    await db.finishCheck();
+    return { ...(await list()), failures };
+  };
+
+  const saveLogin = async (
+    { target }: PendingLogin,
+    provider: AccountProvider,
+    login: Extract<LoginPoll, { status: 'complete' }>,
+  ): Promise<{ accountId: string } | { reason: LoginFailure }> => {
+    const identity = createHash('sha256').update(login.identity).digest('hex');
+    const blob: AuthBlob = { [provider.id]: login.credential };
+    const plan = login.plan ?? null;
+    if ('accountId' in target) {
+      const row = await find(target.accountId);
+      if (row.identity !== identity) return { reason: 'different_account' };
+      await store.replace(keyOf(row.id), blob, { overwriteUnreadable: true });
+      await db.setReconnected(row.id, plan);
+      excludedUntil.delete(row.id);
+      return { accountId: row.id };
+    }
+    const accountId = randomUUID();
+    const isKnown = (await db.accounts()).some(
+      row => row.provider === provider.id && row.identity === identity,
+    );
+    if (isKnown) return { reason: 'already_added' };
+    // Save the login first, so a listed account always has one.
+    await store.replace(keyOf(accountId), blob);
+    const isAdded = await db.addAccount({
+      id: accountId,
+      provider: provider.id,
+      name: target.name ?? login.label ?? `Account ${identity.slice(0, 6)}`,
+      identity,
+      plan,
+    });
+    if (isAdded) return { accountId };
+    await db.deleteCredentials(keyOf(accountId));
+    return { reason: 'already_added' };
+  };
+
+  /** Read and update a pending login under its lock. */
+  const updateLogin = <T>(
+    loginId: string,
+    fn: (login: PendingLogin | undefined) => {
+      result: T;
+      next?: PendingLogin;
+    },
+  ): Promise<T> =>
+    store.withLock(loginKeyOf(loginId), current => {
+      const stored = current?.login;
+      const { result, next } = fn(
+        stored?.type === 'api_key' && stored.key !== undefined
+          ? (JSON.parse(stored.key) as PendingLogin)
+          : undefined,
+      );
+      return Promise.resolve({
+        result,
+        ...(next
+          ? { next: { login: { type: 'api_key', key: JSON.stringify(next) } } }
+          : {}),
+      });
+    });
+
+  const startLogin: Accounts['startLogin'] = async (target, { actor }) => {
+    const provider =
+      'accountId' in target
+        ? providerOf((await find(target.accountId)).provider)
+        : providerOf(target.provider ?? providers[0]?.id ?? '');
+    await db.deleteOldLogins();
+    const { state, expiresAt, ...login } = await provider.startLogin(
+      AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    );
+    const loginId = randomUUID();
+    await updateLogin(loginId, () => ({
+      result: undefined,
+      next: {
+        target,
+        actor,
+        provider: provider.id,
+        state,
+        pollIntervalMs: login.pollIntervalMs,
+        expiresAt: expiresAt.getTime(),
+        nextPollAt: 0,
+      },
+    }));
+    return { loginId, ...login, expiresAt: expiresAt.toISOString() };
+  };
+
+  const pollLogin: Accounts['pollLogin'] = async (loginId, { actor }) => {
+    const now = Date.now();
+    const claim = await updateLogin<PendingLogin | LoginProgressRecord>(
+      loginId,
+      login => {
+        if (login?.actor !== actor) return failed('expired');
+        if (login.outcome) return { result: login.outcome };
+        if (login.expiresAt <= now) return failed('expired');
+        if (login.nextPollAt > now) return waiting(login.pollIntervalMs);
+        return {
+          result: login,
+          next: { ...login, nextPollAt: now + POLL_CLAIM_MS },
+        };
+      },
+    );
+    if ('status' in claim) return progressOf(claim);
+
+    const provider = providerOf(claim.provider);
+    const poll = await provider
+      .pollLogin(claim.state, AbortSignal.timeout(REQUEST_TIMEOUT_MS))
+      .catch((): LoginPoll => ({ status: 'pending' }));
+    if (poll.status === 'pending') {
+      const pollIntervalMs =
+        claim.pollIntervalMs + (poll.slowDown === true ? 5000 : 0);
+      return updateLogin(loginId, () => ({
+        result: { status: 'waiting', pollIntervalMs },
+        next: {
+          ...claim,
+          pollIntervalMs,
+          // The browser waits a full interval, so allow for a little drift.
+          nextPollAt: Date.now() + pollIntervalMs - 500,
+        },
+      }));
+    }
+
+    const saved =
+      poll.status === 'complete'
+        ? await saveLogin(claim, provider, poll)
+        : { reason: 'unknown' as const };
+    const outcome: LoginProgressRecord =
+      'accountId' in saved
+        ? { status: 'connected', accountId: saved.accountId }
+        : { status: 'failed', reason: saved.reason };
+    await updateLogin(loginId, () => ({
+      result: undefined,
+      next: { ...claim, state: {}, outcome },
+    }));
+    if (outcome.status === 'connected') {
+      const row = await find(outcome.accountId);
+      // The next check tries again when the quota cannot be read now.
+      if (!row.disabledAt) await checkAccount(row).catch(() => undefined);
+      await emit({
+        type:
+          'accountId' in claim.target ? 'account.reconnected' : 'account.added',
+        account: toAccount(await find(outcome.accountId)),
+        actor,
+      });
+    }
+    return progressOf(outcome);
+  };
+
+  const progressOf = async (
+    record: LoginProgressRecord,
+  ): Promise<LoginProgress> =>
+    record.status === 'connected'
+      ? {
+          status: 'connected',
+          account: toAccount(await find(record.accountId)),
+        }
+      : record;
+
+  const accounts: Accounts = {
+    credentials,
+    list,
+    check,
+    startLogin,
+    pollLogin,
+
+    async disable(accountId, { actor, reason }) {
+      const isChanged = await db.setDisabled(accountId, reason);
+      const row = await find(accountId);
+      const account = toAccount(row);
+      if (isChanged) {
+        await emit({ type: 'account.disabled', account, actor, reason });
+        await announcePool(row.provider);
+      }
+      return account;
+    },
+
+    async enable(accountId, { actor }) {
+      const isChanged = await db.setDisabled(accountId, null);
+      const account = toAccount(await find(accountId));
+      if (isChanged) {
+        await emit({ type: 'account.enabled', account, actor });
+        await announce(accountId);
+      }
+      return account;
+    },
+
+    handler: handlerOptions => createHandler(accounts, handlerOptions),
+  };
+  return accounts;
+}
+
+interface PendingLogin {
+  target: LoginTarget;
+  actor: string;
+  provider: string;
+  state: Record<string, string>;
+  pollIntervalMs: number;
+  /** Epoch milliseconds, like `nextPollAt`. */
+  expiresAt: number;
+  nextPollAt: number;
+  outcome?: LoginProgressRecord;
+}
+
+type LoginProgressRecord =
+  | Exclude<LoginProgress, { status: 'connected' }>
+  | { status: 'connected'; accountId: string };
+
+function failed(reason: LoginFailure) {
+  return { result: { status: 'failed' as const, reason } };
+}
+
+function waiting(pollIntervalMs: number) {
+  return { result: { status: 'waiting' as const, pollIntervalMs } };
+}
+
+const keyOf = (accountId: string) => `account:${accountId}`;
+const loginKeyOf = (loginId: string) => `login:${loginId}`;
+
+function oauthOf(
+  blob: AuthBlob | undefined,
+  provider: string,
+): OAuthCredential | undefined {
+  const credential = blob?.[provider];
+  return credential?.type === 'oauth' ? credential : undefined;
+}
+
+function isFuture(date: Date | null): date is Date {
+  return date !== null && date.getTime() > Date.now();
+}
+
+function statusOf(row: AccountRow): {
+  status: AccountStatus;
+  since: Date | null;
+} {
+  if (row.disabledAt) return { status: 'disabled', since: row.disabledAt };
+  if (row.loginLostAt) return { status: 'login_lost', since: row.loginLostAt };
+  if (row.unreadableAt)
+    return { status: 'unreadable', since: row.unreadableAt };
+  if (isFuture(row.exhaustedUntil)) return { status: 'exhausted', since: null };
+  if (isFuture(row.pausedUntil)) return { status: 'paused', since: null };
+  return { status: 'ready', since: null };
+}
+
+function isUsable(row: AccountRow): boolean {
+  return ['ready', 'paused'].includes(statusOf(row).status);
+}
+
+/** The last known use, or `null` when that window has ended. */
+function usedPercentOf(row: AccountRow): number | null {
+  if (row.quotaResetsAt && !isFuture(row.quotaResetsAt)) return null;
+  return row.quotaUsedPercent;
+}
+
+function nextResetOf(rows: readonly AccountRow[]): Date | null {
+  const [next] = rows
+    .filter(row => statusOf(row).status === 'exhausted')
+    .map(row => row.exhaustedUntil)
+    .filter(date => date !== null)
+    .sort((a, b) => a.getTime() - b.getTime());
+  return next ?? null;
+}
+
+function toAccount(row: AccountRow): Account {
+  const { status, since } = statusOf(row);
+  const usedPercent = usedPercentOf(row);
+  return {
+    id: row.id,
+    name: row.name,
+    provider: row.provider,
+    status,
+    plan: row.plan,
+    quota:
+      usedPercent === null
+        ? null
+        : {
+            usedPercent,
+            resetsAt: row.quotaResetsAt?.toISOString() ?? null,
+          },
+    statusSince: since?.toISOString() ?? null,
+    disabledReason: row.disabledReason,
+    lastCheckedAt: row.checkedAt?.toISOString() ?? null,
+  };
+}
+
+type AnnouncedState =
+  'ready' | 'low' | 'exhausted' | 'login_lost' | 'unreadable';
+
+function announcedStateOf(row: AccountRow): AnnouncedState {
+  const { status } = statusOf(row);
+  if (
+    status === 'exhausted' ||
+    status === 'login_lost' ||
+    status === 'unreadable'
+  ) {
+    return status;
+  }
+  return (usedPercentOf(row) ?? 0) >= LOW_QUOTA_PERCENT ? 'low' : 'ready';
+}
+
+function stateEvent(
+  account: Account,
+  state: AnnouncedState,
+  previous: string,
+): AccountsEvent | undefined {
+  switch (state) {
+    case 'low':
+      return { type: 'account.quota_low', account };
+    case 'exhausted':
+      return { type: 'account.exhausted', account };
+    case 'login_lost':
+      return { type: 'account.login_lost', account };
+    case 'unreadable':
+      return { type: 'account.unreadable', account };
+    case 'ready':
+      return previous === 'low'
+        ? undefined
+        : { type: 'account.recovered', account };
+  }
+}
+
+/** Prefer accounts with quota left and few runs in this process. */
+function pickAccount(
+  rows: readonly AccountRow[],
+  inFlight: ReadonlyMap<string, number>,
+): AccountRow | undefined {
+  const weighted = rows.map(row => ({
+    row,
+    weight:
+      Math.max(MIN_HEADROOM, 1 - (usedPercentOf(row) ?? 0) / 100) /
+      (1 + (inFlight.get(row.id) ?? 0)),
+  }));
+  let remaining =
+    Math.random() * weighted.reduce((sum, { weight }) => sum + weight, 0);
+  for (const { row, weight } of weighted) {
+    remaining -= weight;
+    if (remaining < 0) return row;
+  }
+  return rows.at(-1);
+}
+
+function pauseEnd(retryAfter: string | undefined): Date {
+  const seconds = Number(retryAfter);
+  const isValid = retryAfter !== undefined && seconds > 0;
+  return new Date(Date.now() + (isValid ? seconds * 1000 : DEFAULT_PAUSE_MS));
+}
+
+function causesOf(error: unknown): Error[] {
+  const causes: Error[] = [];
+  let current = error;
+  while (current instanceof Error && !causes.includes(current)) {
+    causes.push(current);
+    current = current.cause;
+  }
+  return causes;
+}
