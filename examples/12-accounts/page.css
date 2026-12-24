@@ -1,0 +1,10 @@
+body {
+  max-width: 64rem;
+  margin: 2rem auto;
+  padding-inline: 1rem;
+  font: 16px system-ui;
+}
+
+pre {
+  white-space: pre-wrap;
+}
