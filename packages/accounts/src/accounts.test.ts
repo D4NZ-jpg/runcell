@@ -1,15 +1,7 @@
-import { CredentialError, type CredentialPool } from 'runcell';
+import { CredentialError } from 'runcell';
 import { describe, expect, it } from 'vitest';
-import { NoAccountAvailableError, type Accounts } from './accounts.js';
-import { HOUR, setup } from './testing.fixture.js';
-
-function poolOf(accounts: Accounts): CredentialPool {
-  const source = accounts.credentials();
-  if (typeof source === 'string' || source.type !== 'pool') {
-    throw new Error('expected a pool');
-  }
-  return source.pool;
-}
+import { NoAccountAvailableError } from './accounts.js';
+import { HOUR, poolOf, setup } from './testing.fixture.js';
 
 const request = (triedKeys: string[] = []) => ({
   provider: 'fake',

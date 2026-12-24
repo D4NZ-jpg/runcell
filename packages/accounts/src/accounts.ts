@@ -3,7 +3,7 @@ import {
   CredentialError,
   type AuthBlob,
   type CredentialLease,
-  type CredentialPool,
+  type CredentialLeaseRequest,
   type CredentialSource,
   type CredentialStore,
 } from 'runcell';
@@ -14,6 +14,11 @@ import {
 } from '@runcell/postgres-credentials';
 import { codexAccounts } from './codex.js';
 import type { AccountsEvent } from './events.js';
+import {
+  createAccountLimiter,
+  validateLimits,
+  type AccountLimits,
+} from './limits.js';
 import { createHandler, type AccountsHandlerOptions } from './handler.js';
 import {
   LoginRejectedError,
@@ -50,7 +55,7 @@ const POLL_CLAIM_MS = 60_000;
 /** Accounts close to their limit still get a small share of the runs. */
 const MIN_HEADROOM = 0.1;
 
-export interface AccountsOptions {
+export interface AccountsOptions<W extends string = string> {
   /** A `pg.Pool` (or structurally compatible pool). */
   pool: PostgresPool;
   /** Secret that encrypts the stored logins. */
@@ -62,6 +67,16 @@ export interface AccountsOptions {
   onEvent?: (event: AccountsEvent) => void | Promise<void>;
   /** Defaults to ChatGPT subscriptions through Codex. */
   providers?: readonly AccountProvider[];
+  /**
+   * Limits for the requests of each account, across all processes. Without
+   * them, any number of runs can use an account at once.
+   */
+  limits?: AccountLimits<W>;
+  /**
+   * Prefix of the tables that `limits` uses. Defaults to
+   * `runcell_concurrency`.
+   */
+  concurrencyTablePrefix?: string;
   /** Table of the accounts. Defaults to `runcell_accounts`. */
   table?: string;
   /** Table of the encrypted logins. Defaults to `runcell_credentials`. */
@@ -85,9 +100,12 @@ export interface CheckResult extends AccountsSnapshot {
   failures: { accountId: string; error: unknown }[];
 }
 
-export interface Accounts {
-  /** Credential source for `createAgent`: picks an account for each run. */
-  credentials(): CredentialSource;
+export interface Accounts<W extends string = string> {
+  /**
+   * Credential source for `createAgent`: picks an account for each run.
+   * `workload` is one of `limits.workloads`.
+   */
+  credentials(options?: { workload?: W }): CredentialSource;
   list(): Promise<AccountsSnapshot>;
   /**
    * Refresh logins that expire soon, read quotas, and send events. Run it on
@@ -127,7 +145,9 @@ export class AccountNotFoundError extends Error {
   }
 }
 
-export function createAccounts(options: AccountsOptions): Accounts {
+export function createAccounts<W extends string = string>(
+  options: AccountsOptions<W>,
+): Accounts<W> {
   const {
     pool,
     encryptionKey,
@@ -135,10 +155,12 @@ export function createAccounts(options: AccountsOptions): Accounts {
     providers = [codexAccounts()],
     lockTimeoutMs = 30_000,
     ensureSchema = true,
+    limits,
   } = options;
   if (typeof encryptionKey !== 'string' || encryptionKey === '') {
     throw new Error('createAccounts requires a non-empty "encryptionKey".');
   }
+  const validateWorkload = limits && validateLimits(limits);
   const db = openDatabase({ ...options, ensureSchema });
   const store = createPostgresCredentialStore({
     pool,
@@ -151,6 +173,24 @@ export function createAccounts(options: AccountsOptions): Accounts {
   const excludedUntil = new Map<string, number>();
   const quotaWrittenAt = new Map<string, number>();
 
+  type Limiter = ReturnType<typeof createAccountLimiter<W>>;
+  const limiters = new Map<string, Limiter>();
+  const limiterOf = (accountId: string): Limiter | undefined => {
+    if (!limits) return undefined;
+    let limiter = limiters.get(accountId);
+    if (!limiter) {
+      limiter = createAccountLimiter({
+        name: keyOf(accountId),
+        pool,
+        limits,
+        ensureSchema,
+        tablePrefix: options.concurrencyTablePrefix,
+        reserveStart: request => db.reserveStart(accountId, request),
+      });
+      limiters.set(accountId, limiter);
+    }
+    return limiter;
+  };
   const providerOf = (id: string): AccountProvider => {
     const provider = providers.find(candidate => candidate.id === id);
     if (!provider) throw new Error(`No account provider for "${id}".`);
@@ -237,15 +277,30 @@ export function createAccounts(options: AccountsOptions): Accounts {
     await announce(accountId);
   };
 
-  const credentials = (): CredentialSource => ({
-    type: 'pool',
-    pool: { acquire },
-  });
+  const credentials: Accounts<W>['credentials'] = ({ workload } = {}) => {
+    if (validateWorkload) validateWorkload(workload);
+    else if (workload !== undefined) {
+      throw new Error('"workload" needs the "limits" option.');
+    }
+    return {
+      type: 'pool',
+      pool: { acquire: request => acquire(request, workload) },
+    };
+  };
 
-  const acquire: CredentialPool['acquire'] = async ({
-    provider: providerId,
-    triedKeys,
-  }) => {
+  /** Runs on the account now: known in this process, or in all of them. */
+  const demandOf = async (row: AccountRow): Promise<number> => {
+    const stats = await limiterOf(row.id)?.stats();
+    return Math.max(
+      inFlight.get(row.id) ?? 0,
+      stats ? stats.active + stats.queued : 0,
+    );
+  };
+
+  const acquire = async (
+    { provider: providerId, triedKeys }: CredentialLeaseRequest,
+    workload: W | undefined,
+  ): Promise<CredentialLease> => {
     const provider = providerOf(providerId);
     const now = Date.now();
     const rows = (await db.accounts()).filter(
@@ -262,15 +317,26 @@ export function createAccounts(options: AccountsOptions): Accounts {
         ),
     );
     const unpaused = candidates.filter(row => !isFuture(row.pausedUntil));
-    const row = pickAccount(unpaused.length ? unpaused : candidates, inFlight);
+    const row = pickAccount(
+      await Promise.all(
+        (unpaused.length ? unpaused : candidates).map(async candidate => ({
+          row: candidate,
+          demand: await demandOf(candidate),
+        })),
+      ),
+    );
     if (!row) {
       await announcePool(providerId).catch(() => undefined);
       throw new NoAccountAvailableError(providerId, nextResetOf(rows));
     }
-    return lend(row, provider);
+    return lend(row, provider, workload);
   };
 
-  const lend = (row: AccountRow, provider: AccountProvider) => {
+  const lend = (
+    row: AccountRow,
+    provider: AccountProvider,
+    workload: W | undefined,
+  ) => {
     const key = keyOf(row.id);
     let accessToken: string | undefined;
     let writes: Promise<unknown> = Promise.resolve();
@@ -298,9 +364,18 @@ export function createAccounts(options: AccountsOptions): Accounts {
     };
 
     inFlight.set(row.id, (inFlight.get(row.id) ?? 0) + 1);
+    const limit = limiterOf(row.id);
     const lease: CredentialLease = {
       key,
       store: observed,
+      ...(limit
+        ? {
+            concurrency: {
+              limiter: limit.limiter,
+              ...(workload === undefined ? {} : { workload }),
+            },
+          }
+        : {}),
       onResponse({ status, headers }) {
         const lowercase = Object.fromEntries(
           Object.entries(headers).map(([name, value]) => [
@@ -633,7 +708,7 @@ export function createAccounts(options: AccountsOptions): Accounts {
         }
       : record;
 
-  const accounts: Accounts = {
+  const accounts: Accounts<W> = {
     credentials,
     list,
     check,
@@ -795,16 +870,15 @@ function stateEvent(
   }
 }
 
-/** Prefer accounts with quota left and few runs in this process. */
+/** Prefer accounts with quota left and little demand. */
 function pickAccount(
-  rows: readonly AccountRow[],
-  inFlight: ReadonlyMap<string, number>,
+  candidates: readonly { row: AccountRow; demand: number }[],
 ): AccountRow | undefined {
-  const weighted = rows.map(row => ({
+  const weighted = candidates.map(({ row, demand }) => ({
     row,
     weight:
       Math.max(MIN_HEADROOM, 1 - (usedPercentOf(row) ?? 0) / 100) /
-      (1 + (inFlight.get(row.id) ?? 0)),
+      (1 + demand),
   }));
   let remaining =
     Math.random() * weighted.reduce((sum, { weight }) => sum + weight, 0);
@@ -812,7 +886,7 @@ function pickAccount(
     remaining -= weight;
     if (remaining < 0) return row;
   }
-  return rows.at(-1);
+  return candidates.at(-1)?.row;
 }
 
 function pauseEnd(retryAfter: string | undefined): Date {

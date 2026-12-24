@@ -11,6 +11,8 @@ package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Initial version. `createAccounts` stores provider accounts in PostgreSQL and
   picks one for each run. It reads quotas, refreshes logins early, and sends
   events for low quota, lost logins, and an empty pool.
+- `limits`: concurrent requests, workloads, and requests per minute for each
+  account, shared by all processes.
 - Device login to add and reconnect accounts, for ChatGPT subscriptions
   through Codex.
 - `accounts.handler()`: an admin API on standard `Request` and `Response`.

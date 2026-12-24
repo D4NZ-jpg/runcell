@@ -10,6 +10,7 @@ import type { ExtensionFactory } from '@local/harness-pi-raw';
 import type { ConcurrencyEvent, ConcurrencyLimiter } from './concurrency.js';
 import { createConcurrencyLimiter } from './concurrency-limiter.js';
 import { createAgent } from './create-agent.js';
+import type { CredentialPool } from './credentials.js';
 import {
   ConcurrencyLeaseLostError,
   ConcurrencyLimiterError,
@@ -174,6 +175,64 @@ const requirePermit = (state: { active: number }) => () => {
 };
 
 describe('concurrency limits (end to end)', { timeout: 30_000 }, () => {
+  it('limits nested runs that share one login of a pool', async () => {
+    const agentLimit = trackedLimiter(1);
+    const loginLimit = trackedLimiter(1);
+    const pool: CredentialPool = {
+      acquire: () =>
+        Promise.resolve({
+          key: 'login',
+          store: {
+            withLock: async (_key, fn) => (await fn(undefined)).result,
+          },
+          concurrency: { limiter: loginLimit.limiter },
+          release: () => Promise.resolve(undefined),
+        }),
+    };
+    const onRequest = () => {
+      requirePermit(agentLimit.state)();
+      requirePermit(loginLimit.state)();
+    };
+    const probe: ProviderProbe = { calls: 0, onRequest };
+    const child = createAgent({
+      model: 'fake/model',
+      credentials: { type: 'pool', pool },
+      pi: { extensions: [fakeProvider(() => ({ text: 'child' }), probe)] },
+    });
+    const parent = createAgent({
+      model: 'fake/model',
+      credentials: { type: 'pool', pool },
+      concurrency: { limiter: agentLimit.limiter },
+      tools: {
+        spawnChild: {
+          description: 'Run a child agent.',
+          schema: z.object({}),
+          execute: async () => (await child.run({ prompt: 'child' })).text,
+        },
+      },
+      pi: {
+        extensions: [
+          fakeProvider(
+            ({ toolResults }) =>
+              toolResults === 0
+                ? { toolCall: { name: 'spawnChild', arguments: {} } }
+                : { text: 'done' },
+            probe,
+          ),
+        ],
+      },
+    });
+
+    const results = await Promise.all(
+      [1, 2, 3].map(() => parent.run({ prompt: 'go' })),
+    );
+
+    expect(results.map(({ text }) => text)).toEqual(['done', 'done', 'done']);
+    expect(probe.calls).toBe(9);
+    expect(loginLimit.state).toEqual({ active: 0, peak: 1 });
+    expect(agentLimit.state).toEqual({ active: 0, peak: 1 });
+  });
+
   it('runs a capacity-one parent/child without deadlock; tools hold no permit', async () => {
     const { limiter, state } = trackedLimiter(1);
     const events: ConcurrencyEvent[] = [];

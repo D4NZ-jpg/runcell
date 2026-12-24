@@ -22,6 +22,9 @@ All agents that use the same limiter share its slots. Use one limiter for
 each capacity that you must protect, for example one limiter for each
 provider account or model.
 
+To give each provider account its own limit when runs are spread over several
+accounts, use the [`limits` of `@runcell/accounts`](./accounts.md#limits-for-each-account).
+
 ## What a slot covers
 
 A slot covers **one active provider request**, including response

@@ -1,3 +1,4 @@
+import type { ConcurrencyOptions } from './concurrency.js';
 import { CredentialError } from './errors.js';
 
 /**
@@ -56,6 +57,13 @@ export interface CredentialLease {
   /** Key of the credential blob in `store`. */
   key: string;
   store: CredentialStore;
+  /**
+   * Limit for the requests that use this login. Applies on top of the
+   * agent's own `concurrency`: each request takes a slot from both, the
+   * agent's first. Child runs do not inherit it, because they acquire their
+   * own login.
+   */
+  concurrency?: ConcurrencyOptions;
   /**
    * Called for every provider response, before its body is read. Not every
    * transport reports responses, so treat this as a hint.

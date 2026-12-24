@@ -1,6 +1,11 @@
 import { PGlite } from '@electric-sql/pglite';
 import type { PostgresPool } from '@runcell/postgres-credentials';
-import { createAccounts, type AccountsOptions } from './accounts.js';
+import type { CredentialPool } from 'runcell';
+import {
+  createAccounts,
+  type Accounts,
+  type AccountsOptions,
+} from './accounts.js';
 import type { AccountsEvent } from './events.js';
 import {
   LoginRejectedError,
@@ -42,7 +47,19 @@ export function createDatabase() {
     pool: createPool(),
     table: `accounts_${setups}`,
     credentialsTable: `credentials_${setups}`,
+    concurrencyTablePrefix: `concurrency_${setups}`,
   };
+}
+
+export function poolOf(
+  accounts: Accounts,
+  options?: { workload?: string },
+): CredentialPool {
+  const source = accounts.credentials(options);
+  if (typeof source === 'string' || source.type !== 'pool') {
+    throw new Error('expected a pool');
+  }
+  return source.pool;
 }
 
 export const HOUR = 3_600_000;

@@ -11,7 +11,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Credential source `{ type: 'pool' }`. A `CredentialPool` lends one login to
   each run, sees provider responses, and can move the run to another login
   before it has produced text or executed a tool. `@runcell/accounts` provides
-  one.
+  one. A lease can carry its own `concurrency` limit, which applies on top of
+  the agent's.
 
 ## 1.15.0 - 2026-11-21
 

@@ -11,6 +11,7 @@ export { codexAccounts } from './codex.js';
 export { accountsSql } from './database.js';
 export type { AccountsEvent } from './events.js';
 export type { AccountsHandlerOptions } from './handler.js';
+export type { AccountLimits } from './limits.js';
 export {
   LoginRejectedError,
   type AccountFailure,
