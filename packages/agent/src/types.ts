@@ -75,7 +75,8 @@ export interface FinishEvent {
  * Fired when a credentials chain falls back to its next source after a
  * credential error. `from`/`to` are the source modes (e.g. `'shared'` →
  * `'env'`); `cause` is the error that triggered the hop. This is the signal
- * that a preferred credential source is dying.
+ * that a preferred credential source is dying. Both are `'pool'` when a
+ * credential pool moves the run to another login.
  */
 export interface CredentialFallbackEvent {
   from: string;

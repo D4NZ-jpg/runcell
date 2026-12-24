@@ -35,6 +35,49 @@ export interface CredentialStore {
   ): Promise<T>;
 }
 
+/** What a {@link CredentialPool} needs to pick a login for a run. */
+export interface CredentialLeaseRequest {
+  /** Provider id: the model prefix, for example `openai-codex`. */
+  provider: string;
+  runId: string;
+  /** Keys of the leases this run already tried. Do not return them again. */
+  triedKeys: readonly string[];
+  signal?: AbortSignal;
+}
+
+/** Status and headers of one provider response. */
+export interface ProviderResponseInfo {
+  status: number;
+  headers: Record<string, string>;
+}
+
+/** One login, lent to one run by a {@link CredentialPool}. */
+export interface CredentialLease {
+  /** Key of the credential blob in `store`. */
+  key: string;
+  store: CredentialStore;
+  /**
+   * Called for every provider response, before its body is read. Not every
+   * transport reports responses, so treat this as a hint.
+   */
+  onResponse?(response: ProviderResponseInfo): void;
+  /**
+   * Called once when the run is done with the login. Return `{ retry: true }`
+   * when the login caused `error` and another one can serve the run. Runcell
+   * then acquires a new lease, unless the run already produced text or
+   * executed a tool.
+   */
+  release(outcome: {
+    error?: unknown;
+  }): Promise<{ retry: boolean } | undefined>;
+}
+
+/** Picks a login for each run, for example from several accounts. */
+export interface CredentialPool {
+  /** Reject with a {@link CredentialError} when no login is available. */
+  acquire(request: CredentialLeaseRequest): Promise<CredentialLease>;
+}
+
 /**
  * How the agent should obtain provider credentials.
  *
@@ -45,6 +88,7 @@ export interface CredentialStore {
  * - `{ type: 'apiKeys' }` — explicit in-memory API keys (no refresh needed).
  * - `{ type: 'agentDir' }` — an explicit agent dir path holding `auth.json`.
  * - `{ type: 'shared' }` — a shared {@link CredentialStore} (OAuth in prod).
+ * - `{ type: 'pool' }` — a {@link CredentialPool} that picks a login per run.
  */
 export type CredentialSource =
   | 'local'
@@ -52,7 +96,8 @@ export type CredentialSource =
   | { type: 'env' }
   | { type: 'apiKeys'; keys: Record<string, string> }
   | { type: 'agentDir'; path: string }
-  | { type: 'shared'; key: string; store: CredentialStore };
+  | { type: 'shared'; key: string; store: CredentialStore }
+  | { type: 'pool'; pool: CredentialPool };
 
 /**
  * A single credential source, or a fallback chain of sources tried in
@@ -75,6 +120,7 @@ export type CredentialPlan =
   | { mode: 'apiKeys'; keys: Record<string, string> }
   | { mode: 'agentDir'; path: string }
   | { mode: 'shared'; key: string; store: CredentialStore }
+  | { mode: 'pool'; pool: CredentialPool }
   | { mode: 'chain'; sources: readonly ConcreteCredentialPlan[] };
 
 /** A {@link CredentialPlan} that is not itself a chain. */
@@ -187,6 +233,13 @@ function normalizeSource(
       }
       return { mode: 'shared', key: value.key, store: value.store };
     }
+
+    case 'pool':
+      if (typeof (value.pool as Partial<CredentialPool>).acquire !== 'function')
+        throw new CredentialError(
+          'pool credentials require a pool with an "acquire" function.',
+        );
+      return { mode: 'pool', pool: value.pool };
   }
 }
 

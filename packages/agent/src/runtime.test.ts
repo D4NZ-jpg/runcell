@@ -10,7 +10,13 @@ import type {
 import { asSchema, type FlexibleSchema } from '@ai-sdk/provider-utils';
 import { z } from 'zod';
 import type { ResolvedAgentConfig } from './create-agent.js';
-import type { AuthBlob, CredentialStore } from './credentials.js';
+import type {
+  AuthBlob,
+  ConcreteCredentialPlan,
+  CredentialLeaseRequest,
+  CredentialPool,
+  CredentialStore,
+} from './credentials.js';
 import type { RuncellRuntime, RuntimeRunInput } from './runtime.js';
 import type {
   AgentEvents,
@@ -1320,6 +1326,168 @@ describe('defaultRuntime', () => {
       ).rejects.toThrow('No API key');
       expect(fallbacks).toHaveLength(1);
       // Only the terminal failure reaches onError.
+      expect(errors).toHaveLength(1);
+    });
+  });
+
+  describe('credential pool', () => {
+    const answer = (agent: { submit: (data: unknown) => void }) => {
+      agent.submit({ ok: true });
+      return [];
+    };
+    const failWith = (message: string) => () => [
+      { type: 'error', error: new Error(message) },
+    ];
+
+    function createPool(keys: string[], retry = true) {
+      const requests: CredentialLeaseRequest[] = [];
+      const released: { key: string; error: string | undefined }[] = [];
+      const pool: CredentialPool = {
+        acquire: async request => {
+          requests.push(request);
+          const key = keys[requests.length - 1];
+          if (key === undefined) {
+            // Modules are reset per test, so use the runtime's own class.
+            const { CredentialError } = await import('./errors.js');
+            throw new CredentialError('no login available');
+          }
+          return {
+            key,
+            store: { withLock: vi.fn() },
+            release: ({ error }) => {
+              released.push({
+                key,
+                error: (error as Error | undefined)?.message,
+              });
+              return Promise.resolve({ retry });
+            },
+          };
+        },
+      };
+      return { pool, requests, released };
+    }
+
+    async function runWithPool(
+      pool: CredentialPool,
+      after: ConcreteCredentialPlan[] = [],
+    ) {
+      const fallbacks: { from: string; to: string }[] = [];
+      const errors: unknown[] = [];
+      const runtime = await loadRuntime();
+      const outcome = await runtime
+        .run(
+          createRuntimeInput(z.object({ ok: z.boolean() }), {
+            agentOptions: {
+              events: {
+                onCredentialFallback: ({ from, to }) =>
+                  fallbacks.push({ from, to }),
+                onError: error => errors.push(error),
+              },
+            },
+            config: {
+              credentials: {
+                mode: 'chain',
+                sources: [{ mode: 'pool', pool }, ...after],
+              },
+            },
+          }),
+        )
+        .then(
+          result => ({ data: result.data }),
+          (error: unknown) => ({ error: (error as Error).message }),
+        );
+      return { outcome, fallbacks, errors };
+    }
+
+    it('lends one login to the run and releases it', async () => {
+      const state = installRuntimeMocks([answer]);
+      const { pool, requests, released } = createPool(['a']);
+
+      const { outcome } = await runWithPool(pool);
+
+      expect(outcome).toEqual({ data: { ok: true } });
+      expect(state.piSettings[0]).toHaveProperty('piCredentials');
+      expect(requests).toEqual([
+        expect.objectContaining({ provider: 'anthropic', triedKeys: [] }),
+      ]);
+      expect(released).toEqual([{ key: 'a', error: undefined }]);
+    });
+
+    it('moves the run to another login when the pool asks for it', async () => {
+      installRuntimeMocks([failWith('usage limit'), answer]);
+      const { pool, requests, released } = createPool(['a', 'b']);
+
+      const { outcome, fallbacks, errors } = await runWithPool(pool);
+
+      expect(outcome).toEqual({ data: { ok: true } });
+      expect(requests[1]?.triedKeys).toEqual(['a']);
+      expect(requests[1]?.runId).toBe(requests[0]?.runId);
+      expect(released).toEqual([
+        { key: 'a', error: 'usage limit' },
+        { key: 'b', error: undefined },
+      ]);
+      expect(fallbacks).toEqual([{ from: 'pool', to: 'pool' }]);
+      expect(errors).toEqual([]);
+    });
+
+    it('fails when the pool does not ask for a retry', async () => {
+      installRuntimeMocks([failWith('overloaded')]);
+      const { pool, released } = createPool(['a', 'b'], false);
+
+      const { outcome, errors } = await runWithPool(pool);
+
+      expect(outcome).toEqual({ error: 'overloaded' });
+      expect(released).toHaveLength(1);
+      expect(errors).toHaveLength(1);
+    });
+
+    it.each([
+      { type: 'text-delta', id: 't', text: 'partial', delta: 'partial' },
+      {
+        type: 'tool-call',
+        toolCallId: 'c1',
+        toolName: 'bash',
+        input: { command: 'rm -rf build' },
+      },
+    ])('does not retry after $type', async part => {
+      installRuntimeMocks([
+        () => [part, { type: 'error', error: new Error('usage limit') }],
+      ]);
+      const { pool, requests } = createPool(['a', 'b']);
+
+      const { outcome, errors } = await runWithPool(pool);
+
+      expect(outcome).toEqual({ error: 'usage limit' });
+      expect(requests).toHaveLength(1);
+      expect(errors).toHaveLength(1);
+    });
+
+    it('falls back to the next source when no login is left', async () => {
+      installRuntimeMocks([failWith('usage limit'), answer]);
+      const { pool } = createPool(['a']);
+
+      const { outcome, fallbacks, errors } = await runWithPool(pool, [
+        { mode: 'apiKeys', keys: { anthropic: 'key' } },
+      ]);
+
+      expect(outcome).toEqual({ data: { ok: true } });
+      expect(fallbacks).toEqual([
+        { from: 'pool', to: 'pool' },
+        { from: 'pool', to: 'apiKeys' },
+      ]);
+      expect(errors).toEqual([]);
+    });
+
+    it('stops when the pool repeats a login', async () => {
+      installRuntimeMocks([failWith('usage limit')]);
+      const { pool, released } = createPool(['a', 'a']);
+
+      const { outcome, errors } = await runWithPool(pool);
+
+      expect(outcome).toEqual({
+        error: 'The credential pool returned "a" again after it failed.',
+      });
+      expect(released).toHaveLength(2);
       expect(errors).toHaveLength(1);
     });
   });
