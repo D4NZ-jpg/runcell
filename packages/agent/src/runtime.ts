@@ -42,7 +42,9 @@ import {
   type CredentialPool,
   type CredentialStore,
 } from './credentials.js';
+import type { ConcurrencyEvent } from './concurrency.js';
 import {
+  combineRunConcurrency,
   createRunConcurrency,
   type RunConcurrency,
 } from './concurrency-controller.js';
@@ -129,6 +131,8 @@ interface RunAttempt {
   credentials: SessionCredentials;
   progress: AttemptProgress;
   onProviderResponse?: CredentialLease['onResponse'];
+  /** The limit of the login that this attempt uses. */
+  concurrency?: CredentialLease['concurrency'];
   /**
    * Whether the run continues with another login after this failure. When
    * true, the attempt's failure is not emitted to `onError` (the fallback
@@ -293,6 +297,7 @@ async function runPoolAttempts(
           credentials: { mode: 'shared', key: lease.key, store: lease.store },
           progress,
           onProviderResponse: response => lease.onResponse?.(response),
+          ...(lease.concurrency ? { concurrency: lease.concurrency } : {}),
           willRetry: async error =>
             (await settle({ error })) || chain.canFallBack(error),
         },
@@ -458,14 +463,30 @@ async function runAttemptWithHarness({
   const events = mergeEvents(agentOptions.events, runOptions.events);
   const threadInternals = getThreadInternals(runOptions.thread);
   let succeeded = false;
-  const concurrency: RunConcurrency | undefined = runContext.concurrency
-    ? createRunConcurrency(
-        { ...runContext, concurrency: runContext.concurrency },
-        event => {
-          safeEmit(events?.onConcurrency, event);
+  const emitConcurrency = (event: ConcurrencyEvent) => {
+    safeEmit(events?.onConcurrency, event);
+  };
+  const loginLimit = runAttempt?.concurrency;
+  const concurrency: RunConcurrency | undefined = combineRunConcurrency(
+    [
+      runContext.concurrency,
+      loginLimit && {
+        limiter: loginLimit.limiter,
+        workload: loginLimit.workload,
+        metadata: {
+          ...runContext.concurrency?.metadata,
+          ...loginLimit.metadata,
         },
-      )
-    : undefined;
+      },
+    ]
+      .filter(limit => limit !== undefined)
+      .map(limit =>
+        createRunConcurrency(
+          { ...runContext, concurrency: limit },
+          emitConcurrency,
+        ),
+      ),
+  );
 
   // PDFs cannot be viewed through the engine's read tool (it reads text and
   // images), so seeded PDFs get a built-in page-rendering tool when the

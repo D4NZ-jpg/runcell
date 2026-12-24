@@ -1,3 +1,4 @@
+import { postgresConcurrencySchemaSql } from '@runcell/postgres-concurrency';
 import {
   postgresCredentialStoreSql,
   type PostgresPool,
@@ -45,6 +46,7 @@ function statements({
   quota_resets_at timestamptz,
   exhausted_until timestamptz,
   paused_until timestamptz,
+  next_request_at timestamptz,
   login_lost_at timestamptz,
   login_version integer NOT NULL DEFAULT 1,
   unreadable_at timestamptz,
@@ -64,8 +66,13 @@ function statements({
 }
 
 /** The table definitions, for a migration when `ensureSchema` is `false`. */
-export function accountsSql(options: TableOptions = {}): string {
-  return statements(options)
+export function accountsSql(
+  options: TableOptions & { concurrencyTablePrefix?: string } = {},
+): string {
+  return [
+    ...statements(options),
+    ...postgresConcurrencySchemaSql(options.concurrencyTablePrefix),
+  ]
     .map(statement => `${statement};\n`)
     .join('\n');
 }
@@ -194,6 +201,33 @@ export function openDatabase({
 
     setPaused: (id: string, until: Date) =>
       update(id, 'paused_until = $2::timestamptz', [until.toISOString()]),
+
+    /**
+     * Give the account's next start time to the caller. A pause moves it
+     * back. `burstMs` is how far an idle account may fall behind.
+     */
+    async reserveStart(
+      id: string,
+      {
+        spacingMs,
+        burstMs,
+        maxWaitMs,
+      }: { spacingMs: number; burstMs: number; maxWaitMs: number | undefined },
+    ): Promise<number | undefined> {
+      const ms = (param: string) =>
+        `(${param}::float8 * interval '1 millisecond')`;
+      // `greatest` ignores nulls.
+      const start = `greatest(next_request_at, paused_until, now() - ${ms('$3')})`;
+      const [row] = await query(
+        `UPDATE ${accounts} SET next_request_at = ${start} + ${ms('$2')}
+         WHERE id = $1
+           AND ($4::float8 IS NULL OR ${start} <= now() + ${ms('$4')})
+         RETURNING (extract(epoch from
+           next_request_at - ${ms('$2')} - now()) * 1000)::float8 AS wait_ms`,
+        [id, spacingMs, burstMs, maxWaitMs ?? null],
+      );
+      return row && Math.max(0, Number(row.wait_ms));
+    },
 
     setLoginLost: (id: string, loginVersion: number) =>
       update(

@@ -277,6 +277,7 @@ describe('an agent run on codex accounts', () => {
       onEvent: event => {
         sent.push(event.type);
       },
+      limits: { maxConcurrent: 1, requestsPerMinute: 600 },
     });
     const actor = 'dan';
     const add = async (name: string) => {
@@ -288,10 +289,14 @@ describe('an agent run on codex accounts', () => {
     await add('free');
 
     const fallbacks: string[] = [];
+    const slots: { type: string; limiter: string }[] = [];
     const agent = createAgent({
       model: 'openai-codex/gpt-5.6-luna',
       credentials: accounts.credentials(),
-      events: { onCredentialFallback: ({ to }) => fallbacks.push(to) },
+      events: {
+        onCredentialFallback: ({ to }) => fallbacks.push(to),
+        onConcurrency: ({ type, limiter }) => slots.push({ type, limiter }),
+      },
     });
     // Always start on the full account.
     vi.spyOn(Math, 'random').mockReturnValue(0.99);
@@ -301,6 +306,10 @@ describe('an agent run on codex accounts', () => {
     expect(text).toBe('hello');
     expect([...new Set(used)]).toEqual(['full', 'free']);
     expect(fallbacks).toEqual(['pool']);
+    const limitersOf = (type: string) =>
+      new Set(slots.filter(s => s.type === type).map(s => s.limiter));
+    expect(limitersOf('acquired').size).toBe(2);
+    expect(limitersOf('released')).toEqual(limitersOf('acquired'));
     expect(sent).toContain('account.exhausted');
     await expect(accounts.list()).resolves.toMatchObject({
       accounts: [

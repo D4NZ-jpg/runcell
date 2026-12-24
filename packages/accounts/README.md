@@ -80,6 +80,43 @@ paid API key as a fallback:
 credentials: [accounts.credentials(), { type: 'env' }];
 ```
 
+## Limits for each account
+
+By default, any number of runs can use an account at once. Set `limits` to cap
+the requests of each account, across all processes that share the database:
+
+```ts
+const accounts = createAccounts({
+  pool,
+  encryptionKey,
+  limits: {
+    maxConcurrent: 8,
+    requestsPerMinute: 150,
+    workloads: {
+      interactive: { reserved: 2, priority: 10, maxWaitMs: 60_000 },
+      background: { maxConcurrent: 6, maxWaitMs: 300_000 },
+    },
+  },
+});
+
+createAgent({
+  model,
+  credentials: accounts.credentials({ workload: 'background' }),
+});
+```
+
+- `requestsPerMinute` spaces the starts evenly, after a burst of at most
+  `maxConcurrent` requests. Retries that the provider client makes inside one
+  request are not counted.
+- After a `429`, new requests on the account wait until the pause ends.
+- The other options are those of [Concurrency limits](https://runcell.run/concurrency). A wait that
+  is longer than `maxWaitMs` or the run's `timeoutMs` fails the run with
+  `ConcurrencyTimeoutError`. The run does not move to another account.
+- New runs prefer accounts with fewer active and waiting requests.
+- If the agent has its own `concurrency`, each request needs a slot from both.
+- Every account gets the same limits. To change them, deploy the new values.
+  While old and new processes run together, each applies its own.
+
 ## Status
 
 | Status       | Meaning                                     | What to do                 |
@@ -158,16 +195,18 @@ own. In a framework with server components, add `'use client'` to
 
 ## Options
 
-| Option             | Default               | Description                                                      |
-| ------------------ | --------------------- | ---------------------------------------------------------------- |
-| `pool`             | required              | A `pg.Pool` or compatible pool. One connection is enough.        |
-| `encryptionKey`    | required              | Encrypts the stored logins.                                      |
-| `onEvent`          |                       | Receives every [event](#events).                                 |
-| `providers`        | `[codexAccounts()]`   | Implement `AccountProvider` to add another provider.             |
-| `table`            | `runcell_accounts`    | Table of the accounts. `<table>_state` is created too.           |
-| `credentialsTable` | `runcell_credentials` | Table of the encrypted logins.                                   |
-| `ensureSchema`     | `true`                | Create the tables on first use. Or run `accountsSql()` yourself. |
-| `lockTimeoutMs`    | `30000`               | Longest wait for another process that refreshes the same login.  |
+| Option                   | Default               | Description                                                      |
+| ------------------------ | --------------------- | ---------------------------------------------------------------- |
+| `pool`                   | required              | A `pg.Pool` or compatible pool. One connection is enough.        |
+| `encryptionKey`          | required              | Encrypts the stored logins.                                      |
+| `onEvent`                |                       | Receives every [event](#events).                                 |
+| `providers`              | `[codexAccounts()]`   | Implement `AccountProvider` to add another provider.             |
+| `limits`                 | none                  | Caps the requests of [each account](#limits-for-each-account).   |
+| `concurrencyTablePrefix` | `runcell_concurrency` | Prefix of the tables that `limits` uses.                         |
+| `table`                  | `runcell_accounts`    | Table of the accounts. `<table>_state` is created too.           |
+| `credentialsTable`       | `runcell_credentials` | Table of the encrypted logins.                                   |
+| `ensureSchema`           | `true`                | Create the tables on first use. Or run `accountsSql()` yourself. |
+| `lockTimeoutMs`          | `30000`               | Longest wait for another process that refreshes the same login.  |
 
 ## Before you use it
 
@@ -179,8 +218,7 @@ own. In a framework with server components, add `'use client'` to
   a CLI: sign in through the panel instead of copying `auth.json`.
 - **Device login must be on.** For ChatGPT, turn on device code login in the
   security settings, or in the workspace permissions for a business account.
-- **Request limits are separate.** The package does not limit concurrent
-  requests for each account. See [Concurrency limits](https://runcell.run/concurrency).
-- **Two logouts remain possible.** A process can stop between a refresh and its
-  save, and two processes can refresh the same login while the database is
-  down. The early refresh makes both rare.
+- **A logout remains possible in three cases.** A process stops between a
+  refresh and its save, two processes refresh the same login while the database
+  is down, or another process uses the old token right after a failed save. The
+  early refresh makes them rare.

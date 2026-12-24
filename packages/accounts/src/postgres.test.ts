@@ -1,0 +1,108 @@
+import { describe, expect, it } from 'vitest';
+import { createAccounts } from './accounts.js';
+import { createProvider, poolOf } from './testing.fixture.js';
+
+/** Opt in with `RUNCELL_PG_TEST_URL`, like the other Postgres suites. */
+const connectionString = process.env.RUNCELL_PG_TEST_URL;
+
+describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
+  it('creates the tables once when many processes start together', async () => {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString, max: 40 });
+    const prefix = `accounts_race_${Date.now()}`;
+    try {
+      for (let round = 0; round < 10; round += 1) {
+        const table = `${prefix}_${round}`;
+        const results = await Promise.allSettled(
+          Array.from({ length: 12 }, () =>
+            createAccounts({
+              pool,
+              encryptionKey: 'secret',
+              table,
+              credentialsTable: `${table}_c`,
+            }).list(),
+          ),
+        );
+        expect(results.filter(({ status }) => status === 'rejected')).toEqual(
+          [],
+        );
+        await pool.query(
+          `DROP TABLE "${table}", "${table}_c", "${table}_state"`,
+        );
+      }
+    } finally {
+      await pool.end();
+    }
+  }, 30_000);
+
+  it('limits an account across processes', async () => {
+    const { default: pg } = await import('pg');
+    // Separate pools stand for separate processes.
+    const pools = Array.from(
+      { length: 4 },
+      () => new pg.Pool({ connectionString, max: 4 }),
+    );
+    const table = `accounts_limit_${Date.now()}`;
+    const fake = createProvider();
+    const processes = pools.map(pool =>
+      createAccounts({
+        pool,
+        encryptionKey: 'secret',
+        providers: [fake.provider],
+        table,
+        credentialsTable: `${table}_c`,
+        concurrencyTablePrefix: `${table}_l`,
+        limits: { maxConcurrent: 3, requestsPerMinute: 1200 },
+      }),
+    );
+    try {
+      fake.approve('a');
+      const [first] = processes;
+      const login = await first?.startLogin({}, { actor: 'dan' });
+      await first?.pollLogin(login?.loginId ?? '', { actor: 'dan' });
+
+      let active = 0;
+      let peak = 0;
+      const starts: number[] = [];
+      await Promise.all(
+        Array.from({ length: 40 }, async (_, index) => {
+          const accounts = processes[index % processes.length];
+          if (!accounts) return;
+          const lease = await poolOf(accounts).acquire({
+            provider: 'fake',
+            runId: `run-${index}`,
+            triedKeys: [],
+          });
+          const slot = await lease.concurrency?.limiter.acquire({
+            workload: undefined,
+            runId: `run-${index}`,
+            rootRunId: `run-${index}`,
+            parentRunId: undefined,
+            requestId: `request-${index}`,
+            metadata: {},
+            timeoutMs: undefined,
+            signal: new AbortController().signal,
+          });
+          starts.push(performance.now());
+          active += 1;
+          peak = Math.max(peak, active);
+          await new Promise(resolve => setTimeout(resolve, 20));
+          active -= 1;
+          if (slot) await lease.concurrency?.limiter.release(slot);
+          await lease.release({});
+        }),
+      );
+
+      expect(starts).toHaveLength(40);
+      expect(peak).toBeLessThanOrEqual(3);
+      // 50 ms apart after a burst of 3. A lost update would shorten this.
+      const duration = Math.max(...starts) - Math.min(...starts);
+      expect(duration).toBeGreaterThan(37 * 50 - 60);
+    } finally {
+      await pools[0]?.query(
+        `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state", "${table}_l_limiters", "${table}_l_entries"`,
+      );
+      await Promise.all(pools.map(pool => pool.end()));
+    }
+  }, 60_000);
+});

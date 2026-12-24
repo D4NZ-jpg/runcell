@@ -5,7 +5,11 @@ import type {
   ConcurrencyLimiter,
   ConcurrencyRequest,
 } from './concurrency.js';
-import { createRunConcurrency } from './concurrency-controller.js';
+import {
+  combineRunConcurrency,
+  createRunConcurrency,
+  type RunConcurrency,
+} from './concurrency-controller.js';
 import {
   ConcurrencyConfigError,
   ConcurrencyLeaseLostError,
@@ -49,10 +53,8 @@ function setup(
 }
 
 const types = (events: ConcurrencyEvent[]) => events.map(e => e.type);
-const admit = (
-  run: ReturnType<typeof createRunConcurrency>,
-  signal?: AbortSignal,
-) => run.gate.admit({ model: { provider: 'x', id: 'y' }, signal });
+const admit = (run: RunConcurrency, signal?: AbortSignal) =>
+  run.gate.admit({ model: { provider: 'x', id: 'y' }, signal });
 
 afterEach(() => {
   vi.useRealTimers();
@@ -297,5 +299,77 @@ describe('createRunConcurrency', () => {
       acquire: () => Promise.resolve({ id: 'x', ttlMs: 0 } as ConcurrencyLease),
     });
     await expect(admit(run)).rejects.toBeInstanceOf(ConcurrencyLimiterError);
+  });
+});
+
+describe('combineRunConcurrency', () => {
+  function combined(
+    first: Partial<ConcurrencyLimiter>,
+    second: Partial<ConcurrencyLimiter>,
+  ) {
+    const run = combineRunConcurrency([setup(first).run, setup(second).run]);
+    if (!run) throw new Error('expected a combined limit');
+    return run;
+  }
+
+  it('takes a slot from each limit in order and returns both', async () => {
+    const calls: string[] = [];
+    const limiter = (name: string): Partial<ConcurrencyLimiter> => ({
+      acquire: () => {
+        calls.push(`acquire ${name}`);
+        return Promise.resolve(lease(name));
+      },
+      release: ({ id }) => {
+        calls.push(`release ${id}`);
+        return Promise.resolve();
+      },
+    });
+    const permit = await admit(combined(limiter('agent'), limiter('login')));
+    expect(calls).toEqual(['acquire agent', 'acquire login']);
+    await permit.release('completed');
+    expect(calls.slice(2).sort()).toEqual(['release agent', 'release login']);
+  });
+
+  it('returns the first slot when the second limit fails', async () => {
+    const release = vi.fn(() => Promise.resolve());
+    const run = combined(
+      { release },
+      {
+        acquire: () => Promise.reject(new ConcurrencyQueueFullError('full')),
+      },
+    );
+    await expect(admit(run)).rejects.toBeInstanceOf(ConcurrencyQueueFullError);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(run.failure()).toBeInstanceOf(ConcurrencyQueueFullError);
+  });
+
+  it('stops the request when either slot is lost', async () => {
+    const release = vi.fn(() => Promise.resolve());
+    const run = combined(
+      { release },
+      {
+        acquire: () => Promise.resolve(lease('short', 20)),
+        renew: () => Promise.resolve(undefined),
+      },
+    );
+    const permit = await admit(run);
+    await vi.waitFor(() => {
+      expect(permit.signal.aborted).toBe(true);
+    });
+    expect(run.failure()).toBeInstanceOf(ConcurrencyLeaseLostError);
+    await run.dispose();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops waiting for the second slot when the first one is lost', async () => {
+    const run = combined(
+      {
+        acquire: () => Promise.resolve(lease('short', 20)),
+        renew: () => Promise.resolve(undefined),
+      },
+      { acquire: () => new Promise(() => undefined) },
+    );
+    await expect(admit(run)).rejects.toBeInstanceOf(ConcurrencyLeaseLostError);
+    expect(run.failure()).toBeInstanceOf(ConcurrencyLeaseLostError);
   });
 });

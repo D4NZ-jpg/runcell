@@ -378,6 +378,53 @@ export function createRunConcurrency(
   };
 }
 
+/**
+ * Require a slot from every part for each request, taken in order. All runs
+ * use the same order (the agent's limit, then the login's), so two runs never
+ * hold a slot that the other one waits for.
+ */
+export function combineRunConcurrency(
+  parts: readonly RunConcurrency[],
+): RunConcurrency | undefined {
+  if (parts.length < 2) return parts[0];
+  return {
+    gate: {
+      async admit(request) {
+        const permits: PiProviderRequestPermit[] = [];
+        const release: PiProviderRequestPermit['release'] = async outcome => {
+          await Promise.all(permits.map(permit => permit.release(outcome)));
+        };
+        try {
+          for (const part of parts) {
+            // A slot that is already held can be lost during the next wait.
+            const signals = [request.signal, ...permits.map(p => p.signal)];
+            permits.push(
+              await part.gate.admit({
+                ...request,
+                signal: AbortSignal.any(
+                  signals.filter(signal => signal !== undefined),
+                ),
+              }),
+            );
+          }
+        } catch (error) {
+          await release('cancelled');
+          throw error;
+        }
+        return {
+          signal: AbortSignal.any(permits.map(permit => permit.signal)),
+          release,
+        };
+      },
+    },
+    failure: () =>
+      parts.map(part => part.failure()).find(error => error !== undefined),
+    async dispose() {
+      await Promise.all(parts.map(part => part.dispose()));
+    },
+  };
+}
+
 function isValidLease(value: unknown): value is ConcurrencyLease {
   if (value == null || typeof value !== 'object') return false;
   const lease = value as Partial<ConcurrencyLease>;

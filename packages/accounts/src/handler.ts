@@ -14,7 +14,10 @@ const MAX_TEXT_LENGTH = 500;
 
 /** Handlers for one route. They use only the standard web types. */
 export function createHandler(
-  accounts: Accounts,
+  accounts: Pick<
+    Accounts,
+    'list' | 'disable' | 'enable' | 'startLogin' | 'pollLogin'
+  >,
   { authorize }: AccountsHandlerOptions,
 ) {
   if (typeof authorize !== 'function') {

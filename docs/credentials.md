@@ -320,5 +320,8 @@ produced text or executed a tool. Each move fires `onCredentialFallback` with
 `CredentialError`, a [fallback chain](#fallback-chain) moves on to its next
 source.
 
+A lease can also have `concurrency`, a [limiter](./concurrency.md) for the
+requests that use this login. It applies on top of the agent's own limit.
+
 `onResponse` is a hint. Pi can use a WebSocket for some providers, and then it
 reports no responses.
