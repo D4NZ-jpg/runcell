@@ -54,3 +54,16 @@ validates both the structured result and returned file.
 ```bash
 npm run example:08
 ```
+
+## Accounts example
+
+`example:12` serves the [accounts](./accounts.md) panel on
+`http://127.0.0.1:4312`. It needs no database server. You can add an account
+with a device login, check its quota, and run a prompt on it.
+
+```bash
+npm run example:12
+```
+
+Use an account that no other system refreshes. Logins are stored encrypted in
+`.local/accounts-example`.

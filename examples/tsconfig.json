@@ -3,9 +3,18 @@
   "compilerOptions": {
     "noEmit": true,
     "paths": {
-      "runcell": ["../packages/agent/dist/index.d.ts"]
-    }
+      "runcell": ["../packages/agent/dist/index.d.ts"],
+      "@runcell/accounts": ["../packages/accounts/dist/index.d.ts"],
+      "@runcell/accounts/react": ["../packages/accounts/dist/react.d.ts"]
+    },
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },
-  "include": ["*.ts"],
+  "include": [
+    "*.ts",
+    "12-accounts/*.ts",
+    "12-accounts/*.tsx",
+    "../packages/accounts/components/css.d.ts"
+  ],
   "exclude": ["node_modules"]
 }
