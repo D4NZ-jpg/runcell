@@ -4,6 +4,31 @@ All notable changes to `@runcell/postgres-credentials` are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- `store.replace(key, blob)` stores a new login. With
+  `{ overwriteUnreadable: true }` it also replaces a row that was encrypted
+  with another secret.
+- `CredentialDecryptError`, thrown when the stored blob cannot be decrypted.
+  It extends runcell's `CredentialError`, so a credentials chain falls back to
+  its next source.
+
+### Changed
+
+- An update made during a database outage is now saved on the next healthy
+  call if the row has not changed. Before, it was discarded, which left a
+  consumed refresh token in the database.
+
+### Fixed
+
+- A refresh token is no longer sent twice when the save fails after a refresh.
+  The callback runs at most once, and the rotated blob is saved again.
+- Concurrent calls in one process no longer refresh with the same token during
+  an outage.
+- `cacheFallback` now recognizes the connection errors of postgres.js.
+
 ## 0.2.0 - 2026-09-02
 
 ### Added

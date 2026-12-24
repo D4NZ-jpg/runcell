@@ -2,9 +2,10 @@
  * `CredentialStore.withLock` callbacks must return a Promise, so async
  * arrows without awaits are inherent to exercising the contract. */
 import { describe, expect, it, vi } from 'vitest';
-import type { AuthBlob } from 'runcell';
+import { CredentialError, type AuthBlob } from 'runcell';
 import {
   createPostgresCredentialStore,
+  CredentialDecryptError,
   postgresCredentialStoreSql,
   type PostgresClient,
   type PostgresPool,
@@ -18,6 +19,16 @@ interface FakeDb {
   rows: Map<string, AuthBlob | null>;
   /** When set, `pool.connect` rejects with this error. */
   connectError?: Error & { code?: string };
+  /**
+   * Fail the next `times` transactions at this statement. A failed `COMMIT`
+   * with `applied` keeps the write, like a lost acknowledgement.
+   */
+  failure?: {
+    at: 'UPDATE' | 'COMMIT';
+    code: string;
+    times: number;
+    applied?: boolean;
+  };
 }
 
 function createFakeDb(): FakeDb {
@@ -27,9 +38,24 @@ function createFakeDb(): FakeDb {
     pool: {
       async connect(): Promise<PostgresClient> {
         if (db.connectError) throw db.connectError;
+        let write: { key: string; blob: AuthBlob } | undefined;
+        const commit = () => {
+          if (write) db.rows.set(write.key, write.blob);
+          write = undefined;
+        };
         return {
           async query(sql, params) {
             db.queries.push({ sql, ...(params ? { params } : {}) });
+            const { failure } = db;
+            if (failure && failure.times > 0 && sql.startsWith(failure.at)) {
+              failure.times -= 1;
+              if (failure.applied) commit();
+              throw Object.assign(new Error('connection lost'), {
+                code: failure.code,
+              });
+            }
+            if (sql === 'COMMIT') commit();
+            if (sql === 'ROLLBACK') write = undefined;
             if (sql.startsWith('INSERT INTO')) {
               const key = params?.[0] as string;
               if (!db.rows.has(key)) db.rows.set(key, null);
@@ -42,7 +68,7 @@ function createFakeDb(): FakeDb {
             }
             if (sql.startsWith('UPDATE')) {
               const [key, json] = params as [string, string];
-              db.rows.set(key, JSON.parse(json) as AuthBlob);
+              write = { key, blob: JSON.parse(json) as AuthBlob };
               return { rows: [] };
             }
             return { rows: [] };
@@ -63,6 +89,29 @@ const blobA: AuthBlob = {
 const blobB: AuthBlob = {
   anthropic: { type: 'oauth', access: 'a2', refresh: 'r2', expires: 2 },
 };
+
+/** An OAuth provider that refuses a refresh token it has already seen. */
+function createProvider() {
+  const sent: string[] = [];
+  const blob = (turn: number): AuthBlob => ({
+    anthropic: {
+      type: 'oauth',
+      access: `a${turn}`,
+      refresh: `r${turn}`,
+      expires: turn,
+    },
+  });
+  return {
+    sent,
+    initial: blob(0),
+    refresh: async (current: AuthBlob | undefined) => {
+      const { refresh } = current?.anthropic as { refresh: string };
+      if (sent.includes(refresh)) throw new Error('refresh_token_reused');
+      sent.push(refresh);
+      return { result: undefined, next: blob(sent.length) };
+    },
+  };
+}
 
 describe('createPostgresCredentialStore', () => {
   it('reads the current blob under a row lock and returns the result', async () => {
@@ -194,9 +243,169 @@ describe('createPostgresCredentialStore', () => {
     }));
     expect(seenNext).toEqual(blobB);
 
-    // ...but is never written back: the database still holds blobA.
+    // ...and the next healthy call saves it.
     db.connectError = undefined;
     expect(db.rows.get('agent-1')).toEqual(blobA);
+    await store.withLock('agent-1', async () => ({ result: 0 }));
+    expect(db.rows.get('agent-1')).toEqual(blobB);
+  });
+
+  it('drops an outage update when another writer changed the row', async () => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({ pool: db.pool });
+    await store.withLock('agent-1', async () => ({ result: 0, next: blobA }));
+
+    db.connectError = Object.assign(new Error('down'), {
+      code: 'ECONNREFUSED',
+    });
+    await store.withLock('agent-1', async () => ({ result: 0, next: blobB }));
+    db.connectError = undefined;
+    const other: AuthBlob = { openai: { type: 'api_key', key: 'new' } };
+    db.rows.set('agent-1', other);
+
+    const seen = await store.withLock('agent-1', async current => ({
+      result: current,
+    }));
+    expect(seen).toEqual(other);
+    expect(db.rows.get('agent-1')).toEqual(other);
+  });
+
+  it('runs concurrent calls one at a time during an outage', async () => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({ pool: db.pool });
+    const provider = createProvider();
+    await store.withLock('agent-1', async () => ({
+      result: 0,
+      next: provider.initial,
+    }));
+
+    db.connectError = Object.assign(new Error('down'), {
+      code: 'ECONNREFUSED',
+    });
+    await Promise.all([
+      store.withLock('agent-1', provider.refresh),
+      store.withLock('agent-1', provider.refresh),
+    ]);
+    expect(provider.sent).toEqual(['r0', 'r1']);
+  });
+
+  it.each([
+    { at: 'UPDATE', code: 'ECONNRESET' },
+    { at: 'UPDATE', code: 'CONNECTION_CLOSED' },
+    { at: 'COMMIT', code: 'ECONNRESET' },
+    { at: 'COMMIT', code: 'ECONNRESET', applied: true },
+  ] as const)(
+    'never sends a refresh token twice when the save fails: %o',
+    async failure => {
+      const db = createFakeDb();
+      const store = createPostgresCredentialStore({
+        pool: db.pool,
+        encryptionKey: 'secret',
+        cacheFallback: false,
+      });
+      const provider = createProvider();
+      await store.withLock('agent-1', async () => ({
+        result: 0,
+        next: provider.initial,
+      }));
+
+      db.failure = { ...failure, times: 1 };
+      await store.withLock('agent-1', provider.refresh);
+      expect(provider.sent).toEqual(['r0']);
+
+      // Another process reads the rotated token from the database.
+      const other = createPostgresCredentialStore({
+        pool: db.pool,
+        encryptionKey: 'secret',
+      });
+      await other.withLock('agent-1', provider.refresh);
+      expect(provider.sent).toEqual(['r0', 'r1']);
+    },
+  );
+
+  it('keeps a rotated blob until a later call can save it', async () => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({
+      pool: db.pool,
+      cacheFallback: false,
+    });
+    const provider = createProvider();
+    await store.withLock('agent-1', async () => ({
+      result: 0,
+      next: provider.initial,
+    }));
+
+    db.failure = { at: 'UPDATE', code: 'ECONNRESET', times: Infinity };
+    await expect(store.withLock('agent-1', provider.refresh)).rejects.toThrow(
+      'connection lost',
+    );
+    delete db.failure;
+
+    await store.withLock('agent-1', provider.refresh);
+    expect(provider.sent).toEqual(['r0', 'r1']);
+  });
+
+  it('does not run fn again when fn itself fails with a network error', async () => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({ pool: db.pool });
+    await store.withLock('agent-1', async () => ({ result: 0, next: blobA }));
+
+    const fn = vi.fn(async () => {
+      throw Object.assign(new Error('provider reset'), { code: 'ECONNRESET' });
+    });
+    await expect(store.withLock('agent-1', fn)).rejects.toThrow(
+      'provider reset',
+    );
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it('replaces the stored blob', async () => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({ pool: db.pool });
+    await store.withLock('agent-1', async () => ({ result: 0, next: blobA }));
+
+    await store.replace('agent-1', blobB);
+    expect(db.rows.get('agent-1')).toEqual(blobB);
+  });
+
+  it('replaces an unreadable row only when asked to', async () => {
+    const db = createFakeDb();
+    const old = createPostgresCredentialStore({
+      pool: db.pool,
+      encryptionKey: 'old-key',
+    });
+    await old.withLock('agent-1', async () => ({ result: 0, next: blobA }));
+
+    const store = createPostgresCredentialStore({
+      pool: db.pool,
+      encryptionKey: 'new-key',
+    });
+    await expect(store.replace('agent-1', blobB)).rejects.toBeInstanceOf(
+      CredentialDecryptError,
+    );
+
+    await store.replace('agent-1', blobB, { overwriteUnreadable: true });
+    const seen = await store.withLock('agent-1', async current => ({
+      result: current,
+    }));
+    expect(seen).toEqual(blobB);
+  });
+
+  it('never replaces an encrypted row with plaintext', async () => {
+    const db = createFakeDb();
+    const encrypted = createPostgresCredentialStore({
+      pool: db.pool,
+      encryptionKey: 'secret',
+    });
+    await encrypted.withLock('agent-1', async () => ({
+      result: 0,
+      next: blobA,
+    }));
+
+    const plain = createPostgresCredentialStore({ pool: db.pool });
+    await expect(
+      plain.replace('agent-1', blobB, { overwriteUnreadable: true }),
+    ).rejects.toBeInstanceOf(CredentialDecryptError);
   });
 
   it('rethrows unavailable errors when there is no cached blob', async () => {
@@ -277,6 +486,9 @@ describe('createPostgresCredentialStore', () => {
     await expect(
       wrong.withLock('agent-1', async () => ({ result: 0 })),
     ).rejects.toThrow('Failed to decrypt');
+    await expect(
+      wrong.withLock('agent-1', async () => ({ result: 0 })),
+    ).rejects.toBeInstanceOf(CredentialError);
 
     const missing = createPostgresCredentialStore({ pool: db.pool });
     await expect(
@@ -399,6 +611,41 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
         result: (current?.anthropic as { access: string }).access,
       }));
       expect(final).toBe('20');
+    } finally {
+      await pool.query(`DROP TABLE IF EXISTS "${table}"`);
+      await pool.end();
+    }
+  });
+
+  it('saves a rotated token after the server drops the connection', async () => {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString: pgUrl, max: 10 });
+    pool.on('error', () => undefined);
+    pool.on('connect', client => client.on('error', () => undefined));
+    const table = `runcell_credentials_test_drop_${Date.now()}`;
+    const options = { pool, table, encryptionKey: 'secret' };
+    const store = createPostgresCredentialStore(options);
+    const provider = createProvider();
+
+    try {
+      await store.withLock('k', async () => ({
+        result: 0,
+        next: provider.initial,
+      }));
+      await store.withLock('k', async current => {
+        const update = await provider.refresh(current);
+        await pool.query(
+          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+           WHERE pid <> pg_backend_pid() AND state = 'idle in transaction'
+             AND query LIKE $1`,
+          [`%${table}%`],
+        );
+        return update;
+      });
+
+      const other = createPostgresCredentialStore(options);
+      await other.withLock('k', provider.refresh);
+      expect(provider.sent).toEqual(['r0', 'r1']);
     } finally {
       await pool.query(`DROP TABLE IF EXISTS "${table}"`);
       await pool.end();
