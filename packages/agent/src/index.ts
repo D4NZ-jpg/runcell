@@ -106,6 +106,10 @@ export type {
   CredentialPlan,
   ConcreteCredentialPlan,
   CredentialStore,
+  CredentialPool,
+  CredentialLease,
+  CredentialLeaseRequest,
+  ProviderResponseInfo,
   AuthBlob,
   StoredCredential,
 } from './credentials.js';

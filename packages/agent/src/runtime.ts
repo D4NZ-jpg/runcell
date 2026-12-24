@@ -20,6 +20,7 @@ import type {
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import {
   createPi,
+  type ExtensionFactory,
   getPiSessionUsageTotals,
   PI_SILENT_TURN_ABORT_REASON,
   type PiCredentialStore,
@@ -36,6 +37,9 @@ import {
   credentialPlanSources,
   type AuthBlob,
   type ConcreteCredentialPlan,
+  type CredentialLease,
+  type CredentialPlan,
+  type CredentialPool,
   type CredentialStore,
 } from './credentials.js';
 import {
@@ -122,16 +126,26 @@ export interface RuntimeRunInput {
 }
 
 interface RunAttempt {
-  credentials: ConcreteCredentialPlan;
+  credentials: SessionCredentials;
+  progress: AttemptProgress;
+  onProviderResponse?: CredentialLease['onResponse'];
+  /**
+   * Whether the run continues with another login after this failure. When
+   * true, the attempt's failure is not emitted to `onError` (the fallback
+   * event carries it instead).
+   */
+  willRetry: (failure: unknown) => boolean | Promise<boolean>;
+}
+
+/** What an attempt already did that a retry would repeat. */
+interface AttemptProgress {
   /** Set once any tool other than submitResult has executed. */
   toolExecuted: boolean;
-  /**
-   * Whether a credential failure of this attempt would be retried on the
-   * next source. When true, the attempt's failure is not emitted to
-   * `onError` (the fallback event carries it instead).
-   */
-  hasNextSource: boolean;
+  textProduced: boolean;
 }
+
+/** Credentials of one harness session: a pool is resolved to a lease first. */
+type SessionCredentials = Exclude<ConcreteCredentialPlan, { mode: 'pool' }>;
 
 export interface RuncellRuntime {
   run(input: RuntimeRunInput): Promise<RunResult<unknown>>;
@@ -180,24 +194,31 @@ async function runCredentialAttempts(
 ): Promise<RunResult<unknown>> {
   for (const [index, source] of sources.entries()) {
     const next = sources[index + 1];
-    const attempt: RunAttempt = {
-      credentials: source,
-      toolExecuted: false,
-      hasNextSource: next !== undefined,
-    };
+    let progress = newProgress();
+    // A credentials chain retries the run on the next source when the
+    // failure is a credential error and no tool has executed yet;
+    // retrying after a tool ran would repeat its side effects.
+    const canFallBack = (error: unknown) =>
+      next !== undefined &&
+      !progress.toolExecuted &&
+      isCredentialFailure(error);
     try {
+      if (source.mode === 'pool') {
+        return await runPoolAttempts(input, source.pool, events, {
+          start: () => (progress = newProgress()),
+          canFallBack,
+        });
+      }
+      const attempt: RunAttempt = {
+        credentials: source,
+        progress,
+        willRetry: canFallBack,
+      };
       return await runWithHarness({ ...input, attempt });
     } catch (error) {
-      // A credentials chain retries the run on the next source when the
-      // failure is a credential error and no tool has executed yet;
-      // retrying after a tool ran would repeat its side effects.
-      if (
-        next !== undefined &&
-        !attempt.toolExecuted &&
-        isCredentialFailure(error)
-      ) {
+      if (next !== undefined && canFallBack(error)) {
         safeEmit(events?.onCredentialFallback, {
-          from: attempt.credentials.mode,
+          from: source.mode,
           to: next.mode,
           cause: error,
         });
@@ -215,6 +236,98 @@ async function runCredentialAttempts(
   }
   // Unreachable: the loop returns or throws on the last source.
   throw new Error('credentials chain exhausted without a result.');
+}
+
+function newProgress(): AttemptProgress {
+  return { toolExecuted: false, textProduced: false };
+}
+
+/**
+ * Run on logins from a pool. The pool decides after each failure whether the
+ * login caused it. The run moves to another login only while it has no
+ * visible effects: no text and no executed tool.
+ */
+async function runPoolAttempts(
+  input: RuntimeRunInput & { context: RunContext },
+  pool: CredentialPool,
+  events: AgentEvents | undefined,
+  chain: {
+    /** Begin tracking a new attempt. */
+    start: () => AttemptProgress;
+    /** Whether the chain's next source takes over after this error. */
+    canFallBack: (error: unknown) => boolean;
+  },
+): Promise<RunResult<unknown>> {
+  const triedKeys: string[] = [];
+  for (;;) {
+    const progress = chain.start();
+    const lease = await acquireLease(input, pool, triedKeys).catch(
+      (error: unknown) => {
+        if (!chain.canFallBack(error)) safeEmit(events?.onError, error);
+        throw error;
+      },
+    );
+    triedKeys.push(lease.key);
+
+    let settled: Promise<boolean> | undefined;
+    /** Release the lease once. Returns whether to try another login. */
+    const settle = (outcome: { error?: unknown }) =>
+      (settled ??= (async () => {
+        try {
+          const decision = await lease.release(outcome);
+          return (
+            decision?.retry === true &&
+            !progress.toolExecuted &&
+            !progress.textProduced &&
+            input.context.signal?.aborted !== true
+          );
+        } catch {
+          return false;
+        }
+      })());
+
+    try {
+      const result = await runWithHarness({
+        ...input,
+        attempt: {
+          credentials: { mode: 'shared', key: lease.key, store: lease.store },
+          progress,
+          onProviderResponse: response => lease.onResponse?.(response),
+          willRetry: async error =>
+            (await settle({ error })) || chain.canFallBack(error),
+        },
+      });
+      await settle({});
+      return result;
+    } catch (error) {
+      if (!(await settle({ error }))) throw error;
+      safeEmit(events?.onCredentialFallback, {
+        from: 'pool',
+        to: 'pool',
+        cause: error,
+      });
+    }
+  }
+}
+
+async function acquireLease(
+  { config, context }: RuntimeRunInput & { context: RunContext },
+  pool: CredentialPool,
+  triedKeys: readonly string[],
+): Promise<CredentialLease> {
+  const lease = await pool.acquire({
+    provider: config.model.split('/', 1)[0] ?? '',
+    runId: context.runId,
+    triedKeys: [...triedKeys],
+    ...(context.signal ? { signal: context.signal } : {}),
+  });
+  if (triedKeys.includes(lease.key)) {
+    await lease.release({});
+    throw new CredentialError(
+      `The credential pool returned "${lease.key}" again after it failed.`,
+    );
+  }
+  return lease;
 }
 
 /**
@@ -303,6 +416,15 @@ async function runWithHarness(
   }
 }
 
+function directCredentials(plan: CredentialPlan): SessionCredentials {
+  const [source] = credentialPlanSources(plan);
+  if (source?.mode === 'pool') {
+    throw new CredentialError('pool credentials need the attempt loop.');
+  }
+  // credentialPlanSources never returns empty; satisfy the type.
+  return source ?? { mode: 'env' };
+}
+
 async function runAttemptWithHarness({
   agentOptions,
   config,
@@ -318,10 +440,8 @@ async function runAttemptWithHarness({
     : requestedRunOptions;
   // Direct callers (tests, custom runtimes) may omit the attempt loop; a
   // chain then requires it, so resolve the concrete source here.
-  const credentials: ConcreteCredentialPlan = runAttempt?.credentials ??
-    credentialPlanSources(config.credentials)[0] ??
-      // credentialPlanSources never returns empty; satisfy the type.
-      { mode: 'env' };
+  const credentials =
+    runAttempt?.credentials ?? directCredentials(config.credentials);
   const files = normalizeFiles(runOptions.files ?? []);
   const changedFiles = new Map<string, ChangedFile>();
   let text = '';
@@ -412,6 +532,7 @@ async function runAttemptWithHarness({
         concurrency?.gate,
         runOptions.conversationId ?? runOptions.thread?.id,
         events,
+        runAttempt?.onProviderResponse,
       ),
     ),
     permissionMode: 'allow-all',
@@ -527,6 +648,7 @@ async function runAttemptWithHarness({
             sessionId: session.sessionId,
             appendText(delta) {
               text += delta;
+              if (runAttempt) runAttempt.progress.textProduced = true;
               onTextDelta?.(delta);
             },
             setFinishReason(reason) {
@@ -541,7 +663,7 @@ async function runAttemptWithHarness({
             },
             markToolExecuted() {
               if (runAttempt) {
-                runAttempt.toolExecuted = true;
+                runAttempt.progress.toolExecuted = true;
               }
             },
           });
@@ -673,11 +795,7 @@ async function runAttemptWithHarness({
           );
     // A credential failure that the chain will retry on the next source is
     // reported through onCredentialFallback instead of onError.
-    const willFallBack =
-      runAttempt?.hasNextSource === true &&
-      !runAttempt.toolExecuted &&
-      isCredentialFailure(failure);
-    if (!willFallBack) {
+    if (!(await runAttempt?.willRetry(failure))) {
       safeEmit(events?.onError, failure);
     }
     throw failure;
@@ -1502,16 +1620,30 @@ function isFileChangePayload(
   );
 }
 
+function responseObserver(
+  onResponse: NonNullable<CredentialLease['onResponse']>,
+): ExtensionFactory {
+  return pi => {
+    pi.on('after_provider_response', ({ status, headers }) => {
+      safeEmit(onResponse, { status, headers });
+    });
+  };
+}
+
 function createPiSettings(
   config: Omit<ResolvedAgentConfig, 'credentials'> & {
-    credentials: ConcreteCredentialPlan;
+    credentials: SessionCredentials;
   },
   runThinkingLevel?: PiThinkingLevel,
   providerRequestGate?: PiProviderRequestGate,
   conversationId?: string,
   events?: AgentEvents,
+  onProviderResponse?: CredentialLease['onResponse'],
 ): PiHarnessSettings {
-  const { credentials, model, systemPrompt, extensions } = config;
+  const { credentials, model, systemPrompt } = config;
+  const extensions: readonly ExtensionFactory[] = onProviderResponse
+    ? [...config.extensions, responseObserver(onProviderResponse)]
+    : config.extensions;
   const thinkingLevel = runThinkingLevel ?? config.thinkingLevel;
   const base = {
     model,
