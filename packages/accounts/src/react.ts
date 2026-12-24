@@ -1,1 +1,243 @@
-export {};
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  Account,
+  AccountPool,
+  AccountsAction,
+  AccountsSnapshot,
+  DeviceLogin,
+  LoginFailure,
+  LoginProgress,
+  LoginTarget,
+} from './protocol.js';
+
+export type * from './protocol.js';
+
+/** The handler answered with an error status. */
+export class AccountsRequestError extends Error {
+  constructor(readonly status: number) {
+    super(`The accounts request failed (${status}).`);
+    this.name = 'AccountsRequestError';
+  }
+}
+
+export interface UseAccountsOptions {
+  /** URL of the route that serves `accounts.handler()`. */
+  endpoint: string;
+  /** Defaults to 30 seconds. `0` turns the automatic refresh off. */
+  refreshIntervalMs?: number;
+}
+
+export interface UseAccountsResult {
+  /** `error` means that nothing could be loaded yet. */
+  status: 'loading' | 'ready' | 'error';
+  accounts: Account[];
+  pool: AccountPool;
+  /** The last refresh failed, so the data may be old. */
+  isStale: boolean;
+  refresh: () => Promise<void>;
+  actions: {
+    /** Both reject with {@link AccountsRequestError} when the server refuses. */
+    disable: (accountId: string, reason: string) => Promise<void>;
+    enable: (accountId: string) => Promise<void>;
+  };
+}
+
+const EMPTY: AccountsSnapshot = {
+  accounts: [],
+  pool: { usable: 0, total: 0, nextResetAt: null, lastCheckedAt: null },
+};
+
+export function useAccounts({
+  endpoint,
+  refreshIntervalMs = 30_000,
+}: UseAccountsOptions): UseAccountsResult {
+  const [snapshot, setSnapshot] = useState<AccountsSnapshot>();
+  const [hasFailed, setHasFailed] = useState(false);
+  const latest = useRef(0);
+
+  const refresh = useCallback(async () => {
+    const turn = ++latest.current;
+    try {
+      const next = await request<AccountsSnapshot>(endpoint);
+      // A slower, older answer must not replace a newer one.
+      if (turn !== latest.current) return;
+      setSnapshot(next);
+      setHasFailed(false);
+    } catch {
+      if (turn === latest.current) setHasFailed(true);
+    }
+  }, [endpoint]);
+
+  useEffect(() => {
+    void refresh();
+    const timer =
+      refreshIntervalMs > 0
+        ? setInterval(() => void refresh(), refreshIntervalMs)
+        : undefined;
+    return () => {
+      clearInterval(timer);
+      latest.current += 1;
+    };
+  }, [refresh, refreshIntervalMs]);
+
+  const actions = useMemo(() => {
+    const act = async (action: AccountsAction) => {
+      try {
+        await send(endpoint, action);
+      } finally {
+        await refresh();
+      }
+    };
+    return {
+      disable: (accountId: string, reason: string) =>
+        act({ action: 'disable', accountId, reason }),
+      enable: (accountId: string) => act({ action: 'enable', accountId }),
+    };
+  }, [endpoint, refresh]);
+
+  return {
+    status: snapshot ? 'ready' : hasFailed ? 'error' : 'loading',
+    ...(snapshot ?? EMPTY),
+    isStale: hasFailed,
+    refresh,
+    actions,
+  };
+}
+
+export type ConnectState =
+  | { step: 'idle' }
+  | { step: 'starting' }
+  | {
+      step: 'waiting';
+      userCode: string;
+      verificationUrl: string;
+      expiresAt: string;
+    }
+  | { step: 'connected'; account: Account }
+  | { step: 'failed'; reason: LoginFailure };
+
+export interface UseConnectAccountOptions {
+  endpoint: string;
+  onConnected?: (account: Account) => void;
+}
+
+export interface UseConnectAccountResult {
+  state: ConnectState;
+  /** Get a code and wait for the approval. Replaces a login in progress. */
+  start: (target: LoginTarget) => Promise<void>;
+  /** Stop waiting and go back to `idle`. */
+  cancel: () => void;
+}
+
+/** Device login, to add an account or to reconnect one. */
+export function useConnectAccount({
+  endpoint,
+  onConnected,
+}: UseConnectAccountOptions): UseConnectAccountResult {
+  const [state, setState] = useState<ConnectState>({ step: 'idle' });
+  const active = useRef<AbortController>(undefined);
+  const listener = useRef(onConnected);
+  useEffect(() => {
+    listener.current = onConnected;
+  });
+  useEffect(() => () => active.current?.abort(), []);
+
+  const start = useCallback(
+    async (target: LoginTarget) => {
+      active.current?.abort();
+      const { signal } = (active.current = new AbortController());
+      const update = (next: ConnectState) => {
+        if (!signal.aborted) setState(next);
+      };
+      update({ step: 'starting' });
+      try {
+        const login = await send<DeviceLogin>(
+          endpoint,
+          { action: 'start_login', target },
+          signal,
+        );
+        const { userCode, verificationUrl, expiresAt } = login;
+        update({ step: 'waiting', userCode, verificationUrl, expiresAt });
+        const outcome = await waitForLogin(endpoint, login, signal);
+        if (outcome.status === 'failed') {
+          update({ step: 'failed', reason: outcome.reason });
+        } else if (!signal.aborted) {
+          update({ step: 'connected', account: outcome.account });
+          listener.current?.(outcome.account);
+        }
+      } catch {
+        update({ step: 'failed', reason: 'unknown' });
+      }
+    },
+    [endpoint],
+  );
+
+  const cancel = useCallback(() => {
+    active.current?.abort();
+    setState({ step: 'idle' });
+  }, []);
+
+  return { state, start, cancel };
+}
+
+async function waitForLogin(
+  endpoint: string,
+  { loginId, expiresAt, pollIntervalMs }: DeviceLogin,
+  signal: AbortSignal,
+): Promise<Exclude<LoginProgress, { status: 'waiting' }>> {
+  let delayMs = pollIntervalMs;
+  while (Date.now() < Date.parse(expiresAt)) {
+    await sleep(delayMs, signal);
+    try {
+      const progress = await send<LoginProgress>(
+        endpoint,
+        { action: 'poll_login', loginId },
+        signal,
+      );
+      if (progress.status !== 'waiting') return progress;
+      delayMs = progress.pollIntervalMs;
+    } catch (error) {
+      const isRefused =
+        error instanceof AccountsRequestError && error.status < 500;
+      // The approval may still arrive after a network or server error.
+      if (signal.aborted || isRefused) throw error;
+    }
+  }
+  return { status: 'failed', reason: 'expired' };
+}
+
+function send<T>(
+  endpoint: string,
+  action: AccountsAction,
+  signal?: AbortSignal,
+): Promise<T> {
+  return request<T>(endpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(action),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+async function request<T>(endpoint: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(endpoint, init);
+  if (!response.ok) throw new AccountsRequestError(response.status);
+  return (await response.json()) as T;
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal.reason as Error);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', stop);
+      resolve();
+    }, ms);
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+  });
+}

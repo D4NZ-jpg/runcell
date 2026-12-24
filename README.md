@@ -170,6 +170,9 @@ export async function POST(req: Request) {
   which serializes token refreshes on a Postgres row lock and can encrypt
   the stored blobs at rest. Pass an array of sources to fall back (for
   example to API keys) when a login stops working.
+- **Several accounts, managed from your dashboard**: `@runcell/accounts` picks
+  an account for each run, watches quotas, and lets you reconnect a login from
+  an admin panel that you own. See [Accounts](https://runcell.run/accounts).
 - **Shared model capacity**: cap the number of concurrent provider requests
   for each limiter and workload, with reservations and priorities.
   [`@runcell/postgres-concurrency`](https://www.npmjs.com/package/@runcell/postgres-concurrency)

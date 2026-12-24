@@ -20,6 +20,11 @@
       "@runcell/accounts/react": ["./src/react.ts"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "components/**/*.tsx"],
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "components/**/*.ts",
+    "components/**/*.tsx"
+  ],
   "exclude": ["dist", "node_modules"]
 }

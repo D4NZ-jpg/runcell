@@ -15,6 +15,7 @@ Pick the row that matches your situation and use its exact config:
 | Your app loads secrets itself (vault, config service)                        | `credentials: { type: 'apiKeys', keys: { anthropic: '...' } }`                                                                        |
 | One [Vercel AI Gateway](https://vercel.com/ai-gateway) key for all providers | Set `AI_GATEWAY_API_KEY` and omit `credentials`                                                                                       |
 | Many deployments share refreshable credentials                               | `credentials: { type: 'shared' }` with [`@runcell/postgres-credentials`](https://www.npmjs.com/package/@runcell/postgres-credentials) |
+| Several subscription accounts share the runs                                 | `credentials: accounts.credentials()` with [`@runcell/accounts`](./accounts.md)                                                       |
 | Credentials live in a specific directory (CI cache, mounted secret)          | `credentials: { type: 'agentDir', path: '...' }`                                                                                      |
 | A preferred source with a backup (for example shared logins, then API keys)  | An array: `credentials: [{ type: 'shared', ... }, { type: 'env' }]`. See [Fallback chain](#fallback-chain)                            |
 
@@ -287,3 +288,37 @@ const store: CredentialStore = {
 ```
 
 See `examples/07-shared-credential-store.ts` for a minimal in-memory queue.
+
+## Credential pool
+
+A pool picks a login for each run. [`@runcell/accounts`](./accounts.md) is the
+ready-made one. To write your own, implement `CredentialPool`:
+
+```ts
+const pool: CredentialPool = {
+  async acquire({ provider, triedKeys, signal }) {
+    const login = await pickLogin(provider, { except: triedKeys, signal });
+    return {
+      key: login.key,
+      store,
+      onResponse: ({ status, headers }) => observe(login, status, headers),
+      release: async ({ error }) => ({ retry: isOutOfQuota(error) }),
+    };
+  },
+};
+
+const agent = createAgent({
+  model: 'openai-codex/gpt-6-sol',
+  credentials: { type: 'pool', pool },
+});
+```
+
+Runcell calls `release` once for each lease. If it returns `{ retry: true }`,
+runcell acquires another login and starts the run again, unless the run already
+produced text or executed a tool. Each move fires `onCredentialFallback` with
+`from` and `to` set to `'pool'`. When `acquire` rejects with a
+`CredentialError`, a [fallback chain](#fallback-chain) moves on to its next
+source.
+
+`onResponse` is a hint. Pi can use a WebSocket for some providers, and then it
+reports no responses.

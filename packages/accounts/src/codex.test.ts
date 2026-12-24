@@ -4,7 +4,7 @@ import { createAccounts } from './accounts.js';
 import { codexAccounts } from './codex.js';
 import type { AccountsEvent } from './events.js';
 import { LoginRejectedError, type OAuthCredential } from './provider.js';
-import { createPool } from './testing.fixture.js';
+import { createDatabase } from './testing.fixture.js';
 
 const signal = new AbortController().signal;
 
@@ -272,7 +272,7 @@ describe('an agent run on codex accounts', () => {
 
     const sent: AccountsEvent['type'][] = [];
     const accounts = createAccounts({
-      pool: createPool().pool,
+      ...createDatabase(),
       encryptionKey: 'secret',
       onEvent: event => {
         sent.push(event.type);
