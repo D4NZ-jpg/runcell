@@ -38,6 +38,11 @@ import type {
   LoginTarget,
 } from './protocol.js';
 import { openDatabase, type AccountRow } from './database.js';
+import {
+  pickCandidate,
+  validateStrategy,
+  type AccountStrategy,
+} from './strategy.js';
 
 const LOW_QUOTA_PERCENT = 90;
 const DEFAULT_PAUSE_MS = 30_000;
@@ -52,8 +57,6 @@ const REFRESH_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 /** Longer than one poll, so two requests never poll the same login. */
 const POLL_CLAIM_MS = 60_000;
-/** Accounts close to their limit still get a small share of the runs. */
-const MIN_HEADROOM = 0.1;
 
 export interface AccountsOptions<W extends string = string> {
   /** A `pg.Pool` (or structurally compatible pool). */
@@ -67,6 +70,8 @@ export interface AccountsOptions<W extends string = string> {
   onEvent?: (event: AccountsEvent) => void | Promise<void>;
   /** Defaults to ChatGPT subscriptions through Codex. */
   providers?: readonly AccountProvider[];
+  /** How to pick the account of a run. Defaults to `balanced`. */
+  strategy?: AccountStrategy;
   /**
    * Limits for the requests of each account, across all processes. Without
    * them, any number of runs can use an account at once.
@@ -156,10 +161,12 @@ export function createAccounts<W extends string = string>(
     lockTimeoutMs = 30_000,
     ensureSchema = true,
     limits,
+    strategy = 'balanced',
   } = options;
   if (typeof encryptionKey !== 'string' || encryptionKey === '') {
     throw new Error('createAccounts requires a non-empty "encryptionKey".');
   }
+  validateStrategy(strategy);
   const validateWorkload = limits && validateLimits(limits);
   const db = openDatabase({ ...options, ensureSchema });
   const store = createPostgresCredentialStore({
@@ -317,14 +324,24 @@ export function createAccounts<W extends string = string>(
         ),
     );
     const unpaused = candidates.filter(row => !isFuture(row.pausedUntil));
-    const row = pickAccount(
+    const pickedId = await pickCandidate(
       await Promise.all(
         (unpaused.length ? unpaused : candidates).map(async candidate => ({
-          row: candidate,
+          id: candidate.id,
+          usedPercent: usedPercentOf(candidate),
+          resetsAt: isFuture(candidate.quotaResetsAt)
+            ? candidate.quotaResetsAt
+            : null,
           demand: await demandOf(candidate),
         })),
       ),
+      {
+        strategy,
+        maxConcurrent: limits?.maxConcurrent,
+        takeTurn: ids => db.takeTurn(providerId, ids),
+      },
     );
+    const row = candidates.find(({ id }) => id === pickedId);
     if (!row) {
       await announcePool(providerId).catch(() => undefined);
       throw new NoAccountAvailableError(providerId, nextResetOf(rows));
@@ -873,25 +890,6 @@ function stateEvent(
         ? undefined
         : { type: 'account.recovered', account };
   }
-}
-
-/** Prefer accounts with quota left and little demand. */
-function pickAccount(
-  candidates: readonly { row: AccountRow; demand: number }[],
-): AccountRow | undefined {
-  const weighted = candidates.map(({ row, demand }) => ({
-    row,
-    weight:
-      Math.max(MIN_HEADROOM, 1 - (usedPercentOf(row) ?? 0) / 100) /
-      (1 + demand),
-  }));
-  let remaining =
-    Math.random() * weighted.reduce((sum, { weight }) => sum + weight, 0);
-  for (const { row, weight } of weighted) {
-    remaining -= weight;
-    if (remaining < 0) return row;
-  }
-  return candidates.at(-1)?.row;
 }
 
 function pauseEnd(retryAfter: string | undefined): Date {
