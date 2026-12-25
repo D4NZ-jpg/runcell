@@ -1,3 +1,4 @@
+import { setTimeout } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
 import type { AccountsOptions } from './accounts.js';
 import { HOUR, poolOf, setup } from './testing.fixture.js';
@@ -24,6 +25,8 @@ async function setupThree(
     accounts = context.accounts,
     triedKeys: string[] = [],
   ) => {
+    // The clock of PGlite ticks once per millisecond, so quick turns could tie.
+    await setTimeout(2);
     const lease = await poolOf(accounts).acquire({
       provider: 'fake',
       runId: 'run',
