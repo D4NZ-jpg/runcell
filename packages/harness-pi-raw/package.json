@@ -36,18 +36,18 @@
     }
   },
   "dependencies": {
-    "@ai-sdk/harness": "1.0.190",
-    "@ai-sdk/provider-utils": "5.0.83",
-    "@earendil-works/pi-coding-agent": "^1.6.0",
-    "typebox": "^1.4.7",
+    "@ai-sdk/harness": "2.0.14",
+    "@ai-sdk/provider-utils": "5.0.99",
+    "@earendil-works/pi-coding-agent": "^1.11.0",
+    "typebox": "^1.4.12",
     "zod": "^3.25.76 || ^4.1.8"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "del-cli": "^8.0.1",
     "tsup": "^9.0.0",
     "typescript": "^6.0.3",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "engines": {
     "node": ">=22.19.0"
