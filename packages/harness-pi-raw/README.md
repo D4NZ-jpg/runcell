@@ -58,6 +58,10 @@ not limited, and no test fails. Do this review for every
 7. Run the tests, the live tests (`RUNCELL_LIVE=1`), and the multi-process
    PostgreSQL tests (`RUNCELL_PG_TEST_URL`).
 
-Last review: Pi 1.5.0. It added no new request path. It added the stream
-function identity check, so the gate moved from `agent.streamFunction` to
-the session's `ModelRuntime`.
+Last review: Pi 1.11.0. The request call sites did not change since 1.6.0.
+Since 1.6.1, `after_provider_response` also fires for error responses and
+retries of more providers. Pi 1.8.0 changed the default folder of
+`SessionManager.open`, which does not apply because the adapter passes it.
+
+Pi 1.5.0 added the stream function identity check, so the gate moved from
+`agent.streamFunction` to the session's `ModelRuntime`.

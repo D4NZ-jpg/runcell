@@ -14,6 +14,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one. A lease can carry its own `concurrency` limit, which applies on top of
   the agent's.
 
+### Changed
+
+- The optional Vercel sandbox peer is now `@ai-sdk/sandbox-vercel` 1.0.226.
+  If you use `type: 'vercel'`, update it together with `runcell`.
+- Updated `@ai-sdk/harness` to 2.0.14, `@ai-sdk/sandbox-just-bash` to 1.0.226,
+  and `@ai-sdk/provider-utils` to 5.0.99. Harness 2 adds about 50 packages and
+  37 MB to an installation. The import time does not change.
+- The Pi engine dependency now requires `@earendil-works/pi-coding-agent`
+  ^1.11.0. It adds GPT-6.3 Astra to the `openai` and `openai-codex` providers.
+
 ## 1.15.0 - 2026-11-21
 
 ### Added
