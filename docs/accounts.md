@@ -7,8 +7,10 @@ the encryption secret.
 
 It supports ChatGPT subscriptions through Codex (`openai-codex/...` models).
 
+![The accounts panel, with the quota and status of six accounts](/accounts-panel.png)
+
 ```bash
-npm install @runcell/accounts
+npm install runcell @runcell/accounts
 ```
 
 ## Set it up
@@ -141,6 +143,8 @@ createAgent({
   is longer than `maxWaitMs` or the run's `timeoutMs` fails the run with
   `ConcurrencyTimeoutError`. The run does not move to another account.
 - If the agent has its own `concurrency`, each request needs a slot from both.
+- An agent that a tool starts gets its own account and uses the workload of its
+  own `credentials()` call. It does not take over the workload of its parent.
 - Every account gets the same limits. To change them, deploy the new values.
   While old and new processes run together, each applies its own.
 
@@ -204,6 +208,12 @@ import { AccountsPanel } from '@/components/accounts/AccountsPanel';
 export default function AccountsPage() {
   return <AccountsPanel endpoint="/api/accounts" />;
 }
+```
+
+For an overview on another page, add the tile:
+
+```tsx
+<AccountsTile endpoint="/api/accounts" href="/admin/accounts" />
 ```
 
 | Component              | What it shows                                                                      |

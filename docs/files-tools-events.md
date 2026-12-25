@@ -148,18 +148,18 @@ const agent = createAgent({
 });
 ```
 
-| Event                  | Fires when                                                                                                          |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `onText`               | a text delta streams from the model                                                                                 |
-| `onToolCall`           | the agent invokes one of your tools                                                                                 |
-| `onToolResult`         | one of your tools returns                                                                                           |
-| `onFileChange`         | the agent creates/modifies a workspace file                                                                         |
-| `onRepair`             | a repair turn starts (structured runs only)                                                                         |
-| `onFinish`             | a turn completes, with its finish reason                                                                            |
-| `onError`              | the run fails after the session starts. Runcell attaches usage before the callback. The same object rejects the run |
-| `onModelRequest`       | one provider-runtime call settles, with model, outcome, duration, and reported usage                                |
-| `onEngineEvent`        | Pi schedules/finishes a retry or starts/ends compaction                                                             |
-| `onCredentialFallback` | a credentials chain moves to its next source after a credential error, with `from`, `to`, and `cause`               |
+| Event                  | Fires when                                                                                                             |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `onText`               | a text delta streams from the model                                                                                    |
+| `onToolCall`           | the agent invokes one of your tools                                                                                    |
+| `onToolResult`         | one of your tools returns                                                                                              |
+| `onFileChange`         | the agent creates/modifies a workspace file                                                                            |
+| `onRepair`             | a repair turn starts (structured runs only)                                                                            |
+| `onFinish`             | a turn completes, with its finish reason                                                                               |
+| `onError`              | the run fails after the session starts. Runcell attaches usage before the callback. The same object rejects the run    |
+| `onModelRequest`       | one provider-runtime call settles, with model, outcome, duration, and reported usage                                   |
+| `onEngineEvent`        | Pi schedules/finishes a retry or starts/ends compaction                                                                |
+| `onCredentialFallback` | a credentials chain moves to its next source, or a pool moves the run to another login, with `from`, `to`, and `cause` |
 
 ### Request usage and recovery telemetry
 

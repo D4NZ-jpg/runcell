@@ -10,7 +10,7 @@
 _**Give an agent a workspace. Get back validated results.**_
 
 [![npm version](https://img.shields.io/npm/v/runcell?style=flat-square&logo=npm)](https://www.npmjs.com/package/runcell)
-![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-3c873a?style=flat-square)
+![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.19-3c873a?style=flat-square)
 ![TypeScript](https://img.shields.io/badge/TypeScript-blue?style=flat-square&logo=typescript&logoColor=white)
 ![Status](https://img.shields.io/badge/status-stable-brightgreen?style=flat-square)
 
@@ -170,7 +170,8 @@ export async function POST(req: Request) {
   which serializes token refreshes on a Postgres row lock and can encrypt
   the stored blobs at rest. Pass an array of sources to fall back (for
   example to API keys) when a login stops working.
-- **Several accounts, managed from your dashboard**: `@runcell/accounts` picks
+- **Several accounts, managed from your dashboard**:
+  [`@runcell/accounts`](https://www.npmjs.com/package/@runcell/accounts) picks
   an account for each run, watches quotas, and lets you reconnect a login from
   an admin panel that you own. See [Accounts](https://runcell.run/accounts).
 - **Shared model capacity**: cap the number of concurrent provider requests
@@ -194,7 +195,7 @@ await sandbox.destroy();
 ```
 
 Modes: `virtual` (bundled, default) · `host` (externally-isolated CI/containers)
-· `vercel` (cloud, optional `@ai-sdk/sandbox-vercel` peer, Node 22+) ·
+· `vercel` (cloud, optional `@ai-sdk/sandbox-vercel` peer) ·
 `custom` (bring your own provider). Details in the
 [sandboxes guide](https://runcell.run/sandboxes).
 
