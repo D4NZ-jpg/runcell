@@ -4,7 +4,7 @@ All notable changes to `@runcell/postgres-credentials` are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.3.0 - 2026-12-24
 
 ### Added
 
@@ -17,6 +17,7 @@ the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ### Changed
 
+- **Node.js 22.19 or later is now required**, the same as `runcell` 1.15.0.
 - An update made during a database outage is now saved on the next healthy
   call if the row has not changed. Before, it was discarded, which left a
   consumed refresh token in the database.
