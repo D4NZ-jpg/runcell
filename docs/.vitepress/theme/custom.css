@@ -140,3 +140,40 @@
     transform: translateY(8px);
   }
 }
+
+/* The source of a component is secondary to its demo and example. */
+.account-components .vp-doc .custom-block.details {
+  padding: 0 16px;
+  border-color: var(--vp-c-divider);
+  background: transparent;
+}
+
+.account-components .vp-doc .custom-block.details summary {
+  margin: 0;
+  padding-block: 10px;
+  color: var(--vp-c-text-2);
+  font-weight: 500;
+}
+
+.account-components .vp-doc .custom-block.details summary:hover {
+  color: var(--vp-c-text-1);
+}
+
+/* People come here to copy, so the button does not wait for a hover. */
+.account-components .vp-doc div[class*='language-'] > button.copy {
+  width: 28px;
+  height: 28px;
+  border-color: transparent;
+  background-color: transparent;
+  background-size: 16px;
+  opacity: 1;
+}
+
+.account-components .vp-doc div[class*='language-'] > button.copy:hover {
+  border-color: var(--vp-code-copy-code-hover-border-color);
+  background-color: var(--vp-code-copy-code-hover-bg);
+}
+
+.account-components .vp-doc div[class*='language-'] > span.lang {
+  opacity: 0;
+}

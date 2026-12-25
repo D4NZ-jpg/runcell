@@ -55,20 +55,21 @@ onBeforeUnmount(() => {
 <style scoped>
 .accounts-demo {
   margin: 16px 0;
-  padding: 20px;
+  overflow: hidden;
   border: 1px solid var(--vp-c-divider);
   border-radius: 12px;
 }
 
 .accounts-demo p {
   margin: 0;
+  padding: 20px;
   color: var(--vp-c-text-2);
   font-size: 14px;
 }
 
 /* Reserve the height, so the page does not jump when a demo loads. */
 .accounts-demo[data-demo='panel'] {
-  min-height: 640px;
+  min-height: 660px;
 }
 
 .accounts-demo[data-demo='tile'] {
@@ -76,10 +77,6 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 640px) {
-  .accounts-demo {
-    padding: 16px;
-  }
-
   .accounts-demo[data-demo='panel'] {
     min-height: 960px;
   }

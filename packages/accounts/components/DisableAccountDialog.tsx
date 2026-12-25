@@ -1,3 +1,5 @@
+'use client';
+
 import type { Account } from '@runcell/accounts/react';
 import { useState } from 'react';
 import { Modal } from './Modal';

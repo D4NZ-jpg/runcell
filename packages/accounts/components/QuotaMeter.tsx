@@ -1,6 +1,7 @@
 import type { AccountQuota } from '@runcell/accounts/react';
 import type { CSSProperties, ReactNode } from 'react';
 import { formatDate } from './format';
+import './accounts.css';
 
 /** Show the bar in the warning color from here on. */
 const LOW_PERCENT = 25;

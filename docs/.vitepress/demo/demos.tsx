@@ -58,7 +58,7 @@ function Choice<T extends string>({
   onChange: (value: T) => void;
 }) {
   return (
-    <label className="demo-choice">
+    <label>
       {label}
       <select
         value={value}
@@ -76,9 +76,19 @@ function Choice<T extends string>({
   );
 }
 
+/** Controls of the demo, apart from the component below them. */
+function Demo({ bar, children }: { bar?: ReactNode; children: ReactNode }) {
+  return (
+    <>
+      {bar && <div className="demo-bar">{bar}</div>}
+      <div className="demo-body">{children}</div>
+    </>
+  );
+}
+
 const PANEL_STATES = {
   accounts: 'With accounts',
-  empty: 'Without accounts',
+  empty: 'No accounts',
   error: 'API not available',
 };
 
@@ -91,13 +101,18 @@ function PanelDemo() {
   }, state);
   return (
     <LoginPage api={api}>
-      <Choice
-        label="State"
-        options={PANEL_STATES}
-        value={state}
-        onChange={setState}
-      />
-      <AccountsPanel key={endpoint} endpoint={endpoint} />
+      <Demo
+        bar={
+          <Choice
+            label="State"
+            options={PANEL_STATES}
+            value={state}
+            onChange={setState}
+          />
+        }
+      >
+        <AccountsPanel key={endpoint} endpoint={endpoint} />
+      </Demo>
     </LoginPage>
   );
 }
@@ -109,19 +124,21 @@ function TileDemo() {
   );
   return (
     <LoginPage api={api}>
-      <div className="demo-tile">
-        <AccountsTile endpoint={endpoint} href="#" />
-      </div>
+      <Demo>
+        <div className="demo-tile">
+          <AccountsTile endpoint={endpoint} href="#" />
+        </div>
+      </Demo>
     </LoginPage>
   );
 }
 
 const OUTCOMES: Record<Outcome, string> = {
-  connected: 'The login works',
-  different_account: 'Signed in with another account',
-  already_added: 'The account is in the list already',
-  expired: 'The code expires',
-  unknown: 'Something else goes wrong',
+  connected: 'Login works',
+  different_account: 'Different account',
+  already_added: 'Already added',
+  expired: 'Code expires',
+  unknown: 'Other error',
 };
 
 function ConnectDemo() {
@@ -135,33 +152,37 @@ function ConnectDemo() {
   const lost = sampleAccounts().find(it => it.status === 'login_lost');
   return (
     <LoginPage api={api}>
-      <Choice
-        label="Result"
-        options={OUTCOMES}
-        value={outcome}
-        onChange={setOutcome}
-      />
-      <div className="rc-accounts demo-buttons">
-        <button
-          type="button"
-          className="rc-button"
-          data-primary
-          onClick={() => {
-            setDialog('reconnect');
-          }}
-        >
-          Reconnect an account
-        </button>
-        <button
-          type="button"
-          className="rc-button"
-          onClick={() => {
-            setDialog('add');
-          }}
-        >
-          Add an account
-        </button>
-      </div>
+      <Demo
+        bar={
+          <Choice
+            label="Login result"
+            options={OUTCOMES}
+            value={outcome}
+            onChange={setOutcome}
+          />
+        }
+      >
+        <div className="demo-buttons">
+          <button
+            type="button"
+            className="rc-button"
+            onClick={() => {
+              setDialog('reconnect');
+            }}
+          >
+            Reconnect account
+          </button>
+          <button
+            type="button"
+            className="rc-button"
+            onClick={() => {
+              setDialog('add');
+            }}
+          >
+            Add account
+          </button>
+        </div>
+      </Demo>
       {dialog && (
         <ConnectAccountDialog
           endpoint={endpoint}
@@ -180,7 +201,7 @@ function DisableDemo() {
   const [isOpen, setIsOpen] = useState(false);
   const [account] = sampleAccounts();
   return (
-    <div className="rc-accounts demo-buttons">
+    <div className="demo-buttons">
       <button
         type="button"
         className="rc-button"
@@ -188,7 +209,7 @@ function DisableDemo() {
           setIsOpen(true);
         }}
       >
-        Disable an account
+        Disable account
       </button>
       {isOpen && account && (
         <DisableAccountDialog
@@ -214,7 +235,7 @@ const STATUSES: AccountStatus[] = [
 
 function StatusDemo() {
   return (
-    <div className="rc-accounts demo-wrap">
+    <div className="demo-wrap">
       {STATUSES.map(status => (
         <AccountStatusBadge key={status} status={status} />
       ))}
@@ -224,7 +245,7 @@ function StatusDemo() {
 
 function QuotaDemo() {
   return (
-    <div className="rc-accounts demo-stack">
+    <div className="demo-stack">
       <QuotaMeter quota={quota(69, 119)} />
       <QuotaMeter quota={quota(54, 64)} note="Resumes in 2 minutes" />
       <QuotaMeter quota={quota(22, 67)} />
@@ -237,9 +258,21 @@ const DEMOS = {
   panel: PanelDemo,
   tile: TileDemo,
   connect: ConnectDemo,
-  disable: DisableDemo,
-  status: StatusDemo,
-  quota: QuotaDemo,
+  disable: () => (
+    <Demo>
+      <DisableDemo />
+    </Demo>
+  ),
+  status: () => (
+    <Demo>
+      <StatusDemo />
+    </Demo>
+  ),
+  quota: () => (
+    <Demo>
+      <QuotaDemo />
+    </Demo>
+  ),
 };
 
 export type DemoName = keyof typeof DEMOS;
@@ -247,12 +280,12 @@ export type DemoName = keyof typeof DEMOS;
 /** Render a demo where the styles of the site cannot reach it. */
 export function mountDemo(host: HTMLElement, name: DemoName): () => void {
   const shadow = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
-  const Demo = DEMOS[name];
+  const Content = DEMOS[name];
   const root = createRoot(shadow);
   root.render(
     <>
       <style>{componentStyles + demoStyles}</style>
-      <Demo />
+      <Content />
     </>,
   );
   return () => {

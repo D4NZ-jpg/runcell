@@ -1,3 +1,5 @@
+'use client';
+
 import { useAccounts, type Account } from '@runcell/accounts/react';
 import { PoolHeadline } from './PoolSummary';
 import { QuotaBar } from './QuotaMeter';

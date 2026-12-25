@@ -1,3 +1,5 @@
+'use client';
+
 import { useAccounts, type Account } from '@runcell/accounts/react';
 import { useState } from 'react';
 import { AccountRow } from './AccountRow';
@@ -94,14 +96,13 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
           <ul className="rc-list">
             <li className="rc-columns" aria-hidden="true">
               <span>Account</span>
-              <span>
-                Quota left
+              <span className="rc-legend">
+                <span>
+                  <span className="rc-swatch" /> Quota left
+                </span>
                 {accounts.some(account => account.quota?.startsAt) && (
-                  <span
-                    className="rc-legend"
-                    title="What would be left if the quota was used evenly until the reset"
-                  >
-                    <span className="rc-pace" /> at an even pace
+                  <span title="What would be left if the quota was used evenly until the reset">
+                    <span className="rc-pace" /> Even pace
                   </span>
                 )}
               </span>
