@@ -1,4 +1,7 @@
+'use client';
+
 import { useEffect, useId, useRef, type ReactNode } from 'react';
+import './accounts.css';
 
 export interface ModalProps {
   title: string;

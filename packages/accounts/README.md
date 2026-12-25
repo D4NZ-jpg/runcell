@@ -220,9 +220,8 @@ export default function AccountsPage() {
 
 They use plain HTML elements and one CSS file, `accounts.css`. Set its
 `--rc-*` variables to match your design, or replace the elements with your
-own. Dark colors follow the `color-scheme` of your page. If your app switches
-themes with a class, set `color-scheme` there too. In a framework with server components, add `'use client'` to
-`AccountsPanel.tsx` and `AccountsTile.tsx`. Copied files do not change when you update the package.
+own. The dialogs follow the `color-scheme` of your page. If your app switches themes
+with a class, set `color-scheme` there too. Copied files do not change when you update the package.
 
 ## Options
 

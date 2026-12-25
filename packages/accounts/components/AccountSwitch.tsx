@@ -1,3 +1,5 @@
+'use client';
+
 export interface AccountSwitchProps {
   name: string;
   isOn: boolean;

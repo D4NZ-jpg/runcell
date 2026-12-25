@@ -1,3 +1,5 @@
+'use client';
+
 import type { Account, AccountStatus } from '@runcell/accounts/react';
 import { AccountStatusBadge } from './AccountStatusBadge';
 import { AccountSwitch } from './AccountSwitch';

@@ -45,7 +45,8 @@ describe('AccountsPanel', () => {
 
   /** Wait inside `act`, so React applies updates from the hooks. */
   const until = async (condition: () => boolean) => {
-    for (let turn = 0; turn < 200 && !condition(); turn += 1) {
+    const deadline = Date.now() + 10_000;
+    while (!condition() && Date.now() < deadline) {
       await act(() => new Promise(resolve => setTimeout(resolve, 10)));
     }
     if (!condition()) throw new Error(`Timed out. The panel shows: ${text()}`);

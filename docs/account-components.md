@@ -1,28 +1,30 @@
+---
+pageClass: account-components
+---
+
 # Account components
 
-These React components manage the accounts of
-[`@runcell/accounts`](./accounts.md). You copy them into your project, so the
-code is yours to change. They use plain HTML elements and one CSS file, and
-need no UI library.
+React components to manage the accounts of
+[`@runcell/accounts`](./accounts.md). Copy them into your project and change
+them as you like.
 
-Everything on this page runs on sample data. Nothing leaves your browser.
+The demos on this page use sample data.
 
-## Copy them
+## Copy the components
 
 ```bash
-cp -r node_modules/@runcell/accounts/components src/components/accounts
+cp -r node_modules/@runcell/accounts/components \
+  src/components/accounts
 ```
 
-They need React 18 or later, and the [route for the admin API](./accounts.md#set-it-up).
+You need React 18 or later and the [admin API route](./accounts.md#set-it-up).
 
 ## Accounts panel
 
-The whole page: a summary, the list, and the dialogs. Turn an account off and
-on, or reconnect the one that lost its login.
+The full accounts page: a summary, the list, and dialogs to add, reconnect, and
+disable accounts.
 
 <AccountsDemo name="panel" />
-
-In this demo, **Open login page** approves the code. It opens no other page.
 
 ```tsx
 import { AccountsPanel } from '@/components/accounts/AccountsPanel';
@@ -46,8 +48,7 @@ export default function AccountsPage() {
 
 ## Dashboard tile
 
-A small overview with one bar for each enabled account, and a link to your
-accounts page.
+A small overview for your dashboard. It links to your accounts page.
 
 <AccountsDemo name="tile" />
 
@@ -65,12 +66,11 @@ import { AccountsTile } from '@/components/accounts/AccountsTile';
 
 ## Connect dialog
 
-Adds an account or reconnects one. Choose a result, open the dialog, get a
-code, and click **Open login page**.
+Adds a new account or reconnects an existing one.
 
 <AccountsDemo name="connect" />
 
-`AccountsPanel` includes this dialog. To open it from somewhere else:
+`AccountsPanel` already includes this dialog. To use it on its own:
 
 ```tsx
 <ConnectAccountDialog
@@ -89,7 +89,8 @@ code, and click **Open login page**.
 
 ## Disable dialog
 
-Asks for a reason, which your team then sees in the list.
+Asks for a reason before it disables an account. The list then shows that
+reason.
 
 <AccountsDemo name="disable" />
 
@@ -109,7 +110,7 @@ Asks for a reason, which your team then sees in the list.
 
 ## Status
 
-Each status has its own shape, so color is never the only signal. See
+Shows the status of an account. See
 [what each status means](./accounts.md#status).
 
 <AccountsDemo name="status" />
@@ -126,9 +127,9 @@ Each status has its own shape, so color is never the only signal. See
 
 ## Quota
 
-The bar shows the quota that is left. The mark shows what would be left if the
-quota was used evenly until the reset. A bar that ends before the mark is used
-up faster than that.
+The bar shows how much quota is left. The line shows how much would be left at
+an even pace. If the bar ends before the line, the quota will run out before it
+resets.
 
 <AccountsDemo name="quota" />
 
@@ -144,29 +145,26 @@ up faster than that.
 
 ## Change the look
 
-Set the variables of `accounts.css` in a stylesheet that loads after it, or edit
-the file:
+Edit `accounts.css`, or set its variables in your own CSS:
 
 ```css
-.rc-accounts,
-.rc-tile,
-.rc-dialog {
-  --rc-accent: light-dark(#7c3aed, #a78bfa);
-  --rc-on-accent: light-dark(#fff, #1e1033);
+:root {
+  --rc-accent: #7c3aed;
   --rc-radius: 6px;
 }
 ```
 
-Dark colors follow the `color-scheme` of your page. If your app switches themes
-with a class, set `color-scheme` there too.
+The dialogs follow the `color-scheme` of your page. If your app switches themes
+with a class, set `color-scheme` on that class too.
 
 ## Build your own
 
-`useAccounts` and `useConnectAccount` have the data and the actions without any
-markup. The components on this page use the same hooks:
+Use `useAccounts` and `useConnectAccount` to build your own UI:
 
 ```tsx
 import { useAccounts } from '@runcell/accounts/react';
 
-const { accounts, actions } = useAccounts({ endpoint: '/api/accounts' });
+const { accounts, actions } = useAccounts({
+  endpoint: '/api/accounts',
+});
 ```

@@ -1,23 +1,27 @@
 /*
- * Set these variables on your own class to match your design. `light-dark()`
- * follows the `color-scheme` of the page.
+ * Set these variables on `:root` in your own styles to match your design.
+ * `:where()` lets yours win in any order. The colors mix with the text color
+ * around them, so they work on light and dark pages.
  */
+:where(:root, :host) {
+  --rc-accent: #2f62e8;
+  --rc-on-accent: #fff;
+  --rc-ok: color-mix(in srgb, #1c9a55 85%, currentColor);
+  --rc-warn: color-mix(in srgb, #d98200 68%, currentColor);
+  --rc-warn-fill: #e08a12;
+  --rc-bad: color-mix(in srgb, #e0353a 78%, currentColor);
+  --rc-bad-fill: #cf2e33;
+  --rc-border: color-mix(in srgb, currentColor 15%, transparent);
+  --rc-muted: color-mix(in srgb, currentColor 72%, transparent);
+  --rc-track: color-mix(in srgb, currentColor 13%, transparent);
+  --rc-radius: 10px;
+  --rc-radius-small: 7px;
+}
+
 .rc-accounts,
 .rc-tile,
 .rc-dialog,
 .rc-note {
-  --rc-accent: light-dark(#2354d8, #7ea2ff);
-  --rc-on-accent: light-dark(#fff, #0c1430);
-  --rc-surface: light-dark(#fff, #1b1d21);
-  --rc-ok: light-dark(#1a7f45, #4cc77f);
-  --rc-warn: light-dark(#a65b00, #f0ac4b);
-  --rc-warn-fill: light-dark(#dc860f, #f0ac4b);
-  --rc-bad: light-dark(#c2272f, #ff8080);
-  --rc-border: color-mix(in srgb, currentColor 15%, transparent);
-  --rc-muted: color-mix(in srgb, currentColor 66%, transparent);
-  --rc-track: color-mix(in srgb, currentColor 13%, transparent);
-  --rc-radius: 10px;
-  --rc-radius-small: 7px;
   font: inherit;
   line-height: 1.45;
 }
@@ -75,12 +79,12 @@
 
 .rc-button[data-danger] {
   border-color: transparent;
-  background: var(--rc-bad);
-  color: light-dark(#fff, #2b0a0c);
+  background: var(--rc-bad-fill);
+  color: #fff;
 }
 
 .rc-button[data-danger]:hover {
-  background: color-mix(in srgb, var(--rc-bad) 88%, currentColor);
+  background: color-mix(in srgb, var(--rc-bad-fill) 88%, currentColor);
 }
 
 .rc-button:disabled,
@@ -97,6 +101,7 @@
   border: 0;
   border-radius: 99px;
   background: color-mix(in srgb, currentColor 30%, transparent);
+  color: inherit;
   cursor: pointer;
 }
 
@@ -122,7 +127,6 @@
 
 .rc-switch[aria-checked='true']::after {
   translate: 0.875rem 0;
-  background: var(--rc-surface);
 }
 
 :is(.rc-button, .rc-switch, .rc-code button, .rc-dialog input):focus-visible {
@@ -152,8 +156,8 @@
 
 .rc-status svg {
   flex: none;
-  width: 0.75rem;
-  height: 0.75rem;
+  width: 0.8125rem;
+  height: 0.8125rem;
   fill: var(--rc-tone);
 }
 
@@ -201,10 +205,15 @@
 .rc-summary p {
   display: flex;
   flex-wrap: wrap;
-  gap: 0 1rem;
+  gap: 0 0.5rem;
   margin-block-start: 0.25rem;
   color: var(--rc-muted);
-  font-size: 0.8125em;
+  font-size: 0.875em;
+}
+
+.rc-summary p > span + span::before {
+  content: '·';
+  margin-inline-end: 0.5rem;
 }
 
 .rc-warning,
@@ -242,12 +251,7 @@
   gap: 0 2rem;
   padding: 0.5rem 1rem;
   color: var(--rc-muted);
-  font-size: 0.8125em;
-}
-
-.rc-columns > :nth-child(2) {
-  display: flex;
-  gap: 1rem;
+  font-size: 0.875em;
 }
 
 .rc-columns > :last-child {
@@ -259,10 +263,25 @@
   border-block-start: 1px solid var(--rc-border);
 }
 
-.rc-legend {
+.rc-legend,
+.rc-legend > span {
   display: flex;
   align-items: center;
+}
+
+.rc-legend {
+  gap: 1.125rem;
+}
+
+.rc-legend > span {
   gap: 0.4375rem;
+}
+
+.rc-swatch {
+  width: 1rem;
+  height: 0.5rem;
+  border-radius: 99px;
+  background: currentColor;
 }
 
 .rc-legend .rc-pace {
@@ -457,7 +476,7 @@
 .rc-tile ul + p {
   margin-block-start: -0.375rem;
   color: var(--rc-muted);
-  font-size: 0.8125em;
+  font-size: 0.875em;
 }
 
 .rc-tile .rc-counts {
@@ -476,13 +495,13 @@
   padding: 1.375rem;
   border: 1px solid var(--rc-border);
   border-radius: calc(var(--rc-radius) + 4px);
-  background: var(--rc-surface);
-  color: light-dark(#17181a, #ececee);
+  background: Canvas;
+  color: CanvasText;
   box-shadow: 0 16px 48px rgb(0 0 0 / 0.22);
 }
 
 .rc-dialog::backdrop {
-  background: light-dark(rgb(20 22 28 / 0.32), rgb(0 0 0 / 0.55));
+  background: rgb(0 0 0 / 0.4);
 }
 
 .rc-dialog,
@@ -559,7 +578,7 @@
   border: 0;
   border-radius: 5px;
   background: transparent;
-  color: var(--rc-accent);
+  color: color-mix(in srgb, var(--rc-accent) 72%, currentColor);
   font: inherit;
   font-size: 0.875em;
   font-weight: 500;
@@ -608,12 +627,8 @@
     white-space: normal;
   }
 
-  .rc-columns > :nth-child(2n + 1) {
+  .rc-columns > :first-child {
     display: none;
-  }
-
-  .rc-columns > :nth-child(2) {
-    grid-column: 1 / -1;
   }
 
   .rc-row > :nth-child(2) {
@@ -637,6 +652,12 @@
   .rc-actions > .rc-switch {
     grid-row: 1;
     grid-column: 2;
+  }
+}
+
+@container (max-width: 26rem) {
+  .rc-summary p > span + span::before {
+    content: none;
   }
 }
 
