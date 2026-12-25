@@ -177,6 +177,8 @@ or on `pool.lastCheckedAt` from `accounts.list()`.
 
 ## Components
 
+**[See the components live, with sample data](https://runcell.run/account-components).**
+
 The package has two React hooks and no UI dependencies. React is an optional
 peer dependency.
 
