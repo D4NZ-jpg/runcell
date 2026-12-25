@@ -4,15 +4,28 @@ import {
   type LoginFailure,
 } from '@runcell/accounts/react';
 import { useState } from 'react';
-import { formatDate } from './format';
+import { CopyableCode } from './CopyableCode';
+import { formatTime } from './format';
+import { Icon } from './icons';
 import { Modal } from './Modal';
 
-const FAILURES: Record<LoginFailure, string> = {
-  expired: 'The code expired before it was approved.',
-  different_account:
-    'That login belongs to a different account. Sign in with the original one.',
-  already_added: 'That account is already in the list.',
-  unknown: 'The login did not finish.',
+const FAILURES: Record<LoginFailure, { title: string; text: string }> = {
+  expired: {
+    title: 'The code expired',
+    text: 'Nobody approved it in time. Get a new code and try again.',
+  },
+  different_account: {
+    title: 'That is a different account',
+    text: 'Nothing was changed. Sign in with the original account, or add this one as a new account.',
+  },
+  already_added: {
+    title: 'Already in the list',
+    text: 'This provider account was added before. Nothing was changed.',
+  },
+  unknown: {
+    title: 'The login did not finish',
+    text: 'Nothing was changed. Try again in a moment.',
+  },
 };
 
 export interface ConnectAccountDialogProps {
@@ -41,13 +54,19 @@ export function ConnectAccountDialog({
       account ? { accountId: account.id } : newName ? { name: newName } : {},
     );
   };
+  const cancelButton = (
+    <button type="button" className="rc-button" onClick={close}>
+      Cancel
+    </button>
+  );
 
   return (
     <Modal
-      title={account ? `Reconnect ${account.name}` : 'Add account'}
+      title={account ? 'Reconnect account' : 'Add account'}
+      subtitle={account?.name}
       onClose={close}
     >
-      {state.step === 'idle' && (
+      {(state.step === 'idle' || state.step === 'starting') && (
         <form
           onSubmit={event => {
             event.preventDefault();
@@ -60,50 +79,97 @@ export function ConnectAccountDialog({
               <input
                 value={name}
                 maxLength={100}
+                placeholder="For example, prod-1"
                 onChange={event => {
                   setName(event.target.value);
                 }}
               />
             </label>
           )}
-          <p>You get a code to enter on the provider’s login page.</p>
-          <button type="submit" data-primary>
-            Get code
-          </button>
+          <p>
+            You get a code to enter on the provider’s login page.
+            {account && ' Sign in with the same provider account as before.'}
+          </p>
+          <footer>
+            {cancelButton}
+            <button
+              type="submit"
+              className="rc-button"
+              data-primary
+              disabled={state.step === 'starting'}
+            >
+              {state.step === 'starting' ? 'Getting a code…' : 'Get code'}
+            </button>
+          </footer>
         </form>
       )}
 
-      {state.step === 'starting' && <p role="status">Getting a code…</p>}
-
       {state.step === 'waiting' && (
         <>
-          <code className="rc-code">{state.userCode}</code>
-          <a href={state.verificationUrl} target="_blank" rel="noreferrer">
-            Open the login page
-          </a>
-          <p role="status">
-            Waiting for approval. The code expires {formatDate(state.expiresAt)}
-            .
+          <p>
+            Enter this code on the login page.
+            {account && ' Sign in with the same provider account as before.'}
           </p>
+          <CopyableCode code={state.userCode} />
+          <p className="rc-waiting" role="status">
+            Waiting for approval. The code expires at{' '}
+            {formatTime(state.expiresAt)}.
+          </p>
+          <footer>
+            {cancelButton}
+            <a
+              className="rc-button"
+              data-primary
+              href={state.verificationUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              Open login page <Icon name="external" />
+            </a>
+          </footer>
         </>
       )}
 
       {state.step === 'connected' && (
-        <p role="status">{state.account.name} is connected.</p>
+        <>
+          <div className="rc-result" data-status="ready" role="status">
+            <strong>
+              {account ? 'Connected' : `${state.account.name} is connected`}
+            </strong>
+            <p>New runs can use this account now.</p>
+          </div>
+          <footer>
+            <button
+              type="button"
+              className="rc-button"
+              data-primary
+              onClick={close}
+            >
+              Done
+            </button>
+          </footer>
+        </>
       )}
 
       {state.step === 'failed' && (
         <>
-          <p role="alert">{FAILURES[state.reason]}</p>
-          <button type="button" data-primary onClick={begin}>
-            Try again
-          </button>
+          <div className="rc-result" data-status="login_lost" role="alert">
+            <strong>{FAILURES[state.reason].title}</strong>
+            <p>{FAILURES[state.reason].text}</p>
+          </div>
+          <footer>
+            {cancelButton}
+            <button
+              type="button"
+              className="rc-button"
+              data-primary
+              onClick={begin}
+            >
+              Try again
+            </button>
+          </footer>
         </>
       )}
-
-      <button type="button" onClick={close}>
-        {state.step === 'connected' ? 'Done' : 'Cancel'}
-      </button>
     </Modal>
   );
 }

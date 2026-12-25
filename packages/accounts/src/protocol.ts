@@ -15,7 +15,8 @@ export type AccountStatus =
 
 export interface AccountQuota {
   usedPercent: number;
-  /** ISO 8601. `null` when the provider did not say. */
+  /** ISO 8601, like `resetsAt`. `null` when the provider did not say. */
+  startsAt: string | null;
   resetsAt: string | null;
 }
 
@@ -29,12 +30,15 @@ export interface Account {
   quota: AccountQuota | null;
   /** When the current status began, if the status has a start. */
   statusSince: string | null;
+  /** When the current status ends by itself, if it does. */
+  statusUntil: string | null;
   disabledReason: string | null;
   lastCheckedAt: string | null;
 }
 
 export interface AccountPool {
   usable: number;
+  /** Accounts that are not disabled. */
   total: number;
   /** When the next exhausted account gets its quota back. */
   nextResetAt: string | null;

@@ -12,6 +12,7 @@ export interface AccountRow {
   identity: string;
   plan: string | null;
   quotaUsedPercent: number | null;
+  quotaStartsAt: Date | null;
   quotaResetsAt: Date | null;
   exhaustedUntil: Date | null;
   pausedUntil: Date | null;
@@ -43,6 +44,7 @@ function statements({
   identity text NOT NULL,
   plan text,
   quota_used_percent double precision,
+  quota_starts_at timestamptz,
   quota_resets_at timestamptz,
   exhausted_until timestamptz,
   paused_until timestamptz,
@@ -182,6 +184,7 @@ export function openDatabase({
       id: string,
       quota: {
         usedPercent: number;
+        startsAt?: Date;
         resetsAt: Date | null;
         exhaustedUntil: Date | null;
         plan?: string;
@@ -190,12 +193,14 @@ export function openDatabase({
       update(
         id,
         `quota_used_percent = $2::float8, quota_resets_at = $3::timestamptz,
-         exhausted_until = $4::timestamptz, plan = coalesce($5::text, plan)`,
+         exhausted_until = $4::timestamptz, plan = coalesce($5::text, plan),
+         quota_starts_at = $6::timestamptz`,
         [
           quota.usedPercent,
           quota.resetsAt?.toISOString() ?? null,
           quota.exhaustedUntil?.toISOString() ?? null,
           quota.plan ?? null,
+          quota.startsAt?.toISOString() ?? null,
         ],
       ),
 
@@ -326,6 +331,7 @@ function toRow(row: Record<string, unknown>): AccountRow {
     identity: row.identity as string,
     plan: row.plan as string | null,
     quotaUsedPercent: row.quota_used_percent as number | null,
+    quotaStartsAt: toDate(row.quota_starts_at),
     quotaResetsAt: toDate(row.quota_resets_at),
     exhaustedUntil: toDate(row.exhausted_until),
     pausedUntil: toDate(row.paused_until),

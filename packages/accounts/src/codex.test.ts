@@ -172,7 +172,11 @@ describe('codexAccounts', () => {
         'x-codex-secondary-window-minutes': '10080',
         'x-codex-secondary-reset-at': '2000500000',
       }),
-    ).toEqual({ usedPercent: 91.5, resetsAt: new Date(2_000_500_000_000) });
+    ).toEqual({
+      usedPercent: 91.5,
+      startsAt: new Date(1_999_895_200_000),
+      resetsAt: new Date(2_000_500_000_000),
+    });
     expect(codex.quotaFromHeaders({})).toBeUndefined();
   });
 

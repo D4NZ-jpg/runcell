@@ -15,6 +15,7 @@ coverage/
 # Local/private notes not pushed
 .local/
 .pi-subagents/
+.ui-climb/
 
 # VitePress
 docs/.vitepress/cache/

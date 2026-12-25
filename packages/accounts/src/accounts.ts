@@ -532,7 +532,7 @@ export function createAccounts<W extends string = string>(
       accounts: rows.map(toAccount),
       pool: {
         usable: rows.filter(isUsable).length,
-        total: rows.length,
+        total: rows.filter(row => !row.disabledAt).length,
         nextResetAt: nextResetOf(rows)?.toISOString() ?? null,
         lastCheckedAt: lastCheckedAt?.toISOString() ?? null,
       },
@@ -782,15 +782,18 @@ function isFuture(date: Date | null): date is Date {
 
 function statusOf(row: AccountRow): {
   status: AccountStatus;
-  since: Date | null;
+  since?: Date;
+  until?: Date;
 } {
   if (row.disabledAt) return { status: 'disabled', since: row.disabledAt };
   if (row.loginLostAt) return { status: 'login_lost', since: row.loginLostAt };
   if (row.unreadableAt)
     return { status: 'unreadable', since: row.unreadableAt };
-  if (isFuture(row.exhaustedUntil)) return { status: 'exhausted', since: null };
-  if (isFuture(row.pausedUntil)) return { status: 'paused', since: null };
-  return { status: 'ready', since: null };
+  if (isFuture(row.exhaustedUntil))
+    return { status: 'exhausted', until: row.exhaustedUntil };
+  if (isFuture(row.pausedUntil))
+    return { status: 'paused', until: row.pausedUntil };
+  return { status: 'ready' };
 }
 
 function isUsable(row: AccountRow): boolean {
@@ -813,7 +816,7 @@ function nextResetOf(rows: readonly AccountRow[]): Date | null {
 }
 
 function toAccount(row: AccountRow): Account {
-  const { status, since } = statusOf(row);
+  const { status, since, until } = statusOf(row);
   const usedPercent = usedPercentOf(row);
   return {
     id: row.id,
@@ -826,9 +829,11 @@ function toAccount(row: AccountRow): Account {
         ? null
         : {
             usedPercent,
+            startsAt: row.quotaStartsAt?.toISOString() ?? null,
             resetsAt: row.quotaResetsAt?.toISOString() ?? null,
           },
     statusSince: since?.toISOString() ?? null,
+    statusUntil: until?.toISOString() ?? null,
     disabledReason: row.disabledReason,
     lastCheckedAt: row.checkedAt?.toISOString() ?? null,
   };
