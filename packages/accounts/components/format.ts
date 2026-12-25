@@ -1,19 +1,40 @@
 const dateFormat = new Intl.DateTimeFormat(undefined, {
-  weekday: 'short',
-  hour: '2-digit',
-  minute: '2-digit',
-  day: 'numeric',
   month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
 });
-const agoFormat = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+const timeFormat = new Intl.DateTimeFormat(undefined, {
+  hour: 'numeric',
+  minute: '2-digit',
+});
+const relativeFormat = new Intl.RelativeTimeFormat(undefined, {
+  numeric: 'auto',
+});
 
 export function formatDate(iso: string): string {
   return dateFormat.format(new Date(iso));
 }
 
+export function formatTime(iso: string): string {
+  return timeFormat.format(new Date(iso));
+}
+
 export function formatAgo(iso: string): string {
-  const minutes = Math.round((Date.parse(iso) - Date.now()) / 60_000);
+  return formatRelative(iso, Math.round);
+}
+
+/** At least "in 1 minute", so a short wait never reads as "this minute". */
+export function formatIn(iso: string): string {
+  return formatRelative(iso, minutes => Math.max(1, Math.ceil(minutes)));
+}
+
+function formatRelative(
+  iso: string,
+  round: (minutes: number) => number,
+): string {
+  const minutes = round((Date.parse(iso) - Date.now()) / 60_000);
   return Math.abs(minutes) < 60
-    ? agoFormat.format(minutes, 'minute')
-    : agoFormat.format(Math.round(minutes / 60), 'hour');
+    ? relativeFormat.format(minutes, 'minute')
+    : relativeFormat.format(Math.round(minutes / 60), 'hour');
 }

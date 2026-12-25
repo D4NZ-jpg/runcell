@@ -182,10 +182,13 @@ function readingOf(
   const [blocking] = known
     .filter(window => window.usedPercent >= 100)
     .sort((a, b) => (b.resetsAt ?? 0) - (a.resetsAt ?? 0));
-  const { usedPercent, resetsAt } = blocking ?? longest;
+  const { usedPercent, seconds, resetsAt } = blocking ?? longest;
   return {
     usedPercent: limitReached ? 100 : Math.min(100, usedPercent),
     resetsAt: resetsAt === undefined ? null : new Date(resetsAt * 1000),
+    ...(resetsAt !== undefined && seconds > 0
+      ? { startsAt: new Date((resetsAt - seconds) * 1000) }
+      : {}),
     ...(plan ? { plan } : {}),
   };
 }

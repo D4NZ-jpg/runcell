@@ -1,15 +1,14 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 
-/** The native dialog traps focus and closes on Escape. */
-export function Modal({
-  title,
-  onClose,
-  children,
-}: {
+export interface ModalProps {
   title: string;
+  subtitle?: string | undefined;
   onClose: () => void;
   children: ReactNode;
-}) {
+}
+
+/** The native dialog traps focus and closes on Escape. */
+export function Modal({ title, subtitle, onClose, children }: ModalProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   useEffect(() => {
@@ -28,7 +27,10 @@ export function Modal({
         onClose();
       }}
     >
-      <h2 id={titleId}>{title}</h2>
+      <header>
+        <h2 id={titleId}>{title}</h2>
+        {subtitle && <p>{subtitle}</p>}
+      </header>
       {children}
     </dialog>
   );

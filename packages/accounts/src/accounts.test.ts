@@ -232,6 +232,7 @@ describe('check', () => {
     fake.revoke('a');
 
     const { pool, failures } = await accounts.check();
+    expect(pool).toMatchObject({ usable: 0, total: 0 });
     expect(pool.lastCheckedAt).not.toBeNull();
     expect(failures).toEqual([]);
     await expect(accounts.list()).resolves.toMatchObject({
@@ -361,7 +362,13 @@ describe('credentials', () => {
     await lease.release({ error: new Error('rate limited') });
 
     await expect(accounts.list()).resolves.toMatchObject({
-      accounts: [{ status: 'paused', quota: { usedPercent: 93 } }],
+      accounts: [
+        {
+          status: 'paused',
+          statusUntil: expect.any(String) as string,
+          quota: { usedPercent: 93, startsAt: null },
+        },
+      ],
     });
     // A paused account still serves runs when it is the only one.
     await expect(pool.acquire(request())).resolves.toBeDefined();

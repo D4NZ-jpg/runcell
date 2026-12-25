@@ -1,48 +1,224 @@
+/*
+ * Set these variables on your own class to match your design. `light-dark()`
+ * follows the `color-scheme` of the page.
+ */
 .rc-accounts,
+.rc-tile,
 .rc-dialog,
 .rc-note {
-  --rc-border: color-mix(in srgb, currentColor 18%, transparent);
-  --rc-muted: color-mix(in srgb, currentColor 65%, transparent);
-  --rc-radius: 8px;
-  --rc-ok: #16803c;
-  --rc-warn: #a15c00;
-  --rc-bad: #c0262d;
+  --rc-accent: light-dark(#2354d8, #7ea2ff);
+  --rc-on-accent: light-dark(#fff, #0c1430);
+  --rc-surface: light-dark(#fff, #1b1d21);
+  --rc-ok: light-dark(#1a7f45, #4cc77f);
+  --rc-warn: light-dark(#a65b00, #f0ac4b);
+  --rc-warn-fill: light-dark(#dc860f, #f0ac4b);
+  --rc-bad: light-dark(#c2272f, #ff8080);
+  --rc-border: color-mix(in srgb, currentColor 15%, transparent);
+  --rc-muted: color-mix(in srgb, currentColor 66%, transparent);
+  --rc-track: color-mix(in srgb, currentColor 13%, transparent);
+  --rc-radius: 10px;
+  --rc-radius-small: 7px;
   font: inherit;
+  line-height: 1.45;
 }
 
-.rc-header,
-.rc-summary,
-.rc-actions,
-.rc-quota {
+:is(.rc-accounts, .rc-tile, .rc-dialog, .rc-note) :is(p, h2, ul, footer) {
+  margin: 0;
+  padding: 0;
+}
+
+.rc-accounts {
+  container-type: inline-size;
+}
+
+.rc-note {
+  display: grid;
+  justify-items: start;
+  gap: 0.75rem;
+}
+
+/* Controls */
+
+.rc-button {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4375rem;
+  min-height: 2.125rem;
+  padding: 0 0.875rem;
+  border: 1px solid var(--rc-border);
+  border-radius: var(--rc-radius-small);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 0.875em;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rc-button:hover {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.rc-button[data-primary] {
+  border-color: transparent;
+  background: var(--rc-accent);
+  color: var(--rc-on-accent);
+}
+
+.rc-button[data-primary]:hover {
+  background: color-mix(in srgb, var(--rc-accent) 88%, currentColor);
+}
+
+.rc-button[data-danger] {
+  border-color: transparent;
+  background: var(--rc-bad);
+  color: light-dark(#fff, #2b0a0c);
+}
+
+.rc-button[data-danger]:hover {
+  background: color-mix(in srgb, var(--rc-bad) 88%, currentColor);
+}
+
+.rc-button:disabled,
+.rc-switch:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.rc-switch {
+  flex: none;
+  width: 2.25rem;
+  height: 1.375rem;
+  padding: 3px;
+  border: 0;
+  border-radius: 99px;
+  background: color-mix(in srgb, currentColor 30%, transparent);
+  cursor: pointer;
+}
+
+.rc-switch::after {
+  content: '';
+  display: block;
+  width: 1rem;
+  height: 1rem;
+  border-radius: 50%;
+  background: #fff;
+  transition: translate 0.15s ease-out;
+}
+
+.rc-switch[aria-checked='true'] {
+  background: var(--rc-accent);
+}
+
+/* On, but runs cannot use the account until someone signs in. */
+.rc-row:is([data-status='login_lost'], [data-status='unreadable'])
+  .rc-switch[aria-checked='true'] {
+  background: color-mix(in srgb, currentColor 50%, transparent);
+}
+
+.rc-switch[aria-checked='true']::after {
+  translate: 0.875rem 0;
+  background: var(--rc-surface);
+}
+
+:is(.rc-button, .rc-switch, .rc-code button, .rc-dialog input):focus-visible {
+  outline: 2px solid var(--rc-accent);
+  outline-offset: 2px;
+}
+
+.rc-icon {
+  flex: none;
+  width: 1em;
+  height: 1em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Status: a dot and a label */
+
+.rc-status {
+  --rc-tone: var(--rc-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4375rem;
+}
+
+.rc-status svg {
+  flex: none;
+  width: 0.75rem;
+  height: 0.75rem;
+  fill: var(--rc-tone);
+}
+
+.rc-status[data-status='ready'] {
+  --rc-tone: var(--rc-ok);
+}
+
+.rc-status[data-status='exhausted'] {
+  --rc-tone: var(--rc-warn-fill);
+}
+
+.rc-status:is([data-status='login_lost'], [data-status='unreadable']) {
+  --rc-tone: var(--rc-bad);
+  color: var(--rc-bad);
+}
+
+.rc-counts {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem 0.75rem;
-}
-
-.rc-header {
-  justify-content: space-between;
-  margin-block-end: 1rem;
-}
-
-.rc-summary span,
-.rc-name span,
-.rc-detail,
-.rc-quota time {
-  color: var(--rc-muted);
+  gap: 0.125rem 1rem;
   font-size: 0.875em;
 }
 
-.rc-summary .rc-overdue,
-.rc-warning {
+/* Panel */
+
+.rc-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  margin-block-end: 1rem;
+}
+
+.rc-summary > strong {
+  font-size: 1.0625em;
+  font-weight: 600;
+}
+
+.rc-summary {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.rc-summary p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1rem;
+  margin-block-start: 0.25rem;
+  color: var(--rc-muted);
+  font-size: 0.8125em;
+}
+
+.rc-warning,
+.rc-summary .rc-overdue {
   color: var(--rc-warn);
+}
+
+.rc-accounts > .rc-warning {
+  margin-block-end: 0.75rem;
 }
 
 .rc-list {
   display: grid;
-  grid-template-columns: minmax(8rem, 1fr) auto minmax(14rem, 2fr) auto;
-  margin: 0;
-  padding: 0;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr) auto;
   list-style: none;
   border: 1px solid var(--rc-border);
   border-radius: var(--rc-radius);
@@ -53,87 +229,419 @@
   grid-template-columns: subgrid;
   grid-column: 1 / -1;
   align-items: center;
-  gap: 0.5rem 1rem;
+  gap: 0.5rem 2rem;
+  box-sizing: border-box;
+  min-height: 4.25rem;
   padding: 0.75rem 1rem;
 }
 
+.rc-columns {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  gap: 0 2rem;
+  padding: 0.5rem 1rem;
+  color: var(--rc-muted);
+  font-size: 0.8125em;
+}
+
+.rc-columns > :nth-child(2) {
+  display: flex;
+  gap: 1rem;
+}
+
+.rc-columns > :last-child {
+  text-align: end;
+}
+
+.rc-columns + .rc-row,
 .rc-row + .rc-row {
   border-block-start: 1px solid var(--rc-border);
 }
 
-.rc-name {
+.rc-legend {
   display: flex;
-  flex-direction: column;
-  overflow-wrap: anywhere;
+  align-items: center;
+  gap: 0.4375rem;
 }
 
-.rc-badge {
+.rc-legend .rc-pace {
+  position: static;
+  flex: none;
+  height: 0.875rem;
+  margin: 0;
+}
+
+.rc-account {
+  display: grid;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.rc-account > div {
+  display: flex;
+  align-items: baseline;
+  gap: 0.625rem;
+}
+
+.rc-account strong {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rc-account > .rc-status {
+  font-size: 0.875em;
+}
+
+.rc-plan {
+  color: var(--rc-muted);
+  font-size: 0.875em;
+  text-transform: capitalize;
+}
+
+.rc-row[data-status='disabled'] .rc-account :is(strong, .rc-status) {
   color: var(--rc-muted);
 }
 
-.rc-badge[data-status='ready'] {
-  color: var(--rc-ok);
+.rc-detail {
+  display: grid;
+  color: var(--rc-muted);
+  font-size: 0.875em;
 }
 
-.rc-badge:is([data-status='paused'], [data-status='exhausted']) {
-  color: var(--rc-warn);
+.rc-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.875rem;
 }
 
-.rc-badge:is([data-status='login_lost'], [data-status='unreadable']) {
-  color: var(--rc-bad);
+.rc-empty {
+  display: grid;
+  justify-items: center;
+  gap: 0.375rem;
+  padding: 3rem 1.5rem;
+  border: 1px solid var(--rc-border);
+  border-radius: var(--rc-radius);
+  text-align: center;
 }
 
-.rc-quota {
-  font-variant-numeric: tabular-nums;
-}
-
-.rc-quota progress {
-  flex: 1 1 6rem;
-  max-width: 12rem;
-  accent-color: var(--rc-ok);
-}
-
-.rc-quota[data-low] progress {
-  accent-color: var(--rc-warn);
-}
-
-.rc-actions button[data-primary],
-.rc-dialog button[data-primary] {
+.rc-empty strong {
+  font-size: 1.0625em;
   font-weight: 600;
 }
 
-.rc-dialog {
-  width: min(26rem, calc(100vw - 2rem));
+.rc-empty p {
+  color: var(--rc-muted);
+}
+
+.rc-empty .rc-button {
+  margin-block-start: 0.875rem;
+}
+
+/* Quota left, and a mark where even use would be */
+
+.rc-quota {
+  display: grid;
+  gap: 0.4375rem;
+  font-size: 0.875em;
+  font-variant-numeric: tabular-nums;
+}
+
+.rc-quota > div:last-child {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 1rem;
+}
+
+.rc-quota strong {
+  font-weight: 600;
+}
+
+.rc-quota[data-low] strong {
+  color: var(--rc-warn);
+}
+
+.rc-quota > div:last-child > :not(strong) {
+  color: var(--rc-muted);
+}
+
+.rc-bar {
+  position: relative;
+  height: 0.5rem;
+  border-radius: 99px;
+  background: var(--rc-track);
+}
+
+.rc-bar > span:first-child {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  border-radius: inherit;
+  background: var(--rc-accent);
+}
+
+/* An empty bar keeps the neutral track, so it does not look full. */
+.rc-bar[data-low]:not([aria-valuenow='0']) {
+  background: color-mix(in srgb, var(--rc-warn-fill) 24%, transparent);
+}
+
+.rc-bar[data-low] > span:first-child {
+  background: var(--rc-warn-fill);
+}
+
+.rc-bar[data-problem] {
+  background: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--rc-bad) 60%, transparent) 0 3px,
+    transparent 3px 7px
+  );
+}
+
+.rc-pace {
+  position: absolute;
+  inset-block: -4px;
+  inset-inline-start: clamp(1px, var(--rc-at), calc(100% - 1px));
+  width: 2px;
+  margin-inline-start: -1px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+/* Tile */
+
+.rc-tile {
+  display: grid;
+  gap: 0.75rem;
+  padding: 1.125rem;
   border: 1px solid var(--rc-border);
   border-radius: var(--rc-radius);
-  padding: 1.25rem;
+}
+
+.rc-tile h2 {
+  color: var(--rc-muted);
+  font-size: 0.875em;
+  font-weight: 500;
+}
+
+.rc-tile > strong {
+  margin-block-start: -0.5rem;
+  font-size: 1.0625em;
+  font-weight: 600;
+}
+
+.rc-tile ul {
+  display: flex;
+  gap: 4px;
+  list-style: none;
+}
+
+.rc-tile li {
+  flex: 1;
+}
+
+.rc-tile .rc-bar {
+  height: 0.75rem;
+  border-radius: 4px;
+  outline: 1px solid var(--rc-border);
+  outline-offset: -1px;
+}
+
+.rc-tile p {
+  font-size: 0.875em;
+}
+
+.rc-tile ul + p {
+  margin-block-start: -0.375rem;
+  color: var(--rc-muted);
+  font-size: 0.8125em;
+}
+
+.rc-tile .rc-counts {
+  gap: 0.125rem 0.875rem;
+}
+
+.rc-tile .rc-button {
+  margin-block-start: 0.25rem;
+}
+
+/* Dialogs */
+
+.rc-dialog {
+  box-sizing: border-box;
+  width: min(27rem, calc(100vw - 2rem));
+  padding: 1.375rem;
+  border: 1px solid var(--rc-border);
+  border-radius: calc(var(--rc-radius) + 4px);
+  background: var(--rc-surface);
+  color: light-dark(#17181a, #ececee);
+  box-shadow: 0 16px 48px rgb(0 0 0 / 0.22);
+}
+
+.rc-dialog::backdrop {
+  background: light-dark(rgb(20 22 28 / 0.32), rgb(0 0 0 / 0.55));
+}
+
+.rc-dialog,
+.rc-dialog form {
+  gap: 1rem;
+}
+
+.rc-dialog[open],
+.rc-dialog form {
+  display: grid;
 }
 
 .rc-dialog h2 {
-  margin: 0 0 0.75rem;
   font-size: 1.125em;
+  font-weight: 600;
+}
+
+.rc-dialog header p {
+  color: var(--rc-muted);
+  font-size: 0.875em;
+  overflow-wrap: anywhere;
 }
 
 .rc-dialog label {
   display: grid;
-  gap: 0.25rem;
-  margin-block: 0.75rem;
+  gap: 0.375rem;
+  font-size: 0.875em;
+  font-weight: 500;
+}
+
+.rc-dialog input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 2.375rem;
+  padding: 0 0.75rem;
+  border: 1px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-radius: var(--rc-radius-small);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 400;
+}
+
+.rc-dialog footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-block-start: 0.25rem;
 }
 
 .rc-code {
-  display: block;
-  margin-block: 0.75rem;
-  font-size: 1.75em;
-  letter-spacing: 0.1em;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 0.75rem 0.75rem 1rem;
+  border-radius: var(--rc-radius-small);
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.rc-code code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 1.5em;
+  font-weight: 600;
+  letter-spacing: 0.04em;
   user-select: all;
 }
 
-@media (max-width: 48rem) {
+.rc-code button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.25rem 0.5rem;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--rc-accent);
+  font: inherit;
+  font-size: 0.875em;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.rc-code button:hover {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.rc-waiting {
+  color: var(--rc-muted);
+  font-size: 0.875em;
+}
+
+.rc-result {
+  --rc-tone: var(--rc-ok);
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.875rem 1rem;
+  border-radius: var(--rc-radius-small);
+  background: color-mix(in srgb, var(--rc-tone) 11%, transparent);
+}
+
+.rc-result[data-status='login_lost'] {
+  --rc-tone: var(--rc-bad);
+}
+
+.rc-result strong {
+  color: var(--rc-tone);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+@container (max-width: 38rem) {
   .rc-list {
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(0, 1fr) auto;
   }
 
-  .rc-row > :nth-child(n + 3) {
+  .rc-account > div {
+    flex-wrap: wrap;
+  }
+
+  .rc-account strong {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .rc-columns > :nth-child(2n + 1) {
+    display: none;
+  }
+
+  .rc-columns > :nth-child(2) {
     grid-column: 1 / -1;
+  }
+
+  .rc-row > :nth-child(2) {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+
+  .rc-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .rc-actions {
+    display: contents;
+  }
+
+  .rc-actions > .rc-button {
+    grid-row: 3;
+    grid-column: 1 / -1;
+  }
+
+  .rc-actions > .rc-switch {
+    grid-row: 1;
+    grid-column: 2;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rc-switch::after {
+    transition: none;
   }
 }

@@ -12,5 +12,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['src/**/*.test.{ts,tsx}'],
+    // The first test of a file also starts PGlite, which is slow on a busy machine.
+    testTimeout: 20_000,
   },
 });

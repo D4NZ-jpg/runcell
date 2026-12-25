@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { AccountRow } from './AccountRow';
 import { ConnectAccountDialog } from './ConnectAccountDialog';
 import { DisableAccountDialog } from './DisableAccountDialog';
+import { Icon } from './icons';
 import { PoolSummary } from './PoolSummary';
 import './accounts.css';
 
@@ -15,16 +16,22 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
     endpoint,
   });
   const [dialog, setDialog] = useState<OpenDialog>();
+  const [enablingId, setEnablingId] = useState<string>();
   const [hasActionFailed, setHasActionFailed] = useState(false);
   const close = () => {
     setDialog(undefined);
   };
+  const connect = (account?: Account) => {
+    setDialog(account ? { type: 'connect', account } : { type: 'connect' });
+  };
 
   const enable = async (account: Account) => {
     setHasActionFailed(false);
+    setEnablingId(account.id);
     await actions.enable(account.id).catch(() => {
       setHasActionFailed(true);
     });
+    setEnablingId(undefined);
   };
 
   if (status === 'loading') return <p className="rc-note">Loading accounts…</p>;
@@ -32,7 +39,11 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
     return (
       <div className="rc-note" role="alert">
         <p>The accounts could not be loaded.</p>
-        <button type="button" onClick={() => void refresh()}>
+        <button
+          type="button"
+          className="rc-button"
+          onClick={() => void refresh()}
+        >
           Try again
         </button>
       </div>
@@ -41,47 +52,77 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
 
   return (
     <section className="rc-accounts" aria-label="Accounts">
-      <header className="rc-header">
-        <PoolSummary pool={pool} />
-        <button
-          type="button"
-          onClick={() => {
-            setDialog({ type: 'connect' });
-          }}
-        >
-          Add account
-        </button>
-      </header>
-
-      {isStale && (
-        <p className="rc-warning" role="status">
-          The last update failed. This data may be old.
-        </p>
-      )}
-      {hasActionFailed && (
-        <p className="rc-warning" role="alert">
-          The change was not confirmed. Check the account and try again.
-        </p>
-      )}
-
       {accounts.length === 0 ? (
-        <p className="rc-note">No accounts yet.</p>
+        <div className="rc-empty">
+          <strong>No accounts yet</strong>
+          <p>Add a provider account, and agents can start to use it.</p>
+          <button
+            type="button"
+            className="rc-button"
+            data-primary
+            onClick={() => {
+              connect();
+            }}
+          >
+            <Icon name="plus" /> Add account
+          </button>
+        </div>
       ) : (
-        <ul className="rc-list">
-          {accounts.map(account => (
-            <AccountRow
-              key={account.id}
-              account={account}
-              onDisable={() => {
-                setDialog({ type: 'disable', account });
+        <>
+          <header className="rc-header">
+            <PoolSummary accounts={accounts} pool={pool} />
+            <button
+              type="button"
+              className="rc-button"
+              onClick={() => {
+                connect();
               }}
-              onEnable={() => void enable(account)}
-              onReconnect={() => {
-                setDialog({ type: 'connect', account });
-              }}
-            />
-          ))}
-        </ul>
+            >
+              <Icon name="plus" /> Add account
+            </button>
+          </header>
+          {isStale && (
+            <p className="rc-warning" role="status">
+              The last update failed. This data may be old.
+            </p>
+          )}
+          {hasActionFailed && (
+            <p className="rc-warning" role="alert">
+              The change was not confirmed. Check the account and try again.
+            </p>
+          )}
+          <ul className="rc-list">
+            <li className="rc-columns" aria-hidden="true">
+              <span>Account</span>
+              <span>
+                Quota left
+                {accounts.some(account => account.quota?.startsAt) && (
+                  <span
+                    className="rc-legend"
+                    title="What would be left if the quota was used evenly until the reset"
+                  >
+                    <span className="rc-pace" /> at an even pace
+                  </span>
+                )}
+              </span>
+              <span>Enabled</span>
+            </li>
+            {accounts.map(account => (
+              <AccountRow
+                key={account.id}
+                account={account}
+                isBusy={account.id === enablingId}
+                onDisable={() => {
+                  setDialog({ type: 'disable', account });
+                }}
+                onEnable={() => void enable(account)}
+                onReconnect={() => {
+                  connect(account);
+                }}
+              />
+            ))}
+          </ul>
+        </>
       )}
 
       {dialog?.type === 'connect' && (

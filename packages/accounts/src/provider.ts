@@ -5,6 +5,8 @@ export type OAuthCredential = Extract<StoredCredential, { type: 'oauth' }>;
 export interface QuotaReading {
   /** Share of the quota window that blocks first, 0 to 100. */
   usedPercent: number;
+  /** When the quota window began. Leave out when it is not known. */
+  startsAt?: Date;
   resetsAt: Date | null;
   plan?: string;
 }

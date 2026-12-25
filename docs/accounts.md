@@ -177,21 +177,23 @@ export default function AccountsPage() {
 }
 ```
 
-| Component              | What it shows                                                   |
-| ---------------------- | --------------------------------------------------------------- |
-| `AccountsPanel`        | Everything, with loading, empty, and error states.              |
-| `PoolSummary`          | Usable accounts, the next reset, and the age of the last check. |
-| `AccountRow`           | One account.                                                    |
-| `AccountStatusBadge`   | The status as text.                                             |
-| `QuotaMeter`           | Quota used, and when it resets.                                 |
-| `AccountActions`       | Reconnect, disable, and enable.                                 |
-| `ConnectAccountDialog` | The device code and the result of the login.                    |
-| `DisableAccountDialog` | A confirmation that asks for the reason.                        |
+| Component              | What it shows                                                                      |
+| ---------------------- | ---------------------------------------------------------------------------------- |
+| `AccountsPanel`        | The whole page: summary, list, and dialogs, with loading, empty, and error states. |
+| `AccountsTile`         | A small overview for your dashboard, with a link to the page.                      |
+| `AccountRow`           | One account. Offers to reconnect it only when it needs a new login.                |
+| `AccountSwitch`        | Turns an account on or off.                                                        |
+| `AccountStatusBadge`   | The status as a shape and text.                                                    |
+| `QuotaMeter`           | Quota left, when it resets, and a mark for even use.                               |
+| `PoolSummary`          | Ready accounts, the next reset, and the age of the last check.                     |
+| `ConnectAccountDialog` | The device code and the result of the login.                                       |
+| `DisableAccountDialog` | A confirmation that asks for the reason.                                           |
 
 They use plain HTML elements and one CSS file, `accounts.css`. Set its
 `--rc-*` variables to match your design, or replace the elements with your
-own. In a framework with server components, add `'use client'` to
-`AccountsPanel.tsx`. Copied files do not change when you update the package.
+own. Dark colors follow the `color-scheme` of your page. If your app switches
+themes with a class, set `color-scheme` there too. In a framework with server components, add `'use client'` to
+`AccountsPanel.tsx` and `AccountsTile.tsx`. Copied files do not change when you update the package.
 
 ## Options
 
