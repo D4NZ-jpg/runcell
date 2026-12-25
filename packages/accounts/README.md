@@ -67,10 +67,10 @@ export const accounts = createAccounts({
 
 ## How a run uses an account
 
-Each run uses one account. Accounts with more quota left and fewer runs in the
-process get more of the runs. If the account is out of quota or its login is
-refused, the run moves to another account, unless it already produced text or
-executed a tool.
+Each run uses one account. By default, accounts with more quota left and fewer
+runs get more of them. See [Choose the account](#choose-the-account) for other
+ways. If the account is out of quota or its login is refused, the run moves to
+another account, unless it already produced text or executed a tool.
 
 When no account can serve the run, it fails with `NoAccountAvailableError`,
 which has `nextResetAt`. The error extends `CredentialError`, so you can add a
@@ -79,6 +79,34 @@ paid API key as a fallback:
 ```ts
 credentials: [accounts.credentials(), { type: 'env' }];
 ```
+
+## Choose the account
+
+`strategy` sets how a run gets its account:
+
+```ts
+const accounts = createAccounts({
+  pool,
+  encryptionKey,
+  strategy: 'soonest-reset',
+});
+```
+
+| Strategy        | Which account a run gets                                                                          | Good for                                                       |
+| --------------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `balanced`      | A random one. Accounts with more quota left and fewer runs get more of them. This is the default. | Spreading the load.                                            |
+| `soonest-reset` | The one whose quota resets first.                                                                 | Using quota before the reset, when what is left of it is lost. |
+| `round-robin`   | The one that waited longest for a run. All processes share the turn.                              | The same number of runs for each account.                      |
+| `fill-first`    | The first one of the list, until it is out of quota. The list is sorted by name.                  | Keeping the last accounts in reserve.                          |
+
+Every strategy skips accounts that are out of quota, disabled, or need a login.
+It uses a paused account only when no other one is left.
+
+`soonest-reset` and `fill-first` send all runs to one account, so set
+[`limits`](#limits-for-each-account) with them. When an account has
+`maxConcurrent` runs, new runs go to the next one. These strategies also reach
+the end of a quota more often. A run that has already produced text or executed
+a tool then fails, because it cannot move to another account.
 
 ## Limits for each account
 
@@ -112,7 +140,6 @@ createAgent({
 - The other options are those of [Concurrency limits](https://runcell.run/concurrency). A wait that
   is longer than `maxWaitMs` or the run's `timeoutMs` fails the run with
   `ConcurrencyTimeoutError`. The run does not move to another account.
-- New runs prefer accounts with fewer active and waiting requests.
 - If the agent has its own `concurrency`, each request needs a slot from both.
 - Every account gets the same limits. To change them, deploy the new values.
   While old and new processes run together, each applies its own.
@@ -203,6 +230,7 @@ themes with a class, set `color-scheme` there too. In a framework with server co
 | `encryptionKey`          | required              | Encrypts the stored logins.                                      |
 | `onEvent`                |                       | Receives every [event](#events).                                 |
 | `providers`              | `[codexAccounts()]`   | Implement `AccountProvider` to add another provider.             |
+| `strategy`               | `balanced`            | How a run [gets its account](#choose-the-account).               |
 | `limits`                 | none                  | Caps the requests of [each account](#limits-for-each-account).   |
 | `concurrencyTablePrefix` | `runcell_concurrency` | Prefix of the tables that `limits` uses.                         |
 | `table`                  | `runcell_accounts`    | Table of the accounts. `<table>_state` is created too.           |

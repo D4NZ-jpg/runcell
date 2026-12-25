@@ -1,6 +1,7 @@
 import { postgresConcurrencySchemaSql } from '@runcell/postgres-concurrency';
 import {
   postgresCredentialStoreSql,
+  type PostgresClient,
   type PostgresPool,
 } from '@runcell/postgres-credentials';
 
@@ -49,6 +50,7 @@ function statements({
   exhausted_until timestamptz,
   paused_until timestamptz,
   next_request_at timestamptz,
+  last_turn_at timestamptz,
   login_lost_at timestamptz,
   login_version integer NOT NULL DEFAULT 1,
   unreadable_at timestamptz,
@@ -102,27 +104,38 @@ export function openDatabase({
     }
   };
 
+  /** Run a transaction that no other process runs at the same time. */
+  const oneAtATime = async <T>(
+    name: string,
+    body: (client: PostgresClient) => Promise<T>,
+  ): Promise<T> => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+        `runcell-accounts-${name}:${table}`,
+      ]);
+      const result = await body(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  };
+
   const ensure = () =>
     (ensured ??= (async () => {
       if (!ensureSchema) return;
-      const client = await pool.connect();
-      try {
-        // `IF NOT EXISTS` is not safe when several processes create the same
-        // table at once, so an advisory lock runs them one at a time.
-        await client.query('BEGIN');
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
-          `runcell-accounts-schema:${table}`,
-        ]);
+      // `IF NOT EXISTS` is not safe when several processes create the same
+      // table at once.
+      await oneAtATime('schema', async client => {
         for (const statement of statements(tables)) {
           await client.query(statement);
         }
-        await client.query('COMMIT');
-      } catch (error) {
-        await client.query('ROLLBACK').catch(() => undefined);
-        throw error;
-      } finally {
-        client.release();
-      }
+      });
     })().catch((error: unknown) => {
       ensured = undefined;
       throw error;
@@ -206,6 +219,26 @@ export function openDatabase({
 
     setPaused: (id: string, until: Date) =>
       update(id, 'paused_until = $2::timestamptz', [until.toISOString()]),
+
+    /**
+     * Give the turn to the account of `ids` that waited longest for one. The
+     * lock makes each call see the turns that the calls before it gave.
+     */
+    async takeTurn(provider: string, ids: string[]) {
+      await ensure();
+      return oneAtATime(`turn-${provider}`, async client => {
+        const { rows } = await client.query(
+          `UPDATE ${accounts} SET last_turn_at = clock_timestamp()
+           WHERE id = (
+             SELECT id FROM ${accounts}
+             WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb))
+             ORDER BY last_turn_at NULLS FIRST, name, id LIMIT 1
+           ) RETURNING id`,
+          [JSON.stringify(ids)],
+        );
+        return rows[0]?.id as string | undefined;
+      });
+    },
 
     /**
      * Give the account's next start time to the caller. A pause moves it

@@ -21,3 +21,4 @@ export {
   type QuotaReading,
 } from './provider.js';
 export type * from './protocol.js';
+export type { AccountStrategy } from './strategy.js';

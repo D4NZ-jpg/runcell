@@ -35,6 +35,53 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
     }
   }, 30_000);
 
+  it('gives each account the same number of turns', async () => {
+    const { default: pg } = await import('pg');
+    const pools = Array.from(
+      { length: 4 },
+      () => new pg.Pool({ connectionString, max: 4 }),
+    );
+    const table = `accounts_turn_${Date.now()}`;
+    const fake = createProvider();
+    const processes = pools.map(pool =>
+      createAccounts({
+        pool,
+        encryptionKey: 'secret',
+        providers: [fake.provider],
+        table,
+        credentialsTable: `${table}_c`,
+        strategy: 'round-robin',
+      }),
+    );
+    try {
+      const [first] = processes;
+      for (const name of ['a', 'b', 'c']) {
+        fake.approve(name);
+        const login = await first?.startLogin({}, { actor: 'dan' });
+        await first?.pollLogin(login?.loginId ?? '', { actor: 'dan' });
+      }
+      const leases = await Promise.all(
+        processes.flatMap(accounts =>
+          Array.from({ length: 15 }, () =>
+            poolOf(accounts).acquire({
+              provider: 'fake',
+              runId: 'run',
+              triedKeys: [],
+            }),
+          ),
+        ),
+      );
+      const counts = new Map<string, number>();
+      for (const { key } of leases) counts.set(key, (counts.get(key) ?? 0) + 1);
+      expect([...counts.values()]).toEqual([20, 20, 20]);
+    } finally {
+      await pools[0]?.query(
+        `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state"`,
+      );
+      await Promise.all(pools.map(pool => pool.end()));
+    }
+  }, 60_000);
+
   it('limits an account across processes', async () => {
     const { default: pg } = await import('pg');
     // Separate pools stand for separate processes.
