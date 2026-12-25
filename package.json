@@ -43,7 +43,9 @@
     "release:pg:dry": "npm run build && npm publish -w @runcell/postgres-credentials --dry-run",
     "release:pg": "npm run check && npm publish -w @runcell/postgres-credentials",
     "release:pg-concurrency:dry": "npm run build && npm publish -w @runcell/postgres-concurrency --dry-run",
-    "release:pg-concurrency": "npm run check && npm publish -w @runcell/postgres-concurrency"
+    "release:pg-concurrency": "npm run check && npm publish -w @runcell/postgres-concurrency",
+    "release:accounts:dry": "npm run build && npm publish -w @runcell/accounts --dry-run",
+    "release:accounts": "npm run check && npm publish -w @runcell/accounts"
   },
   "devDependencies": {
     "@commitlint/cli": "^21.3.0",
