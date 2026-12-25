@@ -56,9 +56,9 @@
     "runcell": "^1.15.0"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.5.17",
+    "@electric-sql/pglite": "^0.6.4",
     "@types/jsdom": "^27.0.0",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "@types/pg": "^8.11.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
@@ -69,7 +69,7 @@
     "react-dom": "^19.0.0",
     "tsup": "^9.0.0",
     "typescript": "^6.0.3",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "publishConfig": {
     "access": "public"
