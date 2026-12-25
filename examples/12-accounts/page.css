@@ -8,3 +8,8 @@ body {
 pre {
   white-space: pre-wrap;
 }
+
+.error {
+  color: #c0262d;
+  font-weight: 600;
+}
