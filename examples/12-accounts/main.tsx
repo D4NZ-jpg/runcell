@@ -6,19 +6,24 @@ import './page.css';
 
 function Page() {
   const [output, setOutput] = useState('');
+  const [error, setError] = useState('');
   const [isBusy, setIsBusy] = useState(false);
 
   const call = async (path: string) => {
     setIsBusy(true);
+    setError('');
     setOutput('Working…');
     try {
       const response = await fetch(path, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
       });
-      setOutput(JSON.stringify(await response.json(), null, 2));
+      const result = (await response.json()) as { error?: string };
+      setError(result.error ? `The prompt did not run. ${result.error}` : '');
+      setOutput(result.error ? '' : JSON.stringify(result, null, 2));
     } catch {
-      setOutput('The request failed. See the terminal.');
+      setError('The request failed. See the terminal.');
+      setOutput('');
     }
     setIsBusy(false);
   };
@@ -35,6 +40,11 @@ function Page() {
           Run a prompt
         </button>
       </p>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
       <pre>{output}</pre>
     </main>
   );
