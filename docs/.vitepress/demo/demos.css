@@ -1,0 +1,44 @@
+:host {
+  display: block;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.demo-choice {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-block-end: 1.25rem;
+  color: var(--vp-c-text-2);
+  font-size: 13px;
+}
+
+.demo-choice select {
+  padding: 0.25rem 0.375rem;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 6px;
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+  font: inherit;
+}
+
+.demo-tile {
+  max-width: 23rem;
+}
+
+.demo-buttons,
+.demo-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+}
+
+.demo-buttons {
+  gap: 0.625rem;
+}
+
+.demo-stack {
+  display: grid;
+  gap: 1.25rem;
+  max-width: 24rem;
+}

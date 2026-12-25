@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitepress';
 
 export default defineConfig({
@@ -40,6 +41,19 @@ export default defineConfig({
       },
     ],
   ],
+  vite: {
+    // The component demos use the React sources of @runcell/accounts, so the
+    // site builds without building the packages.
+    esbuild: { jsx: 'automatic' },
+    resolve: {
+      alias: {
+        '@runcell/accounts/react': fileURLToPath(
+          new URL('../../packages/accounts/src/react.ts', import.meta.url),
+        ),
+      },
+      dedupe: ['react', 'react-dom'],
+    },
+  },
   themeConfig: {
     // The lockup carries the wordmark, so no separate site title text.
     logo: { light: '/logo-light.svg', dark: '/logo-dark.svg' },
@@ -79,6 +93,7 @@ export default defineConfig({
       {
         text: 'Integrations',
         items: [
+          { text: 'Account components', link: '/account-components' },
           { text: 'assistant-ui', link: '/integrations/assistant-ui' },
           { text: 'AI SDK UI (useChat)', link: '/integrations/ai-sdk-ui' },
         ],
