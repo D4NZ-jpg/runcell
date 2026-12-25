@@ -56,6 +56,10 @@ application can rely on:
   store for deployments that share refreshable credentials. The official
   Postgres implementation is
   [`@runcell/postgres-credentials`](https://www.npmjs.com/package/@runcell/postgres-credentials).
+- **Several accounts**:
+  [`@runcell/accounts`](https://www.npmjs.com/package/@runcell/accounts) picks
+  a subscription account for each run, watches quotas, and has an admin panel
+  to manage them.
 - **Credential fallback**: pass an array of sources. If a run fails with a
   credential error before any tool runs, runcell retries it on the next source.
 
@@ -101,8 +105,7 @@ await agent.run({ prompt, sandbox: { type: 'custom', provider } });
 ```
 
 `host` is for externally-isolated environments only (CI, containers, VMs).
-`vercel` requires Node.js 22+ and the optional `@ai-sdk/sandbox-vercel` peer
-dependency.
+`vercel` requires the optional `@ai-sdk/sandbox-vercel` peer dependency.
 
 ## Models
 

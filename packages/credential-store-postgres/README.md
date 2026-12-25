@@ -116,8 +116,9 @@ its next source. The login itself may still be valid for processes that have
 the right secret.
 
 Losing the secret means losing the stored credentials. Log in again and save
-the new login with `replace`. Rotating the secret is not built in: read each blob with the old store
-and write it back through a store created with the new secret.
+the new login with `replace`. Rotating the secret is not built in: read each
+blob with the old store and write it back through a store created with the new
+secret.
 
 ## Connection poolers
 

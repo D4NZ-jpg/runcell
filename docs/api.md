@@ -262,7 +262,7 @@ type SandboxOption =
 ```
 
 See [Sandboxes](./sandboxes.md) for semantics. `vercel` requires the optional
-`@ai-sdk/sandbox-vercel` peer dependency and Node.js 22+.
+`@ai-sdk/sandbox-vercel` peer dependency.
 
 ### `SandboxProvider`
 
@@ -511,6 +511,13 @@ compile time. `limiter.stats()` returns active and queued counts.
 `ConcurrencyLimiter` is the contract for custom limiters.
 `runcell/concurrency` exports the shared allocation algorithm and
 `concurrencyConformanceCases`. See [Concurrency limits](./concurrency.md).
+
+## Credential pools
+
+`{ type: 'pool', pool }` takes a `CredentialPool`. Its `acquire` gets a
+`CredentialLeaseRequest` and returns a `CredentialLease`: one login for one
+run. See [Credential pool](./credentials.md#credential-pool), and
+[Accounts](./accounts.md) for the ready-made pool.
 
 ## Utility exports
 

@@ -212,7 +212,7 @@ sandbox: { type: 'host', rootDir, isolation: 'external', inheritHostEnv: true }
 ### Vercel Sandbox
 
 Cloud isolation via [Vercel Sandbox](https://vercel.com/docs/vercel-sandbox).
-Requires Node.js 22+ and the optional peer dependency:
+Requires the optional peer dependency:
 
 ```bash
 npm install @ai-sdk/sandbox-vercel
