@@ -85,7 +85,7 @@
   "private": true,
   "dependencies": {
     "@runcell/postgres-concurrency": "^0.1.0",
-    "@runcell/postgres-credentials": "^0.2.0"
+    "@runcell/postgres-credentials": "^0.3.0"
   },
   "peerDependenciesMeta": {
     "react": {
