@@ -1,4 +1,5 @@
 import { ChildProcess, spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import {
   mkdir,
   mkdtemp,
@@ -30,8 +31,17 @@ async function createHostRoot(): Promise<string> {
   return rootDir;
 }
 
-function processIsGone(pid: number): boolean {
-  return !signalIfAlive(pid, 0);
+// On Linux a signal still reaches an exited process until its parent reaps
+// it, so the state is read from /proc where that exists.
+function processIsGone(pid: number, procDir = '/proc'): boolean {
+  let stat: string;
+  try {
+    stat = readFileSync(path.join(procDir, String(pid), 'stat'), 'utf8');
+  } catch {
+    return !signalIfAlive(pid, 0);
+  }
+  const state = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0];
+  return state === 'Z' || state === 'X';
 }
 
 function signalIfAlive(pid: number, signal: NodeJS.Signals | 0): boolean {
@@ -729,5 +739,20 @@ describe('readProcParents', () => {
         [41, 40],
       ]),
     );
+  });
+});
+
+describe('processIsGone', () => {
+  it('treats an exited process that nobody has reaped as gone', async () => {
+    const procDir = await mkdtemp(path.join(tmpdir(), 'runcell-proc-'));
+    onTestFinished(() => rm(procDir, { recursive: true, force: true }));
+    const statFile = path.join(procDir, String(process.pid), 'stat');
+    await mkdir(path.dirname(statFile));
+
+    await writeFile(statFile, `${process.pid} (node) S 1 1 1 0 -1 4194560\n`);
+    expect(processIsGone(process.pid, procDir)).toBe(false);
+    await writeFile(statFile, `${process.pid} (node) Z 1 1 1 0 -1 4194560\n`);
+    expect(processIsGone(process.pid, procDir)).toBe(true);
+    expect(processIsGone(process.pid, path.join(procDir, 'none'))).toBe(false);
   });
 });
