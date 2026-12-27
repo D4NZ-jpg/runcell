@@ -196,5 +196,7 @@ If the run fails, `textStream` still ends normally and `result` rejects with
 the same failure object delivered to `onError`. Handle errors where you `await
 result`; a `try`/`catch` around only the `for await` loop is not enough.
 Use `getRunUsage(error)` to discover reconciled token and cost usage on
-failures after a session starts. Preflight and session or extension
-initialization failures occur before measurable work and do not carry usage.
+failures after a session starts, and the usage of retried attempts on a
+credential or extension failure raised after a credential fallback. Option
+failures, and preflight or initialization failures of a run that retried no
+attempt, occur before measurable work and do not carry usage.

@@ -161,8 +161,9 @@ export class TurnError extends RuncellError {
  * Thrown when an explicitly supplied Pi extension fails to initialize or
  * registers a tool that collides with a reserved or user tool. Always raised
  * before any model request is attempted. The original error is available as
- * `cause`. Runtime-created post-session failures carry `usage`; manually
- * constructed and pre-session failures do not.
+ * `cause`. Runtime-created failures carry `usage` once the session started,
+ * or when earlier attempts of the run were retried on other logins; manually
+ * constructed instances do not.
  */
 export class ExtensionError extends RuncellError {
   declare readonly usage?: RunUsage;

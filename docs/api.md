@@ -454,8 +454,8 @@ measurement flag before it returns `RunUsage`. For malformed or absent usage,
 it returns `undefined`.
 
 Failures after session startup reject with one of Runcell's own error
-classes. Runtime-created `TurnError` and `IncompleteResultError` carry the
-reconciled usage directly. Runcell wraps every other rejection value (harness
+classes. Runtime-created `TurnError`, `IncompleteResultError` and
+`ExtensionError` carry the reconciled usage directly. Runcell wraps every other rejection value (harness
 errors, tool errors, caller abort reasons) in a `TurnError` that carries the
 usage, with the original value unmodified as `cause`. Runcell never mutates
 objects it does not own, so an externally supplied abort reason or a
@@ -463,11 +463,14 @@ third-party error (including one with its own `usage` property) is always
 recovered exactly via `error.cause`. Runcell gives the same final error to
 `onError` and uses it to reject the run.
 
-`TurnError` and `IncompleteResultError` have optional `usage`: runtime-created
-failures after session startup carry it, while manually constructed instances
-do not receive misleading zero defaults. Option, credential, extension
-initialization, and session initialization failures happen outside the
-measurable run lifecycle and do not carry usage.
+`TurnError`, `IncompleteResultError`, `ExtensionError` and `CredentialError`
+have optional `usage`: runtime-created failures after session startup carry
+it, and a `CredentialError` or `ExtensionError` raised before the session of
+a run that retried earlier attempts on other logins carries the usage of
+those attempts. Manually constructed instances do not receive misleading zero
+defaults. Option failures, and preflight or initialization failures of a run
+that retried no attempt, happen outside the measurable run lifecycle and do
+not carry usage.
 
 ## Schema typing helpers
 
