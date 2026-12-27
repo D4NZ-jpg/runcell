@@ -56,7 +56,8 @@ unset, Pi's default for that model applies. Invalid values make
 
 `transport` picks the provider transport for providers that have more than
 one; today that is OpenAI Codex, where `'auto'` tries a WebSocket first and
-falls back to SSE. Other providers ignore it. When unset, runs on a
+falls back to SSE. Other providers ignore it. It applies to every provider
+request of the run, including compaction and summaries. When unset, runs on a
 [credential pool](./credentials.md#credential-pool) whose lease has
 `onResponse` use `'sse'`, because a WebSocket reports no responses to the pool;
 all other runs use Pi's `'auto'`. An explicit value always wins, so `'auto'`

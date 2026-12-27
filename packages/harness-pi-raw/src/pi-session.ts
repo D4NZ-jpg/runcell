@@ -34,9 +34,11 @@ import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import { resolvePiAuth, type PiAuthOptions } from './pi-auth';
 import {
   disableCacheWarming,
+  installProviderRequestDefaults,
   installProviderRequestGate,
   type PiProviderRequestGate,
   type PiProviderRequestEvent,
+  type PiProviderResponse,
 } from './pi-provider-gate';
 import {
   emitObservation,
@@ -163,6 +165,7 @@ interface PiProviderGateTarget {
     gate: PiProviderRequestGate | undefined,
     onRequest: PiSessionSettings['onProviderRequest'],
     onEngineEvent: PiSessionSettings['onEngineEvent'],
+    onResponse: PiSessionSettings['onProviderResponse'],
   ) => boolean;
 }
 
@@ -420,7 +423,9 @@ export interface PiSessionSettings {
   readonly thinkingLevel?: PiThinkingLevel;
   /**
    * Preferred provider transport, for providers that have more than one.
-   * Applied to an adapter-owned settings manager only; Pi's default is 'auto'.
+   * Applied to every request of the session's runtime, including compaction
+   * and summaries, so it needs an adapter-owned runtime. Pi's default is
+   * 'auto'.
    */
   readonly transport?: PiTransport;
   /**
@@ -477,6 +482,12 @@ export interface PiSessionSettings {
   /** Content-free, best-effort observations. Requires an adapter-owned runtime. */
   readonly onProviderRequest?: (event: PiProviderRequestEvent) => void;
   readonly onEngineEvent?: (event: PiEngineEvent) => void;
+  /**
+   * Status and headers of every provider response of the session's runtime,
+   * including compaction and summaries, before the body is read. Best-effort;
+   * not every transport reports responses. Requires an adapter-owned runtime.
+   */
+  readonly onProviderResponse?: (response: PiProviderResponse) => void;
 
   /**
    * Opt-in resource discovery. Defaults keep the stock adapter's safe mode.
@@ -636,6 +647,7 @@ export async function createPiSession(
         input.settings.providerRequestGate,
         input.settings.onProviderRequest,
         input.settings.onEngineEvent,
+        input.settings.onProviderResponse,
       )
     ) {
       // Built without a gate; it cannot admit this run's requests.
@@ -680,6 +692,7 @@ export async function createPiSession(
     current: input.settings.providerRequestGate,
     onRequest: input.settings.onProviderRequest,
     onEngineEvent: input.settings.onEngineEvent,
+    onResponse: input.settings.onProviderResponse,
   };
 
   // Pi runs in this host process but must behave as though it lives in the
@@ -776,13 +789,15 @@ export async function createPiSession(
     // real host filesystem (`hostAgentDir`), never in the sandbox/workspace.
     if (
       (input.settings.providerRequestGate ||
-        input.settings.onProviderRequest) &&
+        input.settings.onProviderRequest ||
+        input.settings.onProviderResponse ||
+        input.settings.transport) &&
       input.settings.modelRuntime
     ) {
       throw new Error(
-        'providerRequestGate/onProviderRequest cannot be combined with a caller-supplied ' +
-          'modelRuntime: the gate wraps the runtime, and a shared runtime ' +
-          'would gate other sessions.',
+        'providerRequestGate/onProviderRequest/onProviderResponse/transport ' +
+          'cannot be combined with a caller-supplied modelRuntime: they wrap ' +
+          'the runtime, and a shared runtime would apply them to other sessions.',
       );
     }
     const modelRuntime =
@@ -797,6 +812,12 @@ export async function createPiSession(
           ? { credentials: input.settings.piCredentials }
           : {}),
       }));
+    if (input.settings.transport || input.settings.onProviderResponse) {
+      installProviderRequestDefaults(modelRuntime, () => ({
+        transport: input.settings.transport,
+        onResponse: gateHolder.onResponse,
+      }));
+    }
     if (
       input.settings.providerRequestGate ||
       input.settings.onProviderRequest
@@ -812,9 +833,6 @@ export async function createPiSession(
     if (!input.settings.settingsManager) {
       if (input.settings.providerRequestGate) {
         disableCacheWarming(settingsManager);
-      }
-      if (input.settings.transport) {
-        settingsManager.setTransport(input.settings.transport);
       }
       if (input.settings.httpIdleTimeoutMs !== undefined) {
         settingsManager.setHttpIdleTimeoutMs(input.settings.httpIdleTimeoutMs);
@@ -950,6 +968,9 @@ export async function createPiSession(
   // Per-session mutable state we hold across prompts.
   const gated = input.settings.providerRequestGate !== undefined;
   const observed = gated || input.settings.onProviderRequest !== undefined;
+  const wrapped =
+    input.settings.transport !== undefined ||
+    input.settings.onProviderResponse !== undefined;
   let piSession: AgentSession | undefined;
   let unsubscribe: (() => void) | undefined;
   let lastToolsSignature: string | undefined;
@@ -1623,11 +1644,23 @@ export async function createPiSession(
   const sessionImpl: PiHarnessSession = {
     sessionId: input.sessionId,
     [PI_SESSION_USAGE_TOTALS]: () => ({ ...sessionUsageTotals }),
-    [PI_REPLACE_PROVIDER_GATE]: (gate, onRequest, onEngineEvent) => {
-      if ((gate && !gated) || (onRequest && !observed)) return false;
+    [PI_REPLACE_PROVIDER_GATE]: (
+      gate,
+      onRequest,
+      onEngineEvent,
+      onResponse,
+    ) => {
+      if (
+        (gate && !gated) ||
+        (onRequest && !observed) ||
+        (onResponse && !wrapped)
+      ) {
+        return false;
+      }
       gateHolder.current = gate;
       gateHolder.onRequest = onRequest;
       gateHolder.onEngineEvent = onEngineEvent;
+      gateHolder.onResponse = onResponse;
       return true;
     },
     isResume: input.isResume,

@@ -32,6 +32,7 @@ export type {
   PiProviderRequestEvent,
   PiProviderRequestOutcome,
   PiProviderRequestPermit,
+  PiProviderResponse,
 } from './pi-provider-gate';
 export type { PiEngineEvent } from './pi-telemetry';
 export { isToolContent, toolContent, TOOL_CONTENT_TYPE } from './tool-content';

@@ -332,6 +332,7 @@ requests that use this login. It applies on top of the agent's own limit.
 
 `onResponse` is a hint. Pi can use a WebSocket for some providers, and then it
 reports no responses. When a lease has `onResponse` and the agent sets no
-`pi.transport`, runcell uses `'sse'`, so the pool sees every response. An
-explicit `pi.transport` of `'auto'` or `'websocket'` wins and hides Codex
-responses from the pool. See [`PiOptions`](./api.md#pioptions).
+`pi.transport`, runcell uses `'sse'`, so the pool sees every response of the
+run, including those of compaction and summary requests. An explicit
+`pi.transport` of `'auto'` or `'websocket'` wins and hides Codex responses from
+the pool. See [`PiOptions`](./api.md#pioptions).

@@ -6,8 +6,10 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import {
   disableCacheWarming,
+  installProviderRequestDefaults,
   installProviderRequestGate,
   PI_PROVIDER_REQUEST_DENIED_MESSAGE,
+  type PiProviderRequestDefaults,
   type PiProviderRequestGate,
   type PiProviderRequestEvent,
   type PiProviderRequestOutcome,
@@ -593,6 +595,147 @@ describe('installProviderRequestGate', () => {
     expect(() => {
       installProviderRequestGate({} as ModelRuntime, () => undefined);
     }).toThrow(/cannot be installed/);
+  });
+});
+
+describe('installProviderRequestDefaults', () => {
+  type RequestOptions = {
+    signal?: AbortSignal;
+    transport?: string;
+    onResponse?: (
+      response: { status: number; headers: Record<string, string> },
+      model: unknown,
+    ) => void;
+  };
+
+  /** A fake runtime like Pi's: `completeSimple` calls `streamSimple`. */
+  function runtimeWithDefaults(
+    inner: (
+      model: unknown,
+      context: unknown,
+      options?: RequestOptions,
+    ) => Stream,
+    defaults: PiProviderRequestDefaults,
+  ) {
+    const runtime = {
+      streamSimple: inner,
+      stream: inner,
+      completeSimple(m: unknown, c: unknown, o?: RequestOptions) {
+        return this.streamSimple(m, c, o).result();
+      },
+    };
+    installProviderRequestDefaults(
+      runtime as unknown as ModelRuntime,
+      () => defaults,
+    );
+    return runtime as unknown as {
+      streamSimple: (m: unknown, c: unknown, o?: RequestOptions) => Stream;
+      stream: (m: unknown, c: unknown, o?: RequestOptions) => Stream;
+      completeSimple: (
+        m: unknown,
+        c: unknown,
+        o?: RequestOptions,
+      ) => Promise<unknown>;
+    };
+  }
+
+  const response = { status: 429, headers: { 'retry-after': '7' } };
+
+  it('sets the transport and reports the response once on every entry point', async () => {
+    const onResponse = vi.fn();
+    const received: RequestOptions[] = [];
+    const inner = vi.fn(
+      (_m: unknown, _c: unknown, options?: RequestOptions) => {
+        received.push(options ?? {});
+        options?.onResponse?.(response, model);
+        return replying()(model, {}) as Stream;
+      },
+    );
+    const runtime = runtimeWithDefaults(inner, {
+      transport: 'sse',
+      onResponse,
+    });
+
+    await runtime.streamSimple(model, {}).result();
+    await runtime.stream(model, {}, { transport: 'websocket' }).result();
+    await runtime.completeSimple(model, {});
+
+    expect(received.map(options => options.transport)).toEqual([
+      'sse',
+      'sse',
+      'sse',
+    ]);
+    expect(onResponse).toHaveBeenCalledTimes(3);
+    expect(onResponse).toHaveBeenCalledWith(response);
+  });
+
+  it('keeps a per-request onResponse and runs it after the session one', async () => {
+    const order: string[] = [];
+    const runtime = runtimeWithDefaults(
+      (_m, _c, options) => {
+        options?.onResponse?.(response, model);
+        return replying()(model, {}) as Stream;
+      },
+      {
+        onResponse: () => {
+          order.push('session');
+        },
+      },
+    );
+
+    await runtime
+      .streamSimple(
+        model,
+        {},
+        {
+          onResponse: () => {
+            order.push('request');
+          },
+        },
+      )
+      .result();
+
+    expect(order).toEqual(['session', 'request']);
+  });
+
+  it('passes virtual models and requests without defaults through unchanged', async () => {
+    const inner = vi.fn(() => replying()(model, {}) as Stream);
+    const runtime = runtimeWithDefaults(inner, {});
+    const options = { transport: 'auto' };
+
+    await runtime.streamSimple(model, {}, options).result();
+    const virtual = { ...model, api: 'pi-virtual' };
+    const observed = runtimeWithDefaults(inner, {
+      transport: 'sse',
+      onResponse: vi.fn(),
+    });
+    await observed.streamSimple(virtual, {}, options).result();
+
+    expect(inner).toHaveBeenCalledTimes(2);
+    expect(inner.mock.calls[0]?.[2]).toBe(options);
+    expect(inner.mock.calls[1]?.[2]).toBe(options);
+  });
+
+  it('keeps a throwing session onResponse away from the request', async () => {
+    const requestOnResponse = vi.fn();
+    const runtime = runtimeWithDefaults(
+      (_m, _c, options) => {
+        options?.onResponse?.(response, model);
+        return replying()(model, {}) as Stream;
+      },
+      {
+        onResponse: () => {
+          throw new Error('observer failed');
+        },
+      },
+    );
+
+    const result = await runtime
+      .streamSimple(model, {}, { onResponse: requestOnResponse })
+      .result();
+
+    expect(result.stopReason).toBe('stop');
+    expect(requestOnResponse).toHaveBeenCalledOnce();
   });
 });
 

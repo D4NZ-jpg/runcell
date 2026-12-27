@@ -20,13 +20,13 @@ import type {
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import {
   createPi,
-  type ExtensionFactory,
   getPiSessionUsageTotals,
   PI_SILENT_TURN_ABORT_REASON,
   type PiCredentialStore,
   type PiEngineEvent,
   type PiHarnessSettings,
   type PiProviderRequestGate,
+  type PiProviderResponse,
   type PiSessionUsageTotals,
   type PiThinkingLevel,
 } from '@local/harness-pi-raw';
@@ -1860,16 +1860,6 @@ function isFileChangePayload(
   );
 }
 
-function responseObserver(
-  onResponse: NonNullable<CredentialLease['onResponse']>,
-): ExtensionFactory {
-  return pi => {
-    pi.on('after_provider_response', ({ status, headers }) => {
-      safeEmit(onResponse, { status, headers });
-    });
-  };
-}
-
 function createPiSettings(
   config: Omit<ResolvedAgentConfig, 'credentials'> & {
     credentials: SessionCredentials;
@@ -1881,10 +1871,7 @@ function createPiSettings(
   onProviderResponse?: CredentialLease['onResponse'],
   onSessionStart?: PiHarnessSettings['onSessionStart'],
 ): PiHarnessSettings {
-  const { credentials, model, systemPrompt } = config;
-  const extensions: readonly ExtensionFactory[] = onProviderResponse
-    ? [...config.extensions, responseObserver(onProviderResponse)]
-    : config.extensions;
+  const { credentials, model, systemPrompt, extensions } = config;
   const thinkingLevel = runThinkingLevel ?? config.thinkingLevel;
   // A WebSocket reports no responses, so a pool that observes them gets SSE
   // unless the caller chose a transport.
@@ -1902,6 +1889,13 @@ function createPiSettings(
         }
       : {}),
     ...(providerRequestGate ? { providerRequestGate } : {}),
+    ...(onProviderResponse
+      ? {
+          onProviderResponse: ({ status, headers }: PiProviderResponse) => {
+            safeEmit(onProviderResponse, { status, headers });
+          },
+        }
+      : {}),
     ...(events?.onModelRequest
       ? {
           onProviderRequest: (

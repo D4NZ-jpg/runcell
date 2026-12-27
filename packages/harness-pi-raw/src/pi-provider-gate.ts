@@ -7,6 +7,7 @@ import type {
 
 type PiStreamSimple = ModelRuntime['streamSimple'];
 type PiModel = Parameters<PiStreamSimple>[0];
+type PiRequestOptions = NonNullable<Parameters<PiStreamSimple>[2]>;
 type PiEventStream = ReturnType<PiStreamSimple>;
 type PiStreamEvent = PiEventStream extends AsyncIterable<infer E> ? E : never;
 type PiAssistantMessage = Awaited<ReturnType<PiEventStream['result']>>;
@@ -68,6 +69,18 @@ export interface PiProviderRequestGate {
   }): Promise<PiProviderRequestPermit>;
 }
 
+/** Status and headers of one provider HTTP response. */
+export type PiProviderResponse = Parameters<
+  NonNullable<PiRequestOptions['onResponse']>
+>[0];
+
+/** Options filled in on every provider request of a session's runtime. */
+export interface PiProviderRequestDefaults {
+  transport?: PiRequestOptions['transport'];
+  /** Called for every provider response, before its body is read. */
+  onResponse?: (response: PiProviderResponse) => void;
+}
+
 /**
  * Message Pi records when a gate denies a request. Fixed and deliberately
  * free of words Pi's auto-retry treats as transient, so a denial never
@@ -104,6 +117,81 @@ export function disableCacheWarming(settingsManager: SettingsManager): void {
  */
 const PI_VIRTUAL_MODEL_API = 'pi-virtual';
 
+function boundMethod<Fn extends (...args: never[]) => unknown>(
+  runtime: ModelRuntime,
+  method: keyof ModelRuntime,
+): Fn {
+  const inner = (runtime[method] as Fn | undefined)?.bind(runtime);
+  if (typeof inner !== 'function') {
+    throw new Error(
+      `Pi model runtime has no ${method} method; the provider request wrapper cannot be installed.`,
+    );
+  }
+  return inner as Fn;
+}
+
+function installMethod(
+  runtime: ModelRuntime,
+  method: keyof ModelRuntime,
+  value: unknown,
+): void {
+  Object.defineProperty(runtime, method, {
+    value,
+    configurable: true,
+    writable: true,
+  });
+}
+
+/**
+ * Pi hands its transport setting and its response callback only to the
+ * agent's own turns; compaction and branch-summary requests call the runtime
+ * without them. Fill both in on every `streamSimple` and `stream` call of
+ * the session's runtime (and with them `completeSimple` and `complete`), so
+ * every request of the session uses the transport and reports its response
+ * once. A per-request `onResponse` still runs, after the session's.
+ * `getDefaults` is read per request, so a parked session can be handed a
+ * new run's observer. Virtual models pass through like in the gate: their
+ * routed physical call gets the defaults.
+ */
+export function installProviderRequestDefaults(
+  runtime: ModelRuntime,
+  getDefaults: () => PiProviderRequestDefaults,
+): void {
+  for (const method of ['streamSimple', 'stream'] as const) {
+    const inner = boundMethod<PiStreamSimple>(runtime, method);
+    const withDefaults: PiStreamSimple = (model, context, options) =>
+      inner(
+        model,
+        context,
+        model.api === PI_VIRTUAL_MODEL_API
+          ? options
+          : requestOptionsWithDefaults(options, getDefaults()),
+      );
+    installMethod(runtime, method, withDefaults);
+  }
+}
+
+function requestOptionsWithDefaults(
+  options: PiRequestOptions | undefined,
+  { transport, onResponse }: PiProviderRequestDefaults,
+): PiRequestOptions | undefined {
+  if (!transport && !onResponse) {
+    return options;
+  }
+  return {
+    ...options,
+    ...(transport ? { transport } : {}),
+    ...(onResponse
+      ? {
+          onResponse: (response: PiProviderResponse, model: PiModel) => {
+            emitObservation(onResponse, response);
+            return options?.onResponse?.(response, model);
+          },
+        }
+      : {}),
+  };
+}
+
 /**
  * Gate every provider request of a session's `ModelRuntime`. Wraps the
  * runtime's `streamSimple` and `stream` (and with them `completeSimple` and
@@ -123,29 +211,11 @@ export function installProviderRequestGate(
   getObserver: () =>
     ((event: PiProviderRequestEvent) => void) | undefined = () => undefined,
 ): void {
-  const bound = <Fn extends (...args: never[]) => unknown>(
-    method: keyof ModelRuntime,
-  ): Fn => {
-    const inner = (runtime[method] as Fn | undefined)?.bind(runtime);
-    if (typeof inner !== 'function') {
-      throw new Error(
-        `Pi model runtime has no ${method} method; the concurrency limit cannot be installed.`,
-      );
-    }
-    return inner as Fn;
-  };
-  const install = (method: keyof ModelRuntime, value: unknown) => {
-    Object.defineProperty(runtime, method, {
-      value,
-      configurable: true,
-      writable: true,
-    });
-  };
   const passThrough = (model: PiRequestModel) =>
     (!getGate() && !getObserver()) || model.api === PI_VIRTUAL_MODEL_API;
 
   for (const method of ['streamSimple', 'stream'] as const) {
-    const inner = bound<PiStreamSimple>(method);
+    const inner = boundMethod<PiStreamSimple>(runtime, method);
     const gated: PiStreamSimple = (model, context, options) =>
       passThrough(model)
         ? inner(model, context, options)
@@ -157,10 +227,10 @@ export function installProviderRequestGate(
             options,
             getObserver(),
           );
-    install(method, gated);
+    installMethod(runtime, method, gated);
   }
   for (const method of ['classify', 'generateImages'] as const) {
-    const inner = bound<PiResultRequest>(method);
+    const inner = boundMethod<PiResultRequest>(runtime, method);
     const gated: PiResultRequest = (model, context, options) =>
       passThrough(model)
         ? inner(model, context, options)
@@ -173,7 +243,7 @@ export function installProviderRequestGate(
             options,
             getObserver(),
           );
-    install(method, gated);
+    installMethod(runtime, method, gated);
   }
 }
 

@@ -87,16 +87,11 @@ vi.mock('@earendil-works/pi-coding-agent', () => {
     SettingsManager: {
       inMemory: vi.fn(() => {
         let cacheWarming = 'streaming';
-        let transport = 'auto';
         let httpIdleTimeoutMs = 300_000;
         return {
           getCacheWarmingMode: () => cacheWarming,
           setCacheWarmingMode: (mode: string) => {
             cacheWarming = mode;
-          },
-          getTransport: () => transport,
-          setTransport: (next: string) => {
-            transport = next;
           },
           getHttpIdleTimeoutMs: () => httpIdleTimeoutMs,
           setHttpIdleTimeoutMs: (next: number) => {
@@ -503,39 +498,46 @@ describe('createPiSession', () => {
     await session.doDestroy();
   });
 
-  it('applies the transport and HTTP idle timeout and keeps cache warming off under a gate', async () => {
-    piMock.modelRuntimeCreate.mockImplementation(() =>
-      Promise.resolve({
-        getModels: vi.fn(() => []),
-        registerProvider: vi.fn(),
-        setRuntimeApiKey: vi.fn(() => Promise.resolve()),
-        streamSimple: vi.fn(),
-        stream: vi.fn(),
-        classify: vi.fn(),
-        generateImages: vi.fn(),
-      }),
+  it('applies the transport and response observer to every runtime request, and the idle timeout and cache warming to the settings, under a gate', async () => {
+    const innerStream = vi.fn(
+      (_model: unknown, _context: unknown, options?: RuntimeRequestOptions) => {
+        options?.onResponse?.({ status: 200, headers: { 'x-quota': '42' } });
+        return replyingStream();
+      },
     );
-    piMock.session = createPiAgentSession({ agent: { streamFunction: vi.fn() } });
+    const runtime = {
+      getModels: vi.fn(() => []),
+      registerProvider: vi.fn(),
+      setRuntimeApiKey: vi.fn(() => Promise.resolve()),
+      streamSimple: innerStream,
+      stream: innerStream,
+      classify: vi.fn(),
+      generateImages: vi.fn(),
+    };
+    piMock.modelRuntimeCreate.mockImplementation(() =>
+      Promise.resolve(runtime),
+    );
+    piMock.session = createPiAgentSession({
+      agent: { streamFunction: vi.fn() },
+    });
     let settingsManager:
-      | {
-          getCacheWarmingMode(): string;
-          getTransport(): string;
-          getHttpIdleTimeoutMs(): number;
-        }
+      | { getCacheWarmingMode(): string; getHttpIdleTimeoutMs(): number }
       | undefined;
     piMock.createAgentSession.mockImplementation(async options => {
       settingsManager = options.settingsManager;
       return { session: piMock.session };
     });
+    const onProviderResponse = vi.fn();
     const session = await createPiSession({
       sessionId: 'session-transport',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work',
       skills: [],
       settings: {
-        providerRequestGate: { admit: vi.fn() },
+        providerRequestGate: { admit: vi.fn(() => Promise.resolve(undefined)) },
         transport: 'sse',
         httpIdleTimeoutMs: 120_000,
+        onProviderResponse,
       },
       isResume: false,
     });
@@ -546,10 +548,37 @@ describe('createPiSession', () => {
     });
     await control.done;
 
-    expect(settingsManager?.getTransport()).toBe('sse');
+    // A compaction request: Pi calls the runtime without transport or onResponse.
+    const model = { id: 'm', provider: 'p', api: 'x' };
+    await (
+      runtime.streamSimple as unknown as (...args: unknown[]) => {
+        result(): Promise<unknown>;
+      }
+    )(model, {}, {}).result();
+
+    expect(innerStream).toHaveBeenCalledOnce();
+    expect(innerStream.mock.calls[0]?.[2]?.transport).toBe('sse');
+    expect(onProviderResponse).toHaveBeenCalledOnce();
+    expect(onProviderResponse).toHaveBeenCalledWith({
+      status: 200,
+      headers: { 'x-quota': '42' },
+    });
     expect(settingsManager?.getHttpIdleTimeoutMs()).toBe(120_000);
     expect(settingsManager?.getCacheWarmingMode()).toBe('off');
     await session.doDestroy();
+  });
+
+  it('rejects a response observer combined with a caller-supplied model runtime', async () => {
+    await expect(
+      createPiSession({
+        sessionId: 'session-observed-bad',
+        sandboxSession: createSandboxSession(),
+        sessionWorkDir: '/sandbox/work',
+        skills: [],
+        settings: { onProviderResponse: vi.fn(), modelRuntime: {} as never },
+        isResume: false,
+      }),
+    ).rejects.toThrow(/caller-supplied modelRuntime/);
   });
 
   it('rejects a gate combined with a caller-supplied model runtime', async () => {
@@ -2233,6 +2262,40 @@ describe('createPiSession', () => {
     }
   });
 });
+
+interface RuntimeRequestOptions {
+  transport?: string;
+  onResponse?: (response: {
+    status: number;
+    headers: Record<string, string>;
+  }) => void;
+}
+
+/** A provider stream that answers at once, as the gate expects. */
+function replyingStream() {
+  const stream = createAssistantMessageEventStream();
+  const message = {
+    role: 'assistant',
+    content: [],
+    api: 'x',
+    provider: 'p',
+    model: 'm',
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: 'stop',
+    timestamp: Date.now(),
+  };
+  queueMicrotask(() => {
+    stream.push({ type: 'done', reason: 'stop', message } as never);
+  });
+  return stream;
+}
 
 function createPiAgentSession(
   overrides: Record<string, unknown> = {},
