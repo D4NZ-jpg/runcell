@@ -338,7 +338,9 @@ async function runPoolAttempts(
         attempt: {
           credentials: { mode: 'shared', key: lease.key, store: lease.store },
           progress,
-          onProviderResponse: response => lease.onResponse?.(response),
+          ...(lease.onResponse
+            ? { onProviderResponse: response => lease.onResponse?.(response) }
+            : {}),
           ...(lease.concurrency ? { concurrency: lease.concurrency } : {}),
           willRetry: async error =>
             (await settle({ error })) || chain.canFallBack(error),
@@ -1884,6 +1886,10 @@ function createPiSettings(
     ? [...config.extensions, responseObserver(onProviderResponse)]
     : config.extensions;
   const thinkingLevel = runThinkingLevel ?? config.thinkingLevel;
+  // A WebSocket reports no responses, so a pool that observes them gets SSE
+  // unless the caller chose a transport.
+  const transport =
+    config.transport ?? (onProviderResponse ? 'sse' : undefined);
   const base = {
     model,
     ...(conversationId !== undefined
@@ -1941,7 +1947,7 @@ function createPiSettings(
       : {}),
     ...(onSessionStart ? { onSessionStart } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
-    ...(config.transport ? { transport: config.transport } : {}),
+    ...(transport ? { transport } : {}),
     ...(config.httpIdleTimeoutMs !== undefined
       ? { httpIdleTimeoutMs: config.httpIdleTimeoutMs }
       : {}),

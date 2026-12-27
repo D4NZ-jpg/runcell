@@ -74,6 +74,12 @@ runs get more of them. See [Choose the account](#choose-the-account) for other
 ways. If the account is out of quota or its login is refused, the run moves to
 another account, unless it already produced text or executed a tool.
 
+The package reads the quota, `429` status and `Retry-After` of every provider
+response of the run. For that, runs on accounts use SSE unless the agent sets
+[`pi.transport`](./api.md#pioptions). With `'auto'` or `'websocket'`, Codex
+responses do not reach the package: it sees the quota only at the periodic
+check, and a `429` only when it fails the run.
+
 When no account can serve the run, it fails with `NoAccountAvailableError`,
 which has `nextResetAt`. The error extends `CredentialError`, so you can add a
 paid API key as a fallback:

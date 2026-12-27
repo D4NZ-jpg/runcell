@@ -1,7 +1,8 @@
 /**
- * Transport tests through the real harness agent and Pi agent loop.
+ * Transport tests through the real harness agent, Pi agent loop and Pi's
+ * OpenAI Codex provider, with `fetch` and `WebSocket` replaced in-process.
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createConcurrencyLimiter } from './concurrency-limiter.js';
@@ -10,7 +11,22 @@ import type {
   AuthBlob,
   CredentialPool,
   CredentialStore,
+  ProviderResponseInfo,
 } from './credentials.js';
+
+const RESPONSES = 'https://chatgpt.com/backend-api/codex/responses';
+
+function jwt(accountId: string): string {
+  const payload = {
+    'https://api.openai.com/auth': {
+      chatgpt_account_id: accountId,
+      chatgpt_plan_type: 'pro',
+    },
+  };
+  const part = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString('base64url');
+  return `${part({ alg: 'none' })}.${part(payload)}.signature`;
+}
 
 function memoryStore(initial: AuthBlob): CredentialStore {
   let blob = initial;
@@ -22,6 +38,51 @@ function memoryStore(initial: AuthBlob): CredentialStore {
     },
   };
 }
+
+const codexEvents = (text: string) =>
+  [
+    { type: 'response.created', response: { id: 'r' } },
+    {
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { type: 'message', id: 'm', role: 'assistant', content: [] },
+    },
+    {
+      type: 'response.content_part.added',
+      output_index: 0,
+      content_index: 0,
+      item_id: 'm',
+      part: { type: 'output_text', text: '', annotations: [] },
+    },
+    {
+      type: 'response.output_text.delta',
+      output_index: 0,
+      content_index: 0,
+      item_id: 'm',
+      delta: text,
+    },
+    {
+      type: 'response.output_item.done',
+      output_index: 0,
+      item: {
+        type: 'message',
+        id: 'm',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text, annotations: [] }],
+      },
+    },
+    {
+      type: 'response.completed',
+      response: {
+        id: 'r',
+        status: 'completed',
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      },
+    },
+  ]
+    .map(event => `data: ${JSON.stringify(event)}\n\n`)
+    .join('');
 
 /** Register `fake/model`, recording the options of each request. */
 function recordingProvider(
@@ -86,6 +147,68 @@ function recordingProvider(
 }
 
 describe('provider transport', { timeout: 30_000 }, () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('reports Codex responses to a pool over SSE and never opens a WebSocket', async () => {
+    const webSocket = vi.fn(() => {
+      throw new Error('no WebSocket in this test');
+    });
+    vi.stubGlobal('WebSocket', webSocket);
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', (input: string | URL | Request) => {
+      const url = input instanceof Request ? input.url : String(input);
+      requests.push(url);
+      if (url !== RESPONSES) {
+        return Promise.reject(new Error(`Unexpected request to ${url}`));
+      }
+      return Promise.resolve(
+        new Response(codexEvents('hello'), {
+          headers: {
+            'content-type': 'text/event-stream',
+            'x-codex-primary-used-percent': '42',
+          },
+        }),
+      );
+    });
+    const responses: ProviderResponseInfo[] = [];
+    const pool: CredentialPool = {
+      acquire: () =>
+        Promise.resolve({
+          key: 'login',
+          store: memoryStore({
+            'openai-codex': {
+              type: 'oauth',
+              access: jwt('acct'),
+              refresh: 'refresh',
+              expires: Date.now() + 864_000_000,
+              accountId: 'acct',
+            },
+          }),
+          onResponse: response => {
+            responses.push(response);
+          },
+          release: () => Promise.resolve(undefined),
+        }),
+    };
+    const agent = createAgent({
+      model: 'openai-codex/gpt-5.6-luna',
+      credentials: { type: 'pool', pool },
+    });
+
+    const { text } = await agent.run({ prompt: 'hi', timeoutMs: 20_000 });
+
+    expect(text).toBe('hello');
+    expect(webSocket).not.toHaveBeenCalled();
+    expect(requests).toEqual([RESPONSES]);
+    expect(responses).toHaveLength(1);
+    expect(responses[0]?.status).toBe(200);
+    expect(responses[0]?.headers).toMatchObject({
+      'x-codex-primary-used-percent': '42',
+    });
+  });
+
   it('sends an explicit transport and HTTP idle timeout with every request', async () => {
     const requests: Record<string, unknown>[] = [];
     const agent = createAgent({
