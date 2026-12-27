@@ -1381,27 +1381,46 @@ describe('defaultRuntime', () => {
       expect(errors).toHaveLength(1);
     });
 
-    it('surfaces the last error when every source fails', async () => {
+    it('surfaces the last error with the usage of every attempt when all sources fail', async () => {
       const fallbacks: unknown[] = [];
       const errors: unknown[] = [];
-      installRuntimeMocks([
-        () => [
-          {
-            type: 'error',
-            error: new Error('OAuth refresh failed for anthropic'),
-          },
-        ],
-        () => [
-          {
-            type: 'error',
-            error: new Error('No API key for provider: anthropic'),
-          },
-        ],
+      const state = installRuntimeMocks([
+        agent => {
+          state.sessionUsageTotals.set(getTestSession(agent), {
+            inputTokens: 5,
+            outputTokens: 2,
+            cacheReadTokens: 1,
+            cacheWriteTokens: 0,
+            costUsd: 0.25,
+          });
+          return [
+            {
+              type: 'error',
+              error: new Error('OAuth refresh failed for anthropic'),
+            },
+          ];
+        },
+        agent => {
+          state.sessionUsageTotals.set(getTestSession(agent), {
+            inputTokens: 3,
+            outputTokens: 1,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            costUsd: 0.1,
+          });
+          return [
+            {
+              type: 'error',
+              error: new Error('No API key for provider: anthropic'),
+            },
+          ];
+        },
       ]);
       const runtime = await loadRuntime();
+      const { TurnError } = await import('./errors.js');
 
-      await expect(
-        runtime.run(
+      const failure = await runtime
+        .run(
           createRuntimeInput(z.object({ ok: z.boolean() }), {
             agentOptions: {
               events: {
@@ -1411,11 +1430,23 @@ describe('defaultRuntime', () => {
             },
             config: { credentials: chain },
           }),
-        ),
-      ).rejects.toThrow('No API key');
+        )
+        .catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(TurnError);
+      expect((failure as Error).message).toContain('No API key');
+      expect((failure as InstanceType<typeof TurnError>).usage).toEqual({
+        inputTokens: 8,
+        outputTokens: 3,
+        cacheReadTokens: 1,
+        cacheWriteTokens: 0,
+        totalTokens: 12,
+        costUsd: 0.35,
+        costMeasured: true,
+      });
       expect(fallbacks).toHaveLength(1);
       // Only the terminal failure reaches onError.
-      expect(errors).toHaveLength(1);
+      expect(errors).toEqual([failure]);
     });
   });
 
@@ -1565,6 +1596,58 @@ describe('defaultRuntime', () => {
         { from: 'pool', to: 'apiKeys' },
       ]);
       expect(errors).toEqual([]);
+    });
+
+    it('adds the usage of retried logins to the final result', async () => {
+      const totals = [
+        { inputTokens: 5, outputTokens: 2, costUsd: 0.25 },
+        { inputTokens: 4, outputTokens: 1, costUsd: 0.2 },
+        { inputTokens: 3, outputTokens: 1, costUsd: 0.1 },
+      ];
+      const attempt = (script: StreamScript): StreamScript => {
+        return (agent, input) => {
+          const usage = totals.shift();
+          if (!usage) throw new Error('unexpected attempt');
+          state.sessionUsageTotals.set(getTestSession(agent), {
+            ...usage,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+          });
+          return script(agent, input);
+        };
+      };
+      const state = installRuntimeMocks([
+        attempt(failWith('usage limit')),
+        attempt(failWith('usage limit')),
+        attempt(answer),
+      ]);
+      const { pool } = createPool(['a', 'b']);
+      const runtime = await loadRuntime();
+
+      const result = await runtime.run(
+        createRuntimeInput(z.object({ ok: z.boolean() }), {
+          config: {
+            credentials: {
+              mode: 'chain',
+              sources: [
+                { mode: 'pool', pool },
+                { mode: 'apiKeys', keys: { anthropic: 'key' } },
+              ],
+            },
+          },
+        }),
+      );
+
+      expect(result.data).toEqual({ ok: true });
+      expect(result.usage).toEqual({
+        inputTokens: 12,
+        outputTokens: 4,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 16,
+        costUsd: 0.55,
+        costMeasured: true,
+      });
     });
 
     it('stops when the pool repeats a login', async () => {
@@ -1914,14 +1997,31 @@ describe('defaultRuntime', () => {
       },
     ];
     const state = installRuntimeMocks([
-      () => [
-        ...compactionPair,
-        {
-          type: 'error',
-          error: new Error('OAuth refresh failed for anthropic'),
-        },
-      ],
       agent => {
+        // The compaction itself was a priced request.
+        state.sessionUsageTotals.set(getTestSession(agent), {
+          inputTokens: 5,
+          outputTokens: 2,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          costUsd: 0.25,
+        });
+        return [
+          ...compactionPair,
+          {
+            type: 'error',
+            error: new Error('OAuth refresh failed for anthropic'),
+          },
+        ];
+      },
+      agent => {
+        state.sessionUsageTotals.set(getTestSession(agent), {
+          inputTokens: 3,
+          outputTokens: 1,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          costUsd: 0.1,
+        });
         agent.submit({ ok: true });
         return [
           ...compactionPair,

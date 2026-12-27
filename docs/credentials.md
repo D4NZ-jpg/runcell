@@ -187,7 +187,8 @@ A run starts on the first source. If it fails with a credential error (a
 login that can no longer refresh, no key for the resolved provider, a
 provider `401`), runcell retries the whole run on the next source and fires
 `onCredentialFallback` for the hop. The retried failure does not reach
-`onError`. Only a failure on the last source does.
+`onError`. Only a failure on the last source does. The run's `usage` (on the
+result or the final error) includes the model requests of every attempt.
 
 Two limits apply:
 

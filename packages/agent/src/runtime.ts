@@ -52,6 +52,7 @@ import {
   ConcurrencyTimeoutError,
   CredentialError,
   ExtensionError,
+  getRunUsage,
   IncompleteResultError,
   TurnError,
   type ConcurrencyError,
@@ -139,6 +140,19 @@ interface RunAttempt {
    * event carries it instead).
    */
   willRetry: (failure: unknown) => boolean | Promise<boolean>;
+  /** Usage of the run's earlier attempts, which this attempt adds to its own. */
+  priorUsage?: RunUsage;
+}
+
+/** Usage of the attempts a run retried, kept across chain and pool hops. */
+interface RetriedUsage {
+  usage: RunUsage | undefined;
+}
+
+function recordRetriedAttempt(retried: RetriedUsage, failure: unknown): void {
+  // A post-session failure already carries the usage of every attempt so
+  // far; a pre-session one adds nothing.
+  retried.usage = getRunUsage(failure) ?? retried.usage;
 }
 
 /** What an attempt already did that a retry would repeat. */
@@ -196,6 +210,7 @@ async function runCredentialAttempts(
   sources: readonly ConcreteCredentialPlan[],
   events: AgentEvents | undefined,
 ): Promise<RunResult<unknown>> {
+  const retried: RetriedUsage = { usage: undefined };
   for (const [index, source] of sources.entries()) {
     const next = sources[index + 1];
     let progress = newProgress();
@@ -211,16 +226,19 @@ async function runCredentialAttempts(
         return await runPoolAttempts(input, source.pool, events, {
           start: () => (progress = newProgress()),
           canFallBack,
+          retried,
         });
       }
       const attempt: RunAttempt = {
         credentials: source,
         progress,
         willRetry: canFallBack,
+        ...(retried.usage ? { priorUsage: retried.usage } : {}),
       };
       return await runWithHarness({ ...input, attempt });
     } catch (error) {
       if (next !== undefined && canFallBack(error)) {
+        recordRetriedAttempt(retried, error);
         safeEmit(events?.onCredentialFallback, {
           from: source.mode,
           to: next.mode,
@@ -260,6 +278,7 @@ async function runPoolAttempts(
     start: () => AttemptProgress;
     /** Whether the chain's next source takes over after this error. */
     canFallBack: (error: unknown) => boolean;
+    retried: RetriedUsage;
   },
 ): Promise<RunResult<unknown>> {
   const triedKeys: string[] = [];
@@ -300,12 +319,14 @@ async function runPoolAttempts(
           ...(lease.concurrency ? { concurrency: lease.concurrency } : {}),
           willRetry: async error =>
             (await settle({ error })) || chain.canFallBack(error),
+          ...(chain.retried.usage ? { priorUsage: chain.retried.usage } : {}),
         },
       });
       await settle({});
       return result;
     } catch (error) {
       if (!(await settle({ error }))) throw error;
+      recordRetriedAttempt(chain.retried, error);
       safeEmit(events?.onCredentialFallback, {
         from: 'pool',
         to: 'pool',
@@ -641,6 +662,11 @@ async function runAttemptWithHarness({
   // the interval delta survives every completion path. The stream-accumulated
   // usage remains the fallback when no totals are recorded.
   const usageBaseline = sessionUsageTotals();
+  const runUsage = () =>
+    withPriorUsage(
+      runAttempt?.priorUsage,
+      finalizeRunUsage(usage, usageBaseline, sessionUsageTotals()),
+    );
 
   try {
     const maxAttempts = schema ? config.maxRepairs : 0;
@@ -741,7 +767,7 @@ async function runAttemptWithHarness({
           files: [...changedFiles.values()],
           finishReason,
           sessionId: session.sessionId,
-          usage: finalizeRunUsage(usage, usageBaseline, sessionUsageTotals()),
+          usage: runUsage(),
         };
       }
 
@@ -779,7 +805,7 @@ async function runAttemptWithHarness({
           files: [...changedFiles.values()],
           finishReason,
           sessionId: session.sessionId,
-          usage: finalizeRunUsage(usage, usageBaseline, sessionUsageTotals()),
+          usage: runUsage(),
         };
       }
     }
@@ -808,19 +834,15 @@ async function runAttemptWithHarness({
       callerAborted || useConcurrencyFailure
         ? undefined
         : findPiExtensionError(runError);
-    const runUsage = finalizeRunUsage(
-      usage,
-      usageBaseline,
-      sessionUsageTotals(),
-    );
+    const failureUsage = runUsage();
     const failure = useConcurrencyFailure
-      ? withUsage(concurrencyFailure, runUsage)
+      ? withUsage(concurrencyFailure, failureUsage)
       : extensionError
         ? new ExtensionError(extensionError.message, {
             cause: runError,
-            usage: runUsage,
+            usage: failureUsage,
           })
-        : toRunFailure(runError, runUsage, ownFailure);
+        : toRunFailure(runError, failureUsage, ownFailure);
     // A credential failure that the chain will retry on the next source is
     // reported through onCredentialFallback instead of onError.
     if (!(await runAttempt?.willRetry(failure))) {
@@ -1472,6 +1494,22 @@ function finalizeRunUsage(
     ...usage,
     costMeasured: usage.totalTokens === 0 || usage.costUsd > 0,
   };
+}
+
+/** The usage of this attempt on top of the run's retried attempts. */
+function withPriorUsage(
+  prior: RunUsage | undefined,
+  current: RunUsage,
+): RunUsage {
+  if (!prior) {
+    return current;
+  }
+  const total = {
+    ...prior,
+    costMeasured: prior.costMeasured && current.costMeasured,
+  };
+  accumulateRunUsage(total, current);
+  return total;
 }
 
 function accumulateRunUsage(target: RunUsage, delta: RunUsage): void {
