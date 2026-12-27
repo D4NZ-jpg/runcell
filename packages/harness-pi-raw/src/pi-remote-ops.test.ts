@@ -17,6 +17,8 @@ function makeMockSandbox(behaviors: {
     exitCode?: number;
   };
   readBinary?: (path: string) => Uint8Array | null;
+  entries?: Array<{ name: string; type: 'file' | 'directory' }>;
+  stat?: 'file' | 'directory' | null;
 }): {
   sandbox: Experimental_SandboxSession;
   runCalls: RunCalls;
@@ -50,6 +52,10 @@ function makeMockSandbox(behaviors: {
       readCalls.push(path);
       return behaviors.readBinary?.(path) ?? null;
     }),
+    stat: vi.fn(async () => behaviors.stat === null ? null : ({
+      type: behaviors.stat ?? 'directory', size: 0,
+    })),
+    listDirectory: vi.fn(async () => behaviors.entries ?? []),
     readFile: vi.fn(),
     readTextFile: vi.fn(),
     writeFile: vi.fn(),
@@ -185,22 +191,27 @@ describe('createPiRemoteOps.editFile', () => {
 });
 
 describe('createPiRemoteOps.listDirectory', () => {
-  it('uses ls -1Ap inside the sandbox and parses output (preserves trailing / for dirs)', async () => {
+  it('uses typed directory entries and preserves directory markers', async () => {
     const env = makeOps({
-      run: () => ({ stdout: 'src/\nREADME.md\nnode_modules/\n' }),
+      entries: [
+        { name: 'src', type: 'directory' },
+        { name: 'README.md', type: 'file' },
+        { name: 'node_modules', type: 'directory' },
+      ],
     });
-    const names = await env.ops.listDirectory('.');
-    expect(names).toEqual(['node_modules/', 'README.md', 'src/']);
-    expect(env.runCalls[0]?.command).toContain('ls -1Ap');
+    expect(await env.ops.listDirectory('.')).toEqual(['node_modules/', 'README.md', 'src/']);
+    expect(env.sandbox.listDirectory).toHaveBeenCalledWith({ path: sandboxWorkDir });
   });
 
-  it('throws on __PI_LS_NOT_FOUND__ sentinel', async () => {
-    const env = makeOps({
-      run: () => ({ stdout: '__PI_LS_NOT_FOUND__\n', exitCode: 2 }),
-    });
-    await expect(env.ops.listDirectory('nope')).rejects.toThrow(
-      /Path not found/,
-    );
+  it('throws when the directory is missing', async () => {
+    const env = makeOps({ stat: null });
+    await expect(env.ops.listDirectory('nope')).rejects.toThrow(/Path not found/);
+  });
+
+  it('surfaces directory listing failures', async () => {
+    const env = makeOps({});
+    vi.mocked(env.sandbox.listDirectory).mockRejectedValue(new Error('permission denied'));
+    await expect(env.ops.listDirectory()).rejects.toThrow('permission denied');
   });
 });
 

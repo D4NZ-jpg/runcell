@@ -63,6 +63,8 @@ interface RunShellInput {
 interface RunShellResult {
   exitCode: number | null;
   output: Buffer;
+  stdout: string;
+  stderr: string;
 }
 
 export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
@@ -91,6 +93,8 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     return {
       exitCode: result.exitCode,
       output,
+      stdout: result.stdout,
+      stderr: result.stderr,
     };
   };
 
@@ -141,27 +145,21 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     limit: number = 500,
   ): Promise<string[]> => {
     const remotePath = options.paths.toReadableSandboxPath(inputPath);
-    const result = await runShell(
-      [
-        `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_LS_NOT_FOUND__"; exit 2; fi`,
-        `if [ ! -d ${shellQuote(remotePath)} ]; then echo "__PI_LS_NOT_DIR__"; exit 3; fi`,
-        `cd ${shellQuote(remotePath)}`,
-        'ls -1Ap',
-      ].join('; '),
-    );
-
-    const output = result.output.toString('utf8').trim();
-    if (output.includes('__PI_LS_NOT_FOUND__')) {
+    const info = await options.sandbox.stat({ path: remotePath });
+    if (!info) {
       throw new Error(`Path not found: ${inputPath}`);
     }
-    if (output.includes('__PI_LS_NOT_DIR__')) {
+    if (info.type !== 'directory') {
       throw new Error(`Not a directory: ${inputPath}`);
     }
+    const entries = await options.sandbox.listDirectory({ path: remotePath });
+    if (!entries) {
+      throw new Error(`Path not found: ${inputPath}`);
+    }
 
-    return output
-      .split('\n')
-      .filter(Boolean)
-      .map(line => line.replace(/[*=@|]$/, ''))
+    return entries
+      .map(entry => `${entry.name}${entry.type === 'directory' ? '/' : ''}`)
+      .map(name => name.replaceAll('\n', '\\n').replaceAll('\r', '\\r'))
       .sort((left, right) =>
         left.toLowerCase().localeCompare(right.toLowerCase()),
       )
@@ -181,9 +179,13 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       ].join('; '),
     );
 
-    const output = result.output.toString('utf8').trim();
-    if (output.includes('__PI_FIND_NOT_FOUND__')) {
+    const output = result.stdout.trim();
+    if (result.exitCode === 2 && result.stdout === '__PI_FIND_NOT_FOUND__\n') {
       throw new Error(`Path not found: ${inputPath}`);
+    }
+
+    if (result.exitCode !== 0) {
+      throw new Error(`File search failed: ${result.stderr || result.stdout}`);
     }
 
     const searchRoot = remotePath;
