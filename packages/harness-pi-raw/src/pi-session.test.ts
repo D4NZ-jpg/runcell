@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -2053,6 +2054,9 @@ describe('createPiSession', () => {
   it('caps parked sessions and destroys the oldest on overflow', async () => {
     const disposes: ReturnType<typeof vi.fn>[] = [];
     const sessions: HarnessV1Session[] = [];
+    // Session ids name host mirror directories under the shared tmpdir, so
+    // concurrent runs of this suite must not share them.
+    const park = `park-${randomUUID()}`;
 
     // Park cap + 1 sessions, each with a live turn (never-resolving prompt).
     for (let i = 0; i < 9; i++) {
@@ -2064,9 +2068,9 @@ describe('createPiSession', () => {
       });
 
       const session = await createPiSession({
-        sessionId: `park-${i}`,
+        sessionId: `${park}-${i}`,
         sandboxSession: createSandboxSession(),
-        sessionWorkDir: `/sandbox/park-${i}`,
+        sessionWorkDir: `/sandbox/${park}-${i}`,
         skills: [],
         settings: {},
         isResume: false,
@@ -2083,9 +2087,9 @@ describe('createPiSession', () => {
 
     // A still-parked session still resumes in-process (same live closures).
     const resumed = await createPiSession({
-      sessionId: 'park-1',
+      sessionId: `${park}-1`,
       sandboxSession: createSandboxSession(),
-      sessionWorkDir: '/sandbox/park-1',
+      sessionWorkDir: `/sandbox/${park}-1`,
       skills: [],
       settings: {},
       isResume: true,
