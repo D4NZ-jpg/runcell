@@ -26,6 +26,21 @@ import { SessionManager } from '@earendil-works/pi-coding-agent';
 
 type FakePiTool = Pick<ToolDefinition, 'name' | 'execute' | 'description'>;
 
+const fsMock = vi.hoisted(() => ({
+  blockRm: undefined as ((target: string) => Promise<void>) | undefined,
+}));
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    rm: async (...args: Parameters<typeof actual.rm>) => {
+      await fsMock.blockRm?.(String(args[0]));
+      return actual.rm(...args);
+    },
+  };
+});
+
 const piMock = vi.hoisted(() => {
   return {
     createAgentSession: vi.fn(),
@@ -83,6 +98,7 @@ vi.mock('@earendil-works/pi-coding-agent', () => {
 
 describe('createPiSession', () => {
   beforeEach(() => {
+    fsMock.blockRm = undefined;
     piMock.customTools = [];
     piMock.models = [];
     piMock.session = undefined;
@@ -1714,6 +1730,58 @@ describe('createPiSession', () => {
       content: [{ type: 'text', text: JSON.stringify(lookAlike) }],
       details: undefined,
     });
+  });
+
+  it('waits for the previous mirror removal before reusing a session id', async () => {
+    const hostRoot = path.join(
+      tmpdir(),
+      'ai-sdk-harness',
+      'pi',
+      'session-mirror-race',
+    );
+    const hostWorkDir = path.join(hostRoot, 'workspace');
+    const removalStarted = createDeferred<void>();
+    const removal = createDeferred<void>();
+    fsMock.blockRm = async target => {
+      if (target !== hostRoot) return;
+      removalStarted.resolve();
+      await removal.promise;
+    };
+    const input = {
+      sessionId: 'session-mirror-race',
+      sessionWorkDir: '/sandbox/work-mirror-race',
+      skills: [],
+      settings: {},
+      isResume: false,
+    };
+    piMock.session = createPiAgentSession();
+    const first = await createPiSession({
+      ...input,
+      sandboxSession: createSandboxSession(),
+    });
+
+    // The last lease holder is still removing the tree when a new run with
+    // the same pinned session id starts on the shared sandbox.
+    const destroyed = first.doDestroy();
+    await removalStarted.promise;
+    const sandboxSession = createSandboxSession();
+    let secondReady = false;
+    const second = createPiSession({ ...input, sandboxSession }).then(
+      session => {
+        secondReady = true;
+        return session;
+      },
+    );
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(secondReady).toBe(false);
+    expect(sandboxSession.run).not.toHaveBeenCalled();
+
+    removal.resolve();
+    await destroyed;
+    const session = await second;
+    expect(fs.existsSync(hostWorkDir)).toBe(true);
+    await session.doDestroy();
+    expect(fs.existsSync(hostRoot)).toBe(false);
   });
 
   it('unwinds the VFS mount and host tmpdir when initialization fails', async () => {
