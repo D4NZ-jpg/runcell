@@ -791,12 +791,13 @@ export async function createPiSession(
       (input.settings.providerRequestGate ||
         input.settings.onProviderRequest ||
         input.settings.onProviderResponse ||
-        input.settings.transport) &&
+        input.settings.transport ||
+        input.settings.httpIdleTimeoutMs !== undefined) &&
       input.settings.modelRuntime
     ) {
       throw new Error(
-        'providerRequestGate/onProviderRequest/onProviderResponse/transport ' +
-          'cannot be combined with a caller-supplied modelRuntime: they wrap ' +
+        'providerRequestGate/onProviderRequest/onProviderResponse/transport/' +
+          'httpIdleTimeoutMs cannot be combined with a caller-supplied modelRuntime: they wrap ' +
           'the runtime, and a shared runtime would apply them to other sessions.',
       );
     }
@@ -812,9 +813,14 @@ export async function createPiSession(
           ? { credentials: input.settings.piCredentials }
           : {}),
       }));
-    if (input.settings.transport || input.settings.onProviderResponse) {
+    if (
+      input.settings.transport ||
+      input.settings.httpIdleTimeoutMs !== undefined ||
+      input.settings.onProviderResponse
+    ) {
       installProviderRequestDefaults(modelRuntime, () => ({
         transport: input.settings.transport,
+        timeoutMs: input.settings.httpIdleTimeoutMs,
         onResponse: gateHolder.onResponse,
       }));
     }

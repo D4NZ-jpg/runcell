@@ -84,6 +84,8 @@ export type PiProviderResponse = Parameters<
 /** Options filled in on every provider request of a session's runtime. */
 export interface PiProviderRequestDefaults {
   transport?: PiRequestOptions['transport'];
+  /** Idle timeout of requests that bring no `timeoutMs` of their own. */
+  timeoutMs?: number;
   /** Called for every provider response, before its body is read. */
   onResponse?: (response: PiProviderResponse) => void;
 }
@@ -157,7 +159,8 @@ function installMethod(
  * every `streamSimple` and `stream` call of the session's runtime (and with
  * them `completeSimple` and `complete`), and the response callback on those
  * and on `classify` and `generateImages`, so every request of the session
- * uses the transport and reports its response once. A per-request
+ * uses the transport and reports its response once. Requests of extensions
+ * also miss Pi's idle timeout setting, so it is filled in here too. A per-request
  * `onResponse` still runs, after the session's. `getDefaults` is read per
  * request, so a parked session can be handed a new run's observer. Virtual
  * models pass through like in the gate: their routed physical call gets the
@@ -182,31 +185,29 @@ export function installProviderRequestDefaults(
   for (const method of ['classify', 'generateImages'] as const) {
     const inner = boundMethod<PiResultRequest>(runtime, method);
     const withDefaults: PiResultRequest = (model, context, options) =>
-      inner(
-        model,
-        context,
-        withResponseObserver(options, getDefaults().onResponse),
-      );
+      inner(model, context, withSharedDefaults(options, getDefaults()));
     installMethod(runtime, method, withDefaults);
   }
 }
 
 function requestOptionsWithDefaults(
   options: PiRequestOptions | undefined,
-  { transport, onResponse }: PiProviderRequestDefaults,
+  defaults: PiProviderRequestDefaults,
 ): PiRequestOptions | undefined {
-  if (!transport) {
-    return withResponseObserver(options, onResponse);
-  }
-  return { ...withResponseObserver(options, onResponse), transport };
+  const shared = withSharedDefaults(options, defaults);
+  return defaults.transport
+    ? { ...shared, transport: defaults.transport }
+    : shared;
 }
 
 /**
- * Report each response to the session before any per-request callback. The
- * model argument's type differs by method, so it is passed through as is.
+ * Report each response to the session before any per-request callback, and
+ * bound requests that bring no timeout. The model argument's type differs by
+ * method, so it is passed through as is.
  */
-function withResponseObserver<
+function withSharedDefaults<
   Options extends {
+    timeoutMs?: number;
     onResponse?: (
       response: PiProviderResponse,
       model: never,
@@ -214,13 +215,17 @@ function withResponseObserver<
   },
 >(
   options: Options | undefined,
-  onResponse: PiProviderRequestDefaults['onResponse'],
+  { timeoutMs, onResponse }: PiProviderRequestDefaults,
 ): Options | undefined {
+  const bounded =
+    timeoutMs !== undefined && options?.timeoutMs === undefined
+      ? ({ ...options, timeoutMs } as Options)
+      : options;
   if (!onResponse) {
-    return options;
+    return bounded;
   }
   return {
-    ...options,
+    ...bounded,
     onResponse: (response: PiProviderResponse, model: never) => {
       emitObservation(onResponse, response);
       return options?.onResponse?.(response, model);
