@@ -198,6 +198,26 @@ describe('createAgent', () => {
     expect(runtime.calls).toHaveLength(0);
   });
 
+  it.each(['run', 'stream'] as const)(
+    'rejects an uncoercible timeoutMs with InvalidOptionError in %s',
+    async method => {
+      const runtime = createRuntimeMock();
+      const agent = createAgent({ model: 'm' }, { runtime });
+      const options = {
+        prompt: 'go',
+        timeoutMs: JSON.parse('{"toString": null}') as number,
+      };
+      const result =
+        method === 'run' ? agent.run(options) : agent.stream(options).result;
+
+      await expect(result).rejects.toBeInstanceOf(InvalidOptionError);
+      await expect(result).rejects.toThrow(
+        'run "timeoutMs" must be a positive integer',
+      );
+      expect(runtime.calls).toHaveLength(0);
+    },
+  );
+
   it('rejects an invalid per-run pi thinking level', async () => {
     const runtime = createRuntimeMock();
     const agent = createAgent(
