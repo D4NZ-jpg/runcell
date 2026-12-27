@@ -405,6 +405,8 @@ export type PiCredentialStore = NonNullable<
 export type PiThinkingLevel =
   'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 
+export type PiTransport = 'auto' | 'sse' | 'websocket';
+
 export type PiResourceLoaderOptions = Partial<
   Omit<
     ConstructorParameters<typeof DefaultResourceLoader>[0],
@@ -416,6 +418,16 @@ export interface PiSessionSettings {
   readonly auth?: PiAuthOptions;
   readonly model?: string;
   readonly thinkingLevel?: PiThinkingLevel;
+  /**
+   * Preferred provider transport, for providers that have more than one.
+   * Applied to an adapter-owned settings manager only; Pi's default is 'auto'.
+   */
+  readonly transport?: PiTransport;
+  /**
+   * Milliseconds a provider HTTP request may stay idle before Pi aborts it.
+   * Applied to an adapter-owned settings manager only.
+   */
+  readonly httpIdleTimeoutMs?: number;
   /** Cache/session identity for fresh Pi journals only; resumes retain their id. */
   readonly providerSessionId?: string;
 
@@ -797,8 +809,16 @@ export async function createPiSession(
     }
     const settingsManager =
       input.settings.settingsManager ?? SettingsManager.inMemory();
-    if (input.settings.providerRequestGate && !input.settings.settingsManager) {
-      disableCacheWarming(settingsManager);
+    if (!input.settings.settingsManager) {
+      if (input.settings.providerRequestGate) {
+        disableCacheWarming(settingsManager);
+      }
+      if (input.settings.transport) {
+        settingsManager.setTransport(input.settings.transport);
+      }
+      if (input.settings.httpIdleTimeoutMs !== undefined) {
+        settingsManager.setHttpIdleTimeoutMs(input.settings.httpIdleTimeoutMs);
+      }
     }
 
     // Run-scoped env (for the model resolver's gateway fallback heuristic).

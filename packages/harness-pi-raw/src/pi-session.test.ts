@@ -87,10 +87,20 @@ vi.mock('@earendil-works/pi-coding-agent', () => {
     SettingsManager: {
       inMemory: vi.fn(() => {
         let cacheWarming = 'streaming';
+        let transport = 'auto';
+        let httpIdleTimeoutMs = 300_000;
         return {
           getCacheWarmingMode: () => cacheWarming,
           setCacheWarmingMode: (mode: string) => {
             cacheWarming = mode;
+          },
+          getTransport: () => transport,
+          setTransport: (next: string) => {
+            transport = next;
+          },
+          getHttpIdleTimeoutMs: () => httpIdleTimeoutMs,
+          setHttpIdleTimeoutMs: (next: number) => {
+            httpIdleTimeoutMs = next;
           },
         };
       }),
@@ -490,6 +500,55 @@ describe('createPiSession', () => {
     expect(result.errorMessage).toBe('Provider request was not admitted.');
     expect(admit).toHaveBeenCalledOnce();
     expect(innerStream).not.toHaveBeenCalled();
+    await session.doDestroy();
+  });
+
+  it('applies the transport and HTTP idle timeout and keeps cache warming off under a gate', async () => {
+    piMock.modelRuntimeCreate.mockImplementation(() =>
+      Promise.resolve({
+        getModels: vi.fn(() => []),
+        registerProvider: vi.fn(),
+        setRuntimeApiKey: vi.fn(() => Promise.resolve()),
+        streamSimple: vi.fn(),
+        stream: vi.fn(),
+        classify: vi.fn(),
+        generateImages: vi.fn(),
+      }),
+    );
+    piMock.session = createPiAgentSession({ agent: { streamFunction: vi.fn() } });
+    let settingsManager:
+      | {
+          getCacheWarmingMode(): string;
+          getTransport(): string;
+          getHttpIdleTimeoutMs(): number;
+        }
+      | undefined;
+    piMock.createAgentSession.mockImplementation(async options => {
+      settingsManager = options.settingsManager;
+      return { session: piMock.session };
+    });
+    const session = await createPiSession({
+      sessionId: 'session-transport',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work',
+      skills: [],
+      settings: {
+        providerRequestGate: { admit: vi.fn() },
+        transport: 'sse',
+        httpIdleTimeoutMs: 120_000,
+      },
+      isResume: false,
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      emit: vi.fn(),
+    });
+    await control.done;
+
+    expect(settingsManager?.getTransport()).toBe('sse');
+    expect(settingsManager?.getHttpIdleTimeoutMs()).toBe(120_000);
+    expect(settingsManager?.getCacheWarmingMode()).toBe('off');
     await session.doDestroy();
   });
 
