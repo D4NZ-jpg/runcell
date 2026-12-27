@@ -22,7 +22,7 @@ import { shellQuote } from './pi-utils';
  * directory living elsewhere in the workspace; a mirrored symlink would dangle
  * because its target falls outside the scoped mirror, so the linked content is
  * walked and copied verbatim instead. Links are followed by the sandbox's own
- * `find -L`, which also detects link loops. The virtual sandbox's `find` has
+ * `find -L`, which also cuts link loops. The virtual sandbox's `find` has
  * no `-L` and does not descend into links at all: there, only regular files
  * and directories are mirrored and links are skipped.
  *
@@ -42,17 +42,6 @@ const PI_CONTEXT_FILENAMES = [
   'CLAUDE.md',
   'CLAUDE.MD',
 ] as const;
-
-/*
- * GNU `find -L` reports a link loop, skips it, and exits 1 at the end with
- * the listing otherwise complete: a directory cycle as a loop diagnostic, a
- * link that cannot be resolved (`ln -s skills skills`) as ELOOP from stat.
- * BSD `find` skips both silently with exit 0. The diagnostics are matched
- * under `LC_ALL=C` so a loop does not fail the sync while every other `find`
- * error still does.
- */
-const FIND_LOOP_DIAGNOSTIC =
-  /^find: (File system loop detected|Symbolic link .* is part of a loop in the directory hierarchy|'.*': Too many levels of symbolic links$)/;
 
 /** The host filesystem may be case-insensitive, hence the comparison. */
 function isWorkspaceExtensionPath(relativePath: string): boolean {
@@ -77,18 +66,14 @@ function normalizeRelativePath(inputPath: string): string {
   return relative;
 }
 
-function isLoopOnlyFailure(stderr: string): boolean {
-  const lines = stderr.split('\n').filter(line => line !== '');
-  return lines.length > 0 && lines.every(line => FIND_LOOP_DIAGNOSTIC.test(line));
-}
-
 /*
  * One command lists the config subtrees as NUL-delimited `directories` and
  * `files` sections, parsed in TypeScript because POSIX sh (dash) has no
  * `read -d`, then the root-level context files. `find -L` is used where the
  * sandbox's `find` accepts it. The `find` statuses are checked at the end so
- * a GNU loop diagnostic does not cut the listing short; any other failed
- * step fails the sync instead of reconciling against a partial listing. Two
+ * that a directory it cannot read, or a link loop that GNU `find -L` reports,
+ * does not cut the listing short: the listing is then marked incomplete. The
+ * agent can create such an entry, so it must not fail every later turn. Two
  * concessions to the virtual shell: it misroutes `2>&1`, so the probe uses
  * separate redirections, and it gives an assignment the status of the
  * command before it, hence the trailing `true` of each group.
@@ -96,7 +81,7 @@ function isLoopOnlyFailure(stderr: string): boolean {
 async function listRemoteWorkspaceEntries(
   sandbox: Experimental_SandboxSession,
   sandboxWorkDir: string,
-): Promise<{ directories: string[]; files: string[] }> {
+): Promise<{ directories: string[]; files: string[]; isComplete: boolean }> {
   const contextPredicate = PI_CONTEXT_FILENAMES.map(
     name => `-name ${shellQuote(name)}`,
   ).join(' -o ');
@@ -108,26 +93,16 @@ async function listRemoteWorkspaceEntries(
       dir => `{ [ ! -d ./${dir} ] || set -- "$@" ./${dir}; }`,
     ),
     `printf 'directories\\0'`,
-    '{ [ $# -eq 0 ] || LC_ALL=C find $follow "$@" -type d -print0; directories=$?; true; }',
+    '{ [ $# -eq 0 ] || find $follow "$@" -type d -print0; directories=$?; true; }',
     `printf 'files\\0'`,
-    '{ [ $# -eq 0 ] || LC_ALL=C find $follow "$@" -type f -print0; files=$?; true; }',
+    '{ [ $# -eq 0 ] || find $follow "$@" -type f -print0; files=$?; true; }',
     `find . -maxdepth 1 -type f \\( ${contextPredicate} \\) -print0`,
     '[ "$directories" -eq 0 ]',
     '[ "$files" -eq 0 ]',
   ].join(' && ');
 
   const result = await sandbox.run({ command });
-  if (
-    result.exitCode != null &&
-    result.exitCode !== 0 &&
-    !isLoopOnlyFailure(result.stderr)
-  ) {
-    throw new Error(
-      result.stderr ||
-        result.stdout ||
-        `Sandbox command failed with exit code ${result.exitCode}`,
-    );
-  }
+  const isComplete = result.exitCode == null || result.exitCode === 0;
 
   const directories: string[] = [];
   const files: string[] = [];
@@ -146,7 +121,15 @@ async function listRemoteWorkspaceEntries(
     }
   }
 
-  return { directories, files };
+  if (!isComplete && section !== files) {
+    throw new Error(
+      result.stderr ||
+        result.stdout ||
+        `Sandbox command failed with exit code ${result.exitCode}`,
+    );
+  }
+
+  return { directories, files, isComplete };
 }
 
 async function collectHostSubtree(
@@ -235,27 +218,30 @@ export async function syncHostWorkspaceFromSandbox(args: {
     sandbox,
     sandboxWorkDir,
   );
-  const hostEntries = await collectHostScopedEntries(hostWorkDir);
-  const remoteFiles = new Set(remoteEntries.files);
   const requiredDirectories = buildRequiredDirectories(
     remoteEntries.directories,
     remoteEntries.files,
   );
 
-  for (const relativePath of hostEntries.files) {
-    if (!remoteFiles.has(relativePath)) {
-      await rm(path.join(hostWorkDir, relativePath), { force: true });
+  // An entry missing from an incomplete listing may still exist.
+  if (remoteEntries.isComplete) {
+    const hostEntries = await collectHostScopedEntries(hostWorkDir);
+    const remoteFiles = new Set(remoteEntries.files);
+    for (const relativePath of hostEntries.files) {
+      if (!remoteFiles.has(relativePath)) {
+        await rm(path.join(hostWorkDir, relativePath), { force: true });
+      }
     }
-  }
 
-  const removableDirectories = [...hostEntries.directories]
-    .filter(p => !requiredDirectories.has(p))
-    .sort((a, b) => b.length - a.length);
-  for (const relativePath of removableDirectories) {
-    await rm(path.join(hostWorkDir, relativePath), {
-      recursive: true,
-      force: true,
-    });
+    const removableDirectories = [...hostEntries.directories]
+      .filter(p => !requiredDirectories.has(p))
+      .sort((a, b) => b.length - a.length);
+    for (const relativePath of removableDirectories) {
+      await rm(path.join(hostWorkDir, relativePath), {
+        recursive: true,
+        force: true,
+      });
+    }
   }
 
   for (const relativePath of [...requiredDirectories].sort(

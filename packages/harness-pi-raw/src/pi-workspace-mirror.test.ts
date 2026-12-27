@@ -222,50 +222,38 @@ describe('syncHostWorkspaceFromSandbox', () => {
     ).rejects.toThrow('find: permission denied');
   });
 
-  it('accepts a listing that GNU find -L only failed with loop diagnostics', async () => {
-    const { sandbox, run } = makeSandbox({
-      directories: ['.pi', '.pi/skills', '.pi/skills/demo'],
-      files: { '.pi/skills/demo/SKILL.md': '# Demo skill' },
-    });
-    run.mockResolvedValueOnce({
-      exitCode: 1,
-      stdout: listingOutput({
-        directories: ['.pi', '.pi/skills', '.pi/skills/demo'],
-        files: ['.pi/skills/demo/SKILL.md'],
-      }),
-      stderr: [
-        "find: File system loop detected; './.pi/self' is part of the same file system loop as './.pi'.",
-        "find: Symbolic link './.pi/skills/demo/again' is part of a loop in the directory hierarchy; we have already visited the directory to which it points.",
-        "find: './.agents/skills': Too many levels of symbolic links",
-        "find: File system loop detected; './.pi/self' is part of the same file system loop as './.pi'.",
-        "find: './.agents/skills': Too many levels of symbolic links",
-        '',
-      ].join('\n'),
-    });
-    await syncHostWorkspaceFromSandbox({ sandbox, sandboxWorkDir, hostWorkDir });
-    expect(
-      readFileSync(path.join(hostWorkDir, '.pi/skills/demo/SKILL.md'), 'utf8'),
-    ).toBe('# Demo skill');
-  });
-
-  it('fails the sync when find reports a loop and another error', async () => {
+  it('adds to the mirror but deletes nothing when find lists only a part', async () => {
     const { sandbox, run } = makeSandbox({
       directories: ['.pi'],
-      files: { '.pi/SYSTEM.md': '# System' },
+      files: { '.pi/SYSTEM.md': '# New' },
     });
+    mkdirSync(path.join(hostWorkDir, '.pi/skills/locked'), { recursive: true });
+    writeFileSync(path.join(hostWorkDir, '.pi/SYSTEM.md'), '# Old');
+    writeFileSync(
+      path.join(hostWorkDir, '.pi/skills/locked/SKILL.md'),
+      '# Locked',
+    );
     run.mockResolvedValueOnce({
       exitCode: 1,
       stdout: listingOutput({ directories: ['.pi'], files: ['.pi/SYSTEM.md'] }),
-      stderr: [
-        "find: File system loop detected; './.pi/self' is part of the same file system loop as './.pi'.",
-        "find: './.pi/skills/locked': Permission denied",
-        '',
-      ].join('\n'),
+      stderr: "find: './.pi/skills/locked': Permission denied",
     });
-    await expect(
-      syncHostWorkspaceFromSandbox({ sandbox, sandboxWorkDir, hostWorkDir }),
-    ).rejects.toThrow('Permission denied');
-    expect(existsSync(path.join(hostWorkDir, '.pi'))).toBe(false);
+
+    await syncHostWorkspaceFromSandbox({
+      sandbox,
+      sandboxWorkDir,
+      hostWorkDir,
+    });
+
+    expect(readFileSync(path.join(hostWorkDir, '.pi/SYSTEM.md'), 'utf8')).toBe(
+      '# New',
+    );
+    expect(
+      readFileSync(
+        path.join(hostWorkDir, '.pi/skills/locked/SKILL.md'),
+        'utf8',
+      ),
+    ).toBe('# Locked');
   });
 
   it('never mirrors workspace .pi/extensions and removes a stale copy', async () => {
@@ -461,7 +449,7 @@ describe('syncHostWorkspaceFromSandbox', () => {
       expect(existsSync(path.join(hostWorkDir, 'src'))).toBe(false);
     });
 
-    it('keeps workspace extensions out of Pi\'s discovery even when it is on', async () => {
+    it("keeps workspace extensions out of Pi's discovery even when it is on", async () => {
       const sandbox = await createJustBashNetworkSandboxSession();
       const workDir = '/sandbox/work';
       const agentDir = mkdtempSync(path.join(tmpdir(), 'pi-wmirror-agent-'));
@@ -507,7 +495,9 @@ describe('syncHostWorkspaceFromSandbox', () => {
             .getSkills()
             .skills.map(skill => skill.filePath)
             .filter(filePath => filePath.startsWith(hostWorkDir)),
-        ).toEqual([path.join(hostWorkDir, '.pi', 'skills', 'demo', 'SKILL.md')]);
+        ).toEqual([
+          path.join(hostWorkDir, '.pi', 'skills', 'demo', 'SKILL.md'),
+        ]);
       } finally {
         rmSync(agentDir, { recursive: true, force: true });
       }
@@ -701,7 +691,7 @@ describe('syncHostWorkspaceFromSandbox', () => {
     });
 
     it.skipIf(process.getuid?.() === 0)(
-      'fails instead of mirroring a partial tree when find cannot read a directory',
+      'mirrors the rest when find cannot read a directory',
       async () => {
         const locked = path.join(rootDir, '.pi', 'skills', 'locked');
         mkdirSync(locked, { recursive: true });
@@ -711,13 +701,14 @@ describe('syncHostWorkspaceFromSandbox', () => {
         );
         chmodSync(locked, 0o000);
         try {
-          await expect(
-            syncHostWorkspaceFromSandbox({
-              sandbox: makeShellSandbox(shell, rootDir),
-              sandboxWorkDir: rootDir,
-              hostWorkDir,
-            }),
-          ).rejects.toThrow(/locked/);
+          await syncHostWorkspaceFromSandbox({
+            sandbox: makeShellSandbox(shell, rootDir),
+            sandboxWorkDir: rootDir,
+            hostWorkDir,
+          });
+          expect(
+            readFileSync(path.join(hostWorkDir, '.pi/skills/SKILL.md'), 'utf8'),
+          ).toBe('# Open');
         } finally {
           chmodSync(locked, 0o755);
         }

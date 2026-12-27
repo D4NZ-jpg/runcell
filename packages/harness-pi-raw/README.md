@@ -32,8 +32,9 @@ directories (for example `.agents/skills` pointing at a `skills` directory
 elsewhere in the workspace) are copied as real files, and `find` cuts link
 loops. The virtual sandbox's `find` has no `-L` and does not descend into
 links: there, links inside `.pi` and `.agents` are skipped and only regular
-files and directories are mirrored. A failed listing fails the sync and
-leaves the mirror untouched. Workspace `.pi/extensions` is never mirrored:
+files and directories are mirrored. When `find` cannot list everything (an
+unreadable directory, a link loop), the sync copies what it found and deletes
+nothing. Workspace `.pi/extensions` is never mirrored:
 the agent can write it, and Pi would import it into the host process when
 extension discovery (`enableExtensions` in `PiSessionSettings`) is on.
 Extensions come from the host `agentDir`, `extensionFactories` and
