@@ -275,6 +275,74 @@ describe('createAgent', () => {
     expect(runtime.calls).toHaveLength(1);
   });
 
+  it.each([
+    { deltas: ['first', 'second', 'third'], reads: 3 },
+    { deltas: ['first', 'second'], reads: 4 },
+  ])(
+    'settles overlapping textStream reads in order: %j',
+    async ({ deltas, reads }) => {
+      const runtime = createRuntimeMock();
+      const agent = createAgent(
+        { model: 'm' },
+        {
+          runtime: {
+            run(input) {
+              for (const delta of deltas) {
+                input.onTextDelta?.(delta);
+              }
+              return runtime.run(input);
+            },
+          },
+        },
+      );
+      const stream = agent.stream({ prompt: 'go' });
+      const iterator = stream.textStream[Symbol.asyncIterator]();
+      const received: IteratorResult<string>[] = [];
+      for (let index = 0; index < reads; index++) {
+        void iterator.next().then(result => {
+          received[index] = result;
+        });
+      }
+
+      await stream.result;
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(received).toEqual([
+        ...deltas.map(value => ({ value, done: false })),
+        ...Array.from({ length: reads - deltas.length }, () => ({
+          value: undefined,
+          done: true,
+        })),
+      ]);
+      await expect(iterator.next()).resolves.toEqual({
+        value: undefined,
+        done: true,
+      });
+    },
+  );
+
+  it('closes every overlapping textStream read when a run fails', async () => {
+    const agent = createAgent(
+      { model: 'm' },
+      { runtime: createFailingRuntimeMock() },
+    );
+    const stream = agent.stream({ prompt: 'go' });
+    const iterator = stream.textStream[Symbol.asyncIterator]();
+    const received: IteratorResult<string>[] = [];
+    for (let index = 0; index < 2; index++) {
+      void iterator.next().then(result => {
+        received[index] = result;
+      });
+    }
+
+    await expect(stream.result).rejects.toThrow('run failed');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(received).toEqual([
+      { value: undefined, done: true },
+      { value: undefined, done: true },
+    ]);
+  });
+
   it('stream does not leave an unhandled rejection when only textStream is consumed', async () => {
     const unhandled: unknown[] = [];
     const listener = (reason: unknown) => {
