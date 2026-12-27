@@ -34,7 +34,10 @@ export type LoginPoll =
 
 /** Why a run failed, when its account is the cause. */
 export type AccountFailure =
-  { kind: 'login_lost' } | { kind: 'exhausted'; resetsAt: Date | null };
+  | { kind: 'login_lost' }
+  | { kind: 'exhausted'; resetsAt: Date | null }
+  /** The provider asked to slow down, without saying the quota is used up. */
+  | { kind: 'paused' };
 
 /** Everything the package needs to know about one provider. */
 export interface AccountProvider {

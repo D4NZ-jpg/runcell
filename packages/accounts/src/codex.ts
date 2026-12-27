@@ -141,12 +141,17 @@ export function codexAccounts(): AccountProvider {
     classifyFailure(message) {
       if (/usage limit|usage_limit_reached/i.test(message)) {
         const minutes = /try again in ~(\d+) min/i.exec(message)?.[1];
-        return {
-          kind: 'exhausted',
-          resetsAt: minutes
-            ? new Date(Date.now() + Number(minutes) * 60_000)
-            : null,
-        };
+        if (minutes) {
+          return {
+            kind: 'exhausted',
+            resetsAt: new Date(Date.now() + Number(minutes) * 60_000),
+          };
+        }
+        // Pi words every 429 as a usage limit. Only a reset time or the
+        // provider's own code says that the quota is used up.
+        return /usage_limit_reached/i.test(message)
+          ? { kind: 'exhausted', resetsAt: null }
+          : { kind: 'paused' };
       }
       return /refresh_token_(?:expired|reused|invalidated)|invalid_grant|token refresh failed \((?:400|401)\)|authentication token (?:has )?(?:been )?(?:expired|invalidated)|invalidated oauth token|\b401 Unauthorized\b/i.test(
         message,

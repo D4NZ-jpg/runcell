@@ -315,6 +315,18 @@ describe('credentials', () => {
     });
   });
 
+  it('pauses an account whose run was asked to slow down', async () => {
+    const { accounts, add, fake, statuses } = setup();
+    await add('a');
+    fake.provider.classifyFailure = () => ({ kind: 'paused' });
+    const lease = await poolOf(accounts).acquire(request());
+
+    await expect(
+      lease.release({ error: new Error('slow down') }),
+    ).resolves.toEqual({ retry: true });
+    await expect(statuses()).resolves.toEqual({ a: 'paused' });
+  });
+
   it('fails with a credential error when no account is left', async () => {
     const { accounts, add } = setup();
     await add('a');

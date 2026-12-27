@@ -373,8 +373,14 @@ export function createAccounts<W extends string = string>(
         await confirmLogin(row, provider, accessToken);
         return;
       }
-      // The run may have reported its quota since the account was picked.
+      // The run's responses may have updated the account since it was picked.
       const latest = await find(row.id);
+      if (failure.kind === 'paused') {
+        if (!isFuture(latest.pausedUntil)) {
+          await db.setPaused(row.id, pauseEnd(undefined));
+        }
+        return;
+      }
       if (!failure.resetsAt && isFuture(latest.exhaustedUntil)) return;
       const known = isFuture(latest.quotaResetsAt)
         ? latest.quotaResetsAt

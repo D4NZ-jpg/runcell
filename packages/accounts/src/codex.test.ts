@@ -181,7 +181,13 @@ describe('codexAccounts', () => {
   });
 
   it.each([
-    ['You have hit your ChatGPT usage limit (pro plan).', 'exhausted'],
+    [
+      'You have hit your ChatGPT usage limit (pro plan). Try again in ~120 min.',
+      'exhausted',
+    ],
+    ['usage_limit_reached', 'exhausted'],
+    // Pi words every 429 like this, including a short rate limit.
+    ['You have hit your ChatGPT usage limit (pro plan).', 'paused'],
     ['OpenAI Codex token refresh failed (401): {}', 'login_lost'],
     ['Your authentication token has been invalidated.', 'login_lost'],
     ['OpenAI Codex token refresh failed (503): {}', undefined],
@@ -237,7 +243,8 @@ describe('an agent run on codex accounts', () => {
       .map(event => `data: ${JSON.stringify(event)}\n\n`)
       .join('');
 
-  it('moves to another account when the first one is out of quota', async () => {
+  /** Accounts `full` and `free`. `full` answers with `refusal`. */
+  async function runOnTwoAccounts(refusal: () => Response) {
     // Without WebSocket, Pi uses the HTTP transport that `fetch` serves.
     vi.stubGlobal('WebSocket', undefined);
     let next = 'full';
@@ -253,16 +260,7 @@ describe('an agent run on codex accounts', () => {
         const account = request.headers.get('chatgpt-account-id') ?? '';
         used.push(account);
         return account === 'full'
-          ? Response.json(
-              {
-                error: {
-                  code: 'usage_limit_reached',
-                  plan_type: 'pro',
-                  resets_at: Math.round(Date.now() / 1000) + 7200,
-                },
-              },
-              { status: 429 },
-            )
+          ? refusal()
           : new Response(events('hello'), {
               headers: {
                 'content-type': 'text/event-stream',
@@ -306,6 +304,23 @@ describe('an agent run on codex accounts', () => {
     vi.spyOn(Math, 'random').mockReturnValue(0.99);
 
     const { text } = await agent.run({ prompt: 'hi', timeoutMs: 30_000 });
+    return { accounts, fallbacks, sent, slots, text, used };
+  }
+
+  it('moves to another account when the first one is out of quota', async () => {
+    const { accounts, fallbacks, sent, slots, text, used } =
+      await runOnTwoAccounts(() =>
+        Response.json(
+          {
+            error: {
+              code: 'usage_limit_reached',
+              plan_type: 'pro',
+              resets_at: Math.round(Date.now() / 1000) + 7200,
+            },
+          },
+          { status: 429 },
+        ),
+      );
 
     expect(text).toBe('hello');
     expect([...new Set(used)]).toEqual(['full', 'free']);
@@ -319,6 +334,35 @@ describe('an agent run on codex accounts', () => {
       accounts: [
         { name: 'free', status: 'ready', quota: { usedPercent: 42 } },
         { name: 'full', status: 'exhausted' },
+      ],
+    });
+  }, 60_000);
+
+  it('pauses an account that only asked to slow down', async () => {
+    const { accounts, fallbacks, sent, text, used } = await runOnTwoAccounts(
+      () =>
+        Response.json(
+          { error: { code: 'rate_limit_exceeded', plan_type: 'pro' } },
+          {
+            status: 429,
+            headers: {
+              'retry-after': '60',
+              'x-codex-secondary-used-percent': '40',
+              'x-codex-secondary-window-minutes': '10080',
+              'x-codex-secondary-reset-at': '2000500000',
+            },
+          },
+        ),
+    );
+
+    expect(text).toBe('hello');
+    expect([...new Set(used)]).toEqual(['full', 'free']);
+    expect(fallbacks).toEqual(['pool']);
+    expect(sent).not.toContain('account.exhausted');
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [
+        { name: 'free', status: 'ready' },
+        { name: 'full', status: 'paused', quota: { usedPercent: 40 } },
       ],
     });
   }, 60_000);
