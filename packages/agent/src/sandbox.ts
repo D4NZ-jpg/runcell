@@ -1,6 +1,7 @@
 import { createPatchedJustBashSandboxSession } from './just-bash-env.js';
 import { shellQuote } from './shell.js';
 import type { HarnessV1NetworkSandboxSession } from '@ai-sdk/harness';
+import { encodeHarnessPathSegment } from '@ai-sdk/harness/utils';
 import type {
   Experimental_SandboxDirectoryEntry,
   Experimental_SandboxFileStat,
@@ -506,6 +507,9 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
   readonly description: string;
   readonly defaultWorkingDirectory = HOST_VIRTUAL_ROOT;
   readonly ports: readonly number[] = [];
+  // The harness names its work directory `<harnessId>-<encoded sessionId>`;
+  // that directory is an alias of rootDir.
+  private readonly sessionWorkspaceSuffix: string;
 
   constructor(
     private readonly settings: {
@@ -516,6 +520,7 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
     },
   ) {
     this.description = `Host filesystem workspace mounted at ${HOST_VIRTUAL_ROOT}.`;
+    this.sessionWorkspaceSuffix = `-${encodeHarnessPathSegment(settings.sessionId)}`;
   }
 
   get id(): string {
@@ -886,10 +891,14 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
   private virtualRelativePath(virtualPath: string): string {
     const relative = virtualPath.slice(HOST_VIRTUAL_ROOT.length + 1);
     const [first, ...rest] = relative.split('/');
-    if (first?.endsWith(`-${this.settings.sessionId}`)) {
+    if (first !== undefined && this.isSessionWorkspace(first)) {
       return rest.join('/');
     }
     return relative;
+  }
+
+  private isSessionWorkspace(segment: string): boolean {
+    return segment.endsWith(this.sessionWorkspaceSuffix);
   }
 
   private resolveInsideRoot(relativePath: string): string {

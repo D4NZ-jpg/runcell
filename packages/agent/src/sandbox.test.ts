@@ -650,6 +650,41 @@ describe('host sandbox provider', () => {
     await expect(closed.wait()).resolves.toEqual({ exitCode: 0 });
   });
 
+  it.each([
+    [
+      'a0b7c8d9-1234-4e5f-8a9b-0c1d2e3f4a5b',
+      'pi-a0b7c8d9-1234-4e5f-8a9b-0c1d2e3f4a5b',
+    ],
+    ['user:42', 'pi-user%3A42'],
+    ['chat 1', 'pi-chat%201'],
+    ['..', 'pi-%2E%2E'],
+  ])(
+    'maps the harness workspace of session %j to rootDir',
+    async (sessionId, workspaceName) => {
+      const rootDir = await createHostRoot();
+      const session = await createHostSession(rootDir, sessionId);
+
+      await session.writeTextFile({
+        path: `/workspace/${workspaceName}/input.txt`,
+        content: 'hello',
+      });
+
+      await expect(
+        readFile(path.join(rootDir, 'input.txt'), 'utf-8'),
+      ).resolves.toBe('hello');
+      await expect(
+        session.run({
+          command: `cat '/workspace/${workspaceName}/input.txt' && pwd`,
+          workingDirectory: `/workspace/${workspaceName}`,
+        }),
+      ).resolves.toEqual({
+        exitCode: 0,
+        stdout: `hello/workspace/${workspaceName}\n`,
+        stderr: '',
+      });
+    },
+  );
+
   it('accepts names that start with dots and rejects parent traversal', async () => {
     const rootDir = await createHostRoot();
     const session = await createHostSession(rootDir);
