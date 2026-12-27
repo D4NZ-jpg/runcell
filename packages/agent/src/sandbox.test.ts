@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { InvalidOptionError } from './errors.js';
 import { createSandboxProvider, resolveSandboxConfig } from './sandbox.js';
 
@@ -9,6 +9,12 @@ afterEach(() => {
   vi.doUnmock('@ai-sdk/sandbox-vercel');
   vi.unstubAllEnvs();
 });
+
+async function createHostRoot(): Promise<string> {
+  const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+  onTestFinished(() => rm(rootDir, { recursive: true, force: true }));
+  return rootDir;
+}
 
 describe('resolveSandboxConfig', () => {
   it('defaults to virtual sandbox mode', () => {
@@ -84,7 +90,7 @@ describe('resolveSandboxConfig', () => {
 
 describe('host sandbox provider', () => {
   it('maps the virtual session workspace to rootDir', async () => {
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -106,7 +112,7 @@ describe('host sandbox provider', () => {
   });
 
   it('runs commands from the host root and translates visible cwd output', async () => {
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -134,7 +140,7 @@ describe('host sandbox provider', () => {
     // `mkdir -p "$WORK_DIR"` and WORK_DIR=/workspace/pi-<id>. The shell
     // expands env literally, so untranslated values target the host's
     // /workspace instead of rootDir.
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -169,7 +175,7 @@ describe('host sandbox provider', () => {
     vi.stubEnv('ANTHROPIC_API_KEY', 'sk-secret');
     vi.stubEnv('HARMLESS_VAR', 'still-hidden');
 
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -190,7 +196,7 @@ describe('host sandbox provider', () => {
   it('gives per-command env precedence over opt-in env and baseline', async () => {
     vi.stubEnv('LC_ALL', 'en_US.UTF-8');
 
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -210,7 +216,7 @@ describe('host sandbox provider', () => {
   it('inherits the full environment when inheritHostEnv is true', async () => {
     vi.stubEnv('ANTHROPIC_API_KEY', 'sk-secret');
 
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -227,7 +233,7 @@ describe('host sandbox provider', () => {
   });
 
   it('drops opt-in env entries whose value is undefined', async () => {
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -244,7 +250,7 @@ describe('host sandbox provider', () => {
   });
 
   it('rejects commands when the abort signal is already aborted', async () => {
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -262,7 +268,7 @@ describe('host sandbox provider', () => {
   });
 
   it('rejects wait() when the shell cannot spawn', async () => {
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -279,7 +285,7 @@ describe('host sandbox provider', () => {
   });
 
   it('maps signal-terminated commands to 128 + signal number', async () => {
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -293,7 +299,7 @@ describe('host sandbox provider', () => {
   });
 
   it('rejects file access outside rootDir', async () => {
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -313,7 +319,7 @@ describe('host sandbox provider', () => {
   });
 
   it('stats, lists, and deletes files', async () => {
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
@@ -357,7 +363,7 @@ describe('host sandbox provider', () => {
   });
 
   it('keeps stdin open only when requested', async () => {
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+    const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
       type: 'host',
       rootDir,
