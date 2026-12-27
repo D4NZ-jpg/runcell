@@ -4,6 +4,20 @@ This file records all notable changes to `@runcell/postgres-concurrency`. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.1 - 2026-12-27
+
+### Fixed
+
+- The limit holds when the database defaults to `REPEATABLE READ`. Before, two
+  workers could get the same slot.
+- A slot that expired while its worker waited for the database is no longer
+  returned as valid. The lease time starts when the slot is granted.
+- After `onConflict: 'replace'`, workers with the old limits can release their
+  slots and leave the queue.
+- A table prefix with more than 54 characters is rejected with
+  `ConcurrencyConfigError`. PostgreSQL cut the longer names, so tables could
+  collide. Shorter prefixes keep their tables.
+
 ## 0.1.0 - 2026-11-04
 
 ### Added
