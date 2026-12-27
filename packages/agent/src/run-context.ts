@@ -5,6 +5,7 @@ import type {
   ConcurrencyOptions,
   RunConcurrencyOptions,
 } from './concurrency.js';
+import type { CredentialPool } from './credentials.js';
 import { InvalidOptionError } from './errors.js';
 import {
   clearLongTimeout,
@@ -19,6 +20,14 @@ export interface RunConcurrencyContext {
   metadata: Readonly<Record<string, unknown>>;
 }
 
+/** The login a run holds from its credential pool. */
+export interface RunCredentialLease {
+  pool: CredentialPool;
+  provider: string;
+  key: string;
+  workload: string | undefined;
+}
+
 /**
  * Lineage, budget, and cancellation for one run. Host tools execute inside
  * their run's context, so a RunCell agent started from a tool becomes a
@@ -29,11 +38,15 @@ export interface RunContext {
   runId: string;
   rootRunId: string;
   parentRunId: string | undefined;
+  /** The run whose tool started this run. */
+  parent?: RunContext;
   /** Aborted by caller cancellation, parent cancellation, or the run deadline. */
   signal: AbortSignal | undefined;
   /** Epoch-ms run deadline, inherited from the parent when earlier. */
   deadline: number | undefined;
   concurrency: RunConcurrencyContext | undefined;
+  /** Set by the attempt loop while the run holds a lease; read by its children. */
+  credentialLease?: RunCredentialLease;
 }
 
 const runContextStorage = new AsyncLocalStorage<RunContext>();
@@ -116,6 +129,7 @@ export function createRunContext({
       runId,
       rootRunId: parent?.rootRunId ?? runId,
       parentRunId: parent?.runId,
+      ...(parent ? { parent } : {}),
       signal,
       deadline,
       concurrency,

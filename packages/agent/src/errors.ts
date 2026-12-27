@@ -1,4 +1,5 @@
 import { types } from 'node:util';
+import type { CredentialAccount } from './credentials.js';
 import type { RunUsage } from './types.js';
 
 interface RunFailureOptions {
@@ -121,6 +122,8 @@ export class InvalidOptionError extends RuncellError {
  */
 export class IncompleteResultError extends RuncellError {
   declare readonly usage?: RunUsage;
+  /** The account of the pool login that served the final attempt. */
+  declare readonly account?: CredentialAccount;
 
   constructor(message: string, options?: RunFailureOptions) {
     super(message, options);
@@ -143,6 +146,8 @@ export class IncompleteResultError extends RuncellError {
  */
 export class TurnError extends RuncellError {
   declare readonly usage?: RunUsage;
+  /** The account of the pool login that served the final attempt. */
+  declare readonly account?: CredentialAccount;
 
   constructor(message: string, options?: RunFailureOptions) {
     super(message, options);
@@ -167,6 +172,8 @@ export class TurnError extends RuncellError {
  */
 export class ExtensionError extends RuncellError {
   declare readonly usage?: RunUsage;
+  /** The account of the pool login that served the final attempt. */
+  declare readonly account?: CredentialAccount;
 
   constructor(message: string, options?: RunFailureOptions) {
     super(message, options);
@@ -189,6 +196,8 @@ export class ExtensionError extends RuncellError {
  */
 export class CredentialError extends RuncellError {
   declare readonly usage?: RunUsage;
+  /** The account of the pool login that served the final attempt. */
+  declare readonly account?: CredentialAccount;
 
   constructor(message: string, options?: RunFailureOptions) {
     super(message, options);
@@ -227,6 +236,8 @@ interface ConcurrencyErrorOptions extends ConcurrencyErrorDetails {
  */
 export class ConcurrencyError extends RuncellError {
   declare readonly usage?: RunUsage;
+  /** The account of the pool login that served the final attempt. */
+  declare readonly account?: CredentialAccount;
   readonly limiter: string | undefined;
   readonly workload: string | undefined;
   readonly runId: string | undefined;

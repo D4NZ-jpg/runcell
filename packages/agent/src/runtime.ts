@@ -38,6 +38,7 @@ import {
   credentialPlanSources,
   type AuthBlob,
   type ConcreteCredentialPlan,
+  type CredentialAccount,
   type CredentialLease,
   type CredentialPlan,
   type CredentialPool,
@@ -91,6 +92,7 @@ import type {
   AgentOptions,
   AgentSchema,
   ChangedFile,
+  CredentialSelectedEvent,
   InferSchemaOutput,
   RunOptionsBase,
   RunResult,
@@ -132,8 +134,12 @@ interface RunAttempt {
   credentials: SessionCredentials;
   progress: AttemptProgress;
   onProviderResponse?: CredentialLease['onResponse'];
+  /** Called when a provider request of this attempt completes. */
+  onAnswered?: () => void;
   /** The limit of the login that this attempt uses. */
   concurrency?: CredentialLease['concurrency'];
+  /** The account of the login that this attempt uses. */
+  account?: CredentialAccount;
   /**
    * Whether the run continues with another login after this failure. When
    * true, the attempt's failure is not emitted to `onError` (the fallback
@@ -147,6 +153,14 @@ interface RunAttempt {
 /** Usage of the attempts a run retried, kept across chain and pool hops. */
 interface RetriedUsage {
   usage: RunUsage | undefined;
+}
+
+/** The leases a run was lent so far, kept across the pools of a chain. */
+interface LeaseSelection {
+  /** Number of leases acquired, pool and chain hops included. */
+  count: number;
+  /** The last lease whose attempt failed, for the next selection event. */
+  previous?: CredentialSelectedEvent['previous'];
 }
 
 function recordRetriedAttempt(
@@ -228,6 +242,7 @@ async function runCredentialAttempts(
   events: AgentEvents | undefined,
 ): Promise<RunResult<unknown>> {
   const retried: RetriedUsage = { usage: undefined };
+  const selection: LeaseSelection = { count: 0 };
   for (const [index, source] of sources.entries()) {
     const next = sources[index + 1];
     let progress = newProgress();
@@ -244,6 +259,7 @@ async function runCredentialAttempts(
           start: () => (progress = newProgress()),
           canFallBack,
           retried,
+          selection,
         });
       }
       const attempt: RunAttempt = {
@@ -299,33 +315,56 @@ async function runPoolAttempts(
     /** Whether the chain's next source takes over after this error. */
     canFallBack: (error: unknown) => boolean;
     retried: RetriedUsage;
+    selection: LeaseSelection;
   },
 ): Promise<RunResult<unknown>> {
+  const { context } = input;
+  const { selection } = chain;
+  const provider = input.config.model.split('/', 1)[0] ?? '';
   const triedKeys: string[] = [];
   for (;;) {
     const progress = chain.start();
     const lease = await acquireLease(
       input,
       pool,
-      triedKeys,
+      provider,
+      { attempt: selection.count + 1, triedKeys },
       chain.retried.usage,
     ).catch((error: unknown) => {
       if (!chain.canFallBack(error)) safeEmit(events?.onError, error);
       throw error;
     });
     triedKeys.push(lease.key);
+    selection.count += 1;
+    const account = leaseAccount(lease);
+    context.credentialLease = {
+      pool,
+      provider,
+      key: lease.key,
+      workload: lease.concurrency?.workload,
+    };
+    safeEmit(events?.onCredentialSelected, {
+      runId: context.runId,
+      parentRunId: context.parentRunId,
+      provider,
+      attempt: selection.count,
+      account: copyAccount(account),
+      ...(selection.previous ? { previous: selection.previous } : {}),
+    });
 
+    let answered = false;
     let settled: Promise<boolean> | undefined;
     /** Release the lease once. Returns whether to try another login. */
     const settle = (outcome: { error?: unknown }) =>
       (settled ??= (async () => {
+        context.credentialLease = undefined;
         try {
-          const decision = await lease.release(outcome);
+          const decision = await lease.release({ ...outcome, answered });
           return (
             decision?.retry === true &&
             !progress.toolExecuted &&
             !progress.textProduced &&
-            input.context.signal?.aborted !== true
+            context.signal?.aborted !== true
           );
         } catch {
           return false;
@@ -341,7 +380,11 @@ async function runPoolAttempts(
           ...(lease.onResponse
             ? { onProviderResponse: response => lease.onResponse?.(response) }
             : {}),
+          onAnswered: () => {
+            answered = true;
+          },
           ...(lease.concurrency ? { concurrency: lease.concurrency } : {}),
+          ...(account ? { account } : {}),
           willRetry: async error =>
             (await settle({ error })) || chain.canFallBack(error),
           ...(chain.retried.usage ? { priorUsage: chain.retried.usage } : {}),
@@ -350,6 +393,9 @@ async function runPoolAttempts(
       await settle({});
       return result;
     } catch (error) {
+      // Whether this pool or the chain's next source goes on, the next
+      // selection names this lease and its failure.
+      selection.previous = { account: copyAccount(account), cause: error };
       if (!(await settle({ error }))) throw error;
       recordRetriedAttempt(chain.retried, progress);
       safeEmit(events?.onCredentialFallback, {
@@ -362,25 +408,65 @@ async function runPoolAttempts(
 }
 
 async function acquireLease(
-  { config, context }: RuntimeRunInput & { context: RunContext },
+  {
+    context,
+    runOptions,
+    onTextDelta,
+  }: RuntimeRunInput & { context: RunContext },
   pool: CredentialPool,
-  triedKeys: readonly string[],
+  provider: string,
+  { attempt, triedKeys }: { attempt: number; triedKeys: readonly string[] },
   retriedUsage: RunUsage | undefined,
 ): Promise<CredentialLease> {
+  const parentLease = context.parent?.credentialLease;
+  const parent =
+    parentLease?.pool === pool && parentLease.provider === provider
+      ? {
+          key: parentLease.key,
+          ...(parentLease.workload === undefined
+            ? {}
+            : { workload: parentLease.workload }),
+        }
+      : undefined;
   const lease = await pool.acquire({
-    provider: config.model.split('/', 1)[0] ?? '',
+    provider,
     runId: context.runId,
+    ...(context.parentRunId === undefined
+      ? {}
+      : { parentRunId: context.parentRunId }),
+    attempt,
     triedKeys: [...triedKeys],
+    ...(parent ? { parent } : {}),
+    streaming: onTextDelta !== undefined,
+    continuesThread:
+      (getThreadInternals(runOptions.thread)?.messages.length ?? 0) > 0,
     ...(context.signal ? { signal: context.signal } : {}),
   });
   if (triedKeys.includes(lease.key)) {
-    await lease.release({});
+    await lease.release({ answered: false });
     throw new CredentialError(
       `The credential pool returned "${lease.key}" again after it failed.`,
       { usage: copyUsage(retriedUsage) },
     );
   }
   return lease;
+}
+
+/** Only the account's id and name leave the lease, whatever else it carries. */
+function leaseAccount(lease: CredentialLease): CredentialAccount | undefined {
+  const { account } = lease;
+  if (!account) return undefined;
+  return {
+    id: account.id,
+    ...(account.name === undefined ? {} : { name: account.name }),
+  };
+}
+
+/** Each receiver of the account gets its own copy, as with usage. */
+function copyAccount(
+  account: CredentialAccount | undefined,
+): CredentialAccount | undefined {
+  return account && { ...account };
 }
 
 /**
@@ -520,6 +606,7 @@ async function runAttemptWithHarness({
     safeEmit(events?.onConcurrency, event);
   };
   const loginLimit = runAttempt?.concurrency;
+  const account = runAttempt?.account;
   const concurrency: RunConcurrency | undefined = combineRunConcurrency(
     [
       runContext.concurrency,
@@ -620,6 +707,7 @@ async function runAttemptWithHarness({
         runOptions.conversationId ?? runOptions.thread?.id,
         events,
         runAttempt?.onProviderResponse,
+        runAttempt?.onAnswered,
         session => {
           adapterSession = session;
         },
@@ -800,6 +888,7 @@ async function runAttemptWithHarness({
           finishReason,
           sessionId: session.sessionId,
           usage: runUsage(),
+          ...(account ? { account: copyAccount(account) } : {}),
         };
       }
 
@@ -838,6 +927,7 @@ async function runAttemptWithHarness({
           finishReason,
           sessionId: session.sessionId,
           usage: runUsage(),
+          ...(account ? { account: copyAccount(account) } : {}),
         };
       }
     }
@@ -879,6 +969,7 @@ async function runAttemptWithHarness({
             usage: failureUsage,
           })
         : toRunFailure(runError, failureUsage, ownFailure);
+    if (account) withAccount(failure, account);
     // A credential failure that the chain will retry on the next source is
     // reported through onCredentialFallback instead of onError.
     if (!(await runAttempt?.willRetry(failure))) {
@@ -922,6 +1013,14 @@ function withUsage(error: ConcurrencyError, usage: RunUsage): ConcurrencyError {
     });
   }
   return error;
+}
+
+function withAccount(error: Error, account: CredentialAccount): void {
+  Object.defineProperty(error, 'account', {
+    value: copyAccount(account),
+    configurable: true,
+    enumerable: true,
+  });
 }
 
 /**
@@ -1122,6 +1221,10 @@ function mergeEvents(
     onCredentialFallback: both(
       agent.onCredentialFallback,
       run.onCredentialFallback,
+    ),
+    onCredentialSelected: both(
+      agent.onCredentialSelected,
+      run.onCredentialSelected,
     ),
     onConcurrency: both(agent.onConcurrency, run.onConcurrency),
     onModelRequest: both(agent.onModelRequest, run.onModelRequest),
@@ -1869,6 +1972,7 @@ function createPiSettings(
   conversationId?: string,
   events?: AgentEvents,
   onProviderResponse?: CredentialLease['onResponse'],
+  onAnswered?: () => void,
   onSessionStart?: PiHarnessSettings['onSessionStart'],
 ): PiHarnessSettings {
   const { credentials, model, systemPrompt, extensions } = config;
@@ -1896,13 +2000,15 @@ function createPiSettings(
           },
         }
       : {}),
-    ...(events?.onModelRequest
+    ...(events?.onModelRequest || onAnswered
       ? {
           onProviderRequest: (
             event: Parameters<
               NonNullable<PiHarnessSettings['onProviderRequest']>
             >[0],
           ) => {
+            if (event.outcome === 'completed') onAnswered?.();
+            if (!events?.onModelRequest) return;
             const { usage: measured, ...request } = event;
             const usage = measured
               ? {

@@ -108,6 +108,7 @@ export type {
   ConcreteCredentialPlan,
   CredentialStore,
   CredentialPool,
+  CredentialAccount,
   CredentialLease,
   CredentialLeaseRequest,
   ProviderResponseInfo,
@@ -139,4 +140,5 @@ export type {
   RepairEvent,
   FinishEvent,
   CredentialFallbackEvent,
+  CredentialSelectedEvent,
 } from './types.js';

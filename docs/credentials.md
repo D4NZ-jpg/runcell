@@ -303,13 +303,20 @@ ready-made one. To write your own, implement `CredentialPool`:
 
 ```ts
 const pool: CredentialPool = {
-  async acquire({ provider, triedKeys, signal }) {
-    const login = await pickLogin(provider, { except: triedKeys, signal });
+  async acquire({ provider, triedKeys, parent, signal }) {
+    const login = await pickLogin(provider, {
+      prefer: parent?.key,
+      except: triedKeys,
+      signal,
+    });
     return {
       key: login.key,
       store,
+      account: { id: login.id, name: login.email },
       onResponse: ({ status, headers }) => observe(login, status, headers),
-      release: async ({ error }) => ({ retry: isOutOfQuota(error) }),
+      release: async ({ error, answered }) => ({
+        retry: isOutOfQuota(error) && !answered,
+      }),
     };
   },
 };
@@ -317,15 +324,43 @@ const pool: CredentialPool = {
 const agent = createAgent({
   model: 'openai-codex/gpt-6-sol',
   credentials: { type: 'pool', pool },
+  events: {
+    onCredentialSelected: ({ runId, attempt, account, previous }) =>
+      log.info('login selected', { runId, attempt, account, previous }),
+  },
 });
 ```
 
-Runcell calls `release` once for each lease. If it returns `{ retry: true }`,
-runcell acquires another login and starts the run again, unless the run already
-produced text or executed a tool. Each move fires `onCredentialFallback` with
-`from` and `to` set to `'pool'`. When `acquire` rejects with a
-`CredentialError`, a [fallback chain](#fallback-chain) moves on to its next
-source.
+The request describes the run: `attempt` is 1 for the run's first lease and
+one more for each later lease, also when a [chain](#fallback-chain) moves
+the run to another pool; `parentRunId` is the run whose tool started this
+run; `streaming` says whether it runs through `agent.stream`;
+`continuesThread` whether it continues a thread that already has messages.
+`parent` is set for a child run whose parent holds a lease of the same `pool`
+object for the same provider right now: its `key` and the `workload` of its
+lease. A pool that returns the parent's login keeps a subagent on its
+parent's account. When the parent and the child were given different pool
+objects, the pool gets `parentRunId` only and can look the parent's lease up
+by run id itself. Nothing waits on the parent's slot: a run holds no slot
+while its tool runs, so a child shares even a one-slot login limit without
+a deadlock. Runcell always sets these fields; they are optional in the type
+so that code which calls a pool directly keeps compiling.
+
+Runcell calls `release` once for each lease, with `answered` set to whether
+at least one provider request of the attempt completed. If `release` returns
+`{ retry: true }`, runcell acquires another login and starts the run again,
+unless the run already produced text or executed a tool. Each move fires
+`onCredentialFallback` with `from` and `to` set to `'pool'`. When `acquire`
+rejects with a `CredentialError`, a [fallback chain](#fallback-chain) moves
+on to its next source.
+
+A lease can name its `account` (`{ id, name? }`), which must hold no secret:
+`onCredentialSelected` fires for every acquired lease with `runId`,
+`parentRunId`, `provider`, `attempt` and `account`, and after a move, within
+a pool or to the next pool of a chain, also with `previous`, the account
+that served the failed attempt and the `cause` that ended it. The result's `account` and the `account` of a run error that
+carries `usage` name the login that served the final attempt. A pool that
+sets no `account` works as before; the event then reports `undefined`.
 
 A lease can also have `concurrency`, a [limiter](./concurrency.md) for the
 requests that use this login. It applies on top of the agent's own limit.

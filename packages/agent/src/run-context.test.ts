@@ -31,6 +31,7 @@ describe('createRunContext', () => {
     const { context } = root();
     expect(context.rootRunId).toBe(context.runId);
     expect(context.parentRunId).toBeUndefined();
+    expect(context.parent).toBeUndefined();
     expect(context.concurrency).toBeUndefined();
     expect(context.signal).toBeUndefined();
   });
@@ -53,6 +54,7 @@ describe('createRunContext', () => {
       }),
     );
     expect(child.context.parentRunId).toBe(parent.context.runId);
+    expect(child.context.parent).toBe(parent.context);
     expect(child.context.rootRunId).toBe(parent.context.runId);
     expect(child.context.concurrency).toEqual({
       limiter,

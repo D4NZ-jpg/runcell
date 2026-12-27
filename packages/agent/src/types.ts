@@ -10,7 +10,7 @@ import type {
   PiTransport,
   PiEngineEvent,
 } from '@local/harness-pi-raw';
-import type { Credentials } from './credentials.js';
+import type { CredentialAccount, Credentials } from './credentials.js';
 import type { FileInput } from './files.js';
 import type { SandboxOption } from './sandbox.js';
 import type { Sandbox } from './sandbox-handle.js';
@@ -85,6 +85,23 @@ export interface CredentialFallbackEvent {
   cause: unknown;
 }
 
+/**
+ * Fired when a credential pool lends a login to a run: once per lease, so
+ * again when the run moves to another login, within a pool or to the next
+ * pool of a credentials chain. `account` is the lease's account, when the
+ * pool names one. `previous` is set for a move and carries the account
+ * that served the failed attempt and the error that ended it.
+ */
+export interface CredentialSelectedEvent {
+  runId: string;
+  parentRunId: string | undefined;
+  provider: string;
+  /** 1 for the run's first lease, one more for each later lease. */
+  attempt: number;
+  account: CredentialAccount | undefined;
+  previous?: { account: CredentialAccount | undefined; cause: unknown };
+}
+
 /** One provider-runtime call, not an individual HTTP attempt or subscription-quota measurement. */
 export interface ModelRequestEvent {
   requestId: string;
@@ -112,6 +129,7 @@ export interface AgentEvents {
   onFinish?: (info: FinishEvent) => void;
   onError?: (error: unknown) => void;
   onCredentialFallback?: (info: CredentialFallbackEvent) => void;
+  onCredentialSelected?: (event: CredentialSelectedEvent) => void;
   /** Includes turns, repairs, retries, compaction, and any cache warming calls. No prompt content. */
   onModelRequest?: (event: ModelRequestEvent) => void;
   /** Retry/compaction observations; does not change either policy. No prompt or error text. */
@@ -352,6 +370,8 @@ export interface RunResult<TData> {
   sessionId: string;
   /** Token usage and estimated cost for this run. */
   usage: RunUsage;
+  /** The account of the pool login that served the final attempt. */
+  account?: CredentialAccount;
 }
 
 /**

@@ -10,7 +10,8 @@ import type { ExtensionFactory } from '@local/harness-pi-raw';
 import type { ConcurrencyEvent, ConcurrencyLimiter } from './concurrency.js';
 import { createConcurrencyLimiter } from './concurrency-limiter.js';
 import { createAgent } from './create-agent.js';
-import type { CredentialPool } from './credentials.js';
+import type { CredentialLeaseRequest, CredentialPool } from './credentials.js';
+import type { CredentialSelectedEvent } from './types.js';
 import {
   ConcurrencyLeaseLostError,
   ConcurrencyLimiterError,
@@ -620,5 +621,228 @@ describe('concurrency limits (end to end)', { timeout: 30_000 }, () => {
       pi: { extensions: [fakeProvider(() => ({ text: 'plain' }))] },
     });
     expect((await agent.run({ prompt: 'go' })).text).toBe('plain');
+  });
+});
+
+/**
+ * A pool of one-slot logins that keeps a child on its parent's login. Each
+ * login has its own one-slot limiter, so a child that waited for its
+ * parent's slot would deadlock.
+ */
+function loginPool(
+  keys: string[],
+  options: { beforeRetry?: () => Promise<void> } = {},
+) {
+  const requests: CredentialLeaseRequest[] = [];
+  const releases: {
+    key: string;
+    answered: boolean | undefined;
+    failed: boolean;
+  }[] = [];
+  const limits = new Map(keys.map(key => [key, trackedLimiter(1)]));
+  const pool: CredentialPool = {
+    acquire: request => {
+      requests.push(request);
+      const key = [request.parent?.key, ...keys].find(
+        candidate =>
+          candidate !== undefined && !request.triedKeys.includes(candidate),
+      );
+      const limit = key === undefined ? undefined : limits.get(key);
+      if (key === undefined || !limit) {
+        return Promise.reject(new Error('no login left'));
+      }
+      return Promise.resolve({
+        key,
+        store: { withLock: async (_key, fn) => (await fn(undefined)).result },
+        account: { id: `${key}-id`, name: key },
+        concurrency: { limiter: limit.limiter, workload: 'default' },
+        release: async ({ error, answered }) => {
+          releases.push({ key, answered, failed: error !== undefined });
+          if (error === undefined) return undefined;
+          await options.beforeRetry?.();
+          return { retry: true };
+        },
+      });
+    },
+  };
+  const peaks = () =>
+    Object.fromEntries(
+      [...limits].map(([key, limit]) => [key, limit.state.peak]),
+    );
+  return { pool, requests, releases, peaks };
+}
+
+describe('credential pool (end to end)', { timeout: 30_000 }, () => {
+  interface SelectionEvents {
+    onCredentialSelected: (e: CredentialSelectedEvent) => void;
+  }
+  const leaf = (pool: CredentialPool, events?: SelectionEvents) =>
+    createAgent({
+      model: 'fake/model',
+      credentials: { type: 'pool', pool },
+      ...(events ? { events } : {}),
+      pi: { extensions: [fakeProvider(() => ({ text: 'leaf' }))] },
+    });
+  /** An agent whose first request calls `spawn`, then answers. */
+  const spawner = (
+    pool: CredentialPool,
+    spawn: () => Promise<string>,
+    events?: SelectionEvents,
+  ) =>
+    createAgent({
+      model: 'fake/model',
+      credentials: { type: 'pool', pool },
+      ...(events ? { events } : {}),
+      tools: {
+        spawn: {
+          description: 'Start a run.',
+          schema: z.object({}),
+          execute: spawn,
+        },
+      },
+      pi: {
+        extensions: [
+          fakeProvider(({ toolResults }) =>
+            toolResults === 0
+              ? { toolCall: { name: 'spawn', arguments: {} } }
+              : { text: 'done' },
+          ),
+        ],
+      },
+    });
+
+  it("keeps a child on its parent's one-slot login without deadlock", async () => {
+    const { pool, requests, releases, peaks } = loginPool(['a', 'b']);
+    const selected: CredentialSelectedEvent[] = [];
+    const events = {
+      onCredentialSelected: (e: CredentialSelectedEvent) => selected.push(e),
+    };
+    const child = leaf(pool, events);
+    const parent = spawner(
+      pool,
+      async () => (await child.run({ prompt: 'child' })).text,
+      events,
+    );
+
+    const result = await parent.run({ prompt: 'go' });
+
+    expect(result.text).toBe('done');
+    expect(result.account).toEqual({ id: 'a-id', name: 'a' });
+    expect(requests.map(r => [r.attempt, r.parentRunId, r.parent])).toEqual([
+      [1, undefined, undefined],
+      [1, requests[0]?.runId, { key: 'a', workload: 'default' }],
+    ]);
+    expect(peaks()).toEqual({ a: 1, b: 0 });
+    expect(releases).toEqual([
+      { key: 'a', answered: true, failed: false },
+      { key: 'a', answered: true, failed: false },
+    ]);
+    const [parentRun, childRun] = selected;
+    expect(selected).toHaveLength(2);
+    expect(parentRun).toEqual({
+      runId: requests[0]?.runId,
+      parentRunId: undefined,
+      provider: 'fake',
+      attempt: 1,
+      account: { id: 'a-id', name: 'a' },
+    });
+    expect(childRun).toEqual({
+      runId: requests[1]?.runId,
+      parentRunId: requests[0]?.runId,
+      provider: 'fake',
+      attempt: 1,
+      account: { id: 'a-id', name: 'a' },
+    });
+  });
+
+  it('keeps parallel children and their children on the login', async () => {
+    const { pool, requests, peaks } = loginPool(['a', 'b']);
+    const selected: CredentialSelectedEvent[] = [];
+    const events = {
+      onCredentialSelected: (e: CredentialSelectedEvent) => selected.push(e),
+    };
+    const grandchild = leaf(pool, events);
+    const child = spawner(
+      pool,
+      async () => (await grandchild.run({ prompt: 'leaf' })).text,
+      events,
+    );
+    const parent = spawner(
+      pool,
+      async () => {
+        const results = await Promise.all(
+          [1, 2].map(() => child.run({ prompt: 'child' })),
+        );
+        return results.map(r => r.text).join(',');
+      },
+      events,
+    );
+
+    const result = await parent.run({ prompt: 'go' });
+
+    expect(result.text).toBe('done');
+    expect(requests).toHaveLength(5);
+    expect(requests.slice(1).map(r => r.parent)).toEqual(
+      Array.from({ length: 4 }, () => ({ key: 'a', workload: 'default' })),
+    );
+    const [root, ...rest] = selected;
+    expect(root?.parentRunId).toBeUndefined();
+    const children = rest.filter(e => e.parentRunId === root?.runId);
+    expect(children).toHaveLength(2);
+    const childIds = new Set(children.map(e => e.runId));
+    expect(rest.filter(e => childIds.has(e.parentRunId ?? ''))).toHaveLength(2);
+    expect(peaks()).toEqual({ a: 1, b: 0 });
+  });
+
+  it('stops naming the parent once the parent released its login', async () => {
+    let parentDone: () => void = () => undefined;
+    const parentFinished = new Promise<void>(resolve => {
+      parentDone = resolve;
+    });
+    const { pool, requests, releases } = loginPool(['a', 'b'], {
+      beforeRetry: () => parentFinished,
+    });
+    const childProbe: ProviderProbe = { calls: 0 };
+    const child = createAgent({
+      model: 'fake/model',
+      credentials: { type: 'pool', pool },
+      pi: {
+        extensions: [
+          fakeProvider(
+            ({ index }) =>
+              index === 0 ? { error: 'usage limit' } : { text: 'late' },
+            childProbe,
+          ),
+        ],
+      },
+    });
+    let childRun: Promise<{ text: string }> | undefined;
+    const parent = spawner(pool, () => {
+      // The tool returns at once; the child outlives the parent's turn.
+      childRun = child.run({ prompt: 'child' });
+      return Promise.resolve('started');
+    });
+
+    const result = await parent.run({ prompt: 'go' });
+    parentDone();
+    if (!childRun) throw new Error('child did not start');
+    const late = await childRun;
+
+    expect(result.text).toBe('done');
+    expect(late.text).toBe('late');
+    expect(requests.map(r => [r.attempt, r.parent])).toEqual([
+      [1, undefined],
+      [1, { key: 'a', workload: 'default' }],
+      [2, undefined],
+    ]);
+    // The parent's answer and the child's failure finish in either order.
+    expect(releases.slice(0, 2)).toEqual(
+      expect.arrayContaining([
+        { key: 'a', answered: true, failed: false },
+        { key: 'a', answered: false, failed: true },
+      ]),
+    );
+    expect(releases[2]).toEqual({ key: 'b', answered: true, failed: false });
+    expect(childProbe.calls).toBe(2);
   });
 });
