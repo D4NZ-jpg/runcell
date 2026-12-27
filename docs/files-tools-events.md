@@ -61,7 +61,8 @@ const agent = createAgent({
 - `schema` accepts any [Standard Schema](https://standardschema.dev)
   validator. Runcell validates the input before `execute` runs, and the schema
   sets the input type.
-- Runcell serializes the return value back to the model.
+- Runcell serializes the return value back to the model. A tool that throws
+  reaches the model as a failed call whose text is the error message.
 - Reserved names (used by the runtime): `read`, `write`, `edit`, `bash`,
   `grep`, `glob`, `ls`, `submitResult`, `fileChange`, `readPdfPages`.
   Registering one throws

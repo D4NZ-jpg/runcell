@@ -462,8 +462,13 @@ export interface CreatePiSessionInput {
   readonly abortSignal?: AbortSignal;
 }
 
+interface HostToolResult {
+  readonly output: unknown;
+  readonly isError: boolean;
+}
+
 interface PendingToolResult {
-  resolve: (value: unknown) => void;
+  resolve: (value: HostToolResult) => void;
 }
 
 interface PendingToolApproval {
@@ -922,7 +927,7 @@ export async function createPiSession(
 
   function settlePendingToolResults(reason: string): void {
     for (const pending of pendingToolResults.values()) {
-      pending.resolve({ error: reason });
+      pending.resolve({ output: { error: reason }, isError: true });
     }
     pendingToolResults.clear();
   }
@@ -978,7 +983,7 @@ export async function createPiSession(
          * the original object.
          */
         translatorState?.hostToolResults.set(args.toolCallId, args.output);
-        pending.resolve(args.output);
+        pending.resolve({ output: args.output, isError: args.isError === true });
       },
       async submitToolApproval(args) {
         const pending = pendingToolApprovals.get(args.approvalId);
@@ -1837,20 +1842,26 @@ function buildUserToolDefinition(
     description: spec.description ?? `User-registered tool ${spec.name}`,
     parameters: toolSpecToTypeBoxParameters(schema),
     async execute(toolCallId) {
-      return new Promise<unknown>(resolve => {
+      return new Promise<HostToolResult>(resolve => {
         pending.set(toolCallId, { resolve });
-      }).then(output =>
-        /*
-         * `toolContent(...)` envelopes are the explicit opt-in for
-         * multi-part (image-capable) results: map them to Pi's native
-         * content shape so the model receives real image blocks. Every
-         * other output keeps the legacy path — stringified into a single
-         * text part.
-         */
-        isToolContent(output)
-          ? toPiToolResultContent(output)
-          : asPiToolResult(serializeToolOutput(output)),
-      );
+      }).then(toPiUserToolResult);
     },
   });
+}
+
+/*
+ * `toolContent(...)` envelopes are the explicit opt-in for multi-part
+ * (image-capable) results: map them to Pi's native content shape so the model
+ * receives real image blocks. Every other output keeps the legacy path —
+ * stringified into a single text part. A failed host tool keeps its content
+ * but is flagged so Pi reports it to the model as an error.
+ */
+function toPiUserToolResult({
+  output,
+  isError,
+}: HostToolResult): AgentToolResult<unknown> {
+  const result = isToolContent(output)
+    ? toPiToolResultContent(output)
+    : asPiToolResult(serializeToolOutput(output));
+  return isError ? { ...result, isError: true } : result;
 }
