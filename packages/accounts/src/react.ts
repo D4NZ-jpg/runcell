@@ -124,12 +124,16 @@ export type ConnectState =
 
 export interface UseConnectAccountOptions {
   endpoint: string;
+  /** Called once the account is connected. An error it throws rejects `start`. */
   onConnected?: (account: Account) => void;
 }
 
 export interface UseConnectAccountResult {
   state: ConnectState;
-  /** Get a code and wait for the approval. Replaces a login in progress. */
+  /**
+   * Get a code and wait for the approval. Replaces a login in progress.
+   * Rejects only when `onConnected` throws; a failed login is in `state`.
+   */
   start: (target: LoginTarget) => Promise<void>;
   /** Stop waiting and go back to `idle`. */
   cancel: () => void;
@@ -156,6 +160,7 @@ export function useConnectAccount({
         if (!signal.aborted) setState(next);
       };
       update({ step: 'starting' });
+      let outcome: Exclude<LoginProgress, { status: 'waiting' }>;
       try {
         const login = await send<DeviceLogin>(
           endpoint,
@@ -164,15 +169,17 @@ export function useConnectAccount({
         );
         const { userCode, verificationUrl, expiresAt } = login;
         update({ step: 'waiting', userCode, verificationUrl, expiresAt });
-        const outcome = await waitForLogin(endpoint, login, signal);
-        if (outcome.status === 'failed') {
-          update({ step: 'failed', reason: outcome.reason });
-        } else if (!signal.aborted) {
-          update({ step: 'connected', account: outcome.account });
-          listener.current?.(outcome.account);
-        }
+        outcome = await waitForLogin(endpoint, login, signal);
       } catch {
         update({ step: 'failed', reason: 'unknown' });
+        return;
+      }
+      if (outcome.status === 'failed') {
+        update({ step: 'failed', reason: outcome.reason });
+      } else if (!signal.aborted) {
+        update({ step: 'connected', account: outcome.account });
+        // Outside the catch: a failing listener is not a failed login.
+        listener.current?.(outcome.account);
       }
     },
     [endpoint],
