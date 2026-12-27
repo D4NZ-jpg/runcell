@@ -673,7 +673,12 @@ export function createAccounts<W extends string = string>(
         nextPollAt: 0,
       },
     }));
-    return { loginId, ...login, expiresAt: expiresAt.toISOString() };
+    return {
+      loginId,
+      ...login,
+      expiresAt: expiresAt.toISOString(),
+      expiresInMs: expiresAt.getTime() - Date.now(),
+    };
   };
 
   const pollLogin: Accounts['pollLogin'] = async (loginId, { actor }) => {

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountsPanel } from '../components/AccountsPanel.js';
 import { AccountsTile } from '../components/AccountsTile.js';
 import { ConnectAccountDialog } from '../components/ConnectAccountDialog.js';
-import type { AccountsAction } from './protocol.js';
+import type { AccountsAction, DeviceLogin } from './protocol.js';
 import { useAccounts, useConnectAccount } from './react.js';
 import { setup } from './testing.fixture.js';
 
@@ -245,6 +245,28 @@ describe('AccountsPanel', () => {
     expect(
       container.querySelector('[role=meter] .rc-pace')?.getAttribute('title'),
     ).toBe('Even pace: 40% would be left now');
+  });
+
+  it('waits for the approval when the browser clock is ahead', async () => {
+    onAction = async (action, respond) => {
+      const response = await respond();
+      if (action !== 'start_login') return response;
+      const login = (await response.json()) as DeviceLogin;
+      // By the server's clock, the code is still fresh.
+      return Response.json({
+        ...login,
+        expiresAt: new Date(Date.now() - 1000).toISOString(),
+      });
+    };
+    const { fake } = await render();
+    await until(() => text().includes('No accounts yet'));
+    await click('Add account');
+    await click('Get code');
+    await until(() => text().includes('CODE'));
+
+    fake.approve('a');
+    await until(() => /is connected|expired/.test(text()));
+    expect(text()).toContain('is connected');
   });
 
   it('keeps the accounts of the new endpoint after an action on the old one', async () => {

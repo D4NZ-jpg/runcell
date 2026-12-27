@@ -195,11 +195,15 @@ export function useConnectAccount({
 
 async function waitForLogin(
   endpoint: string,
-  { loginId, expiresAt, pollIntervalMs }: DeviceLogin,
+  { loginId, expiresAt, expiresInMs, pollIntervalMs }: DeviceLogin,
   signal: AbortSignal,
 ): Promise<Exclude<LoginProgress, { status: 'waiting' }>> {
+  // The server decides when the code expires. The monotonic clock only
+  // bounds the polling while the server cannot be reached.
+  const deadline =
+    performance.now() + (expiresInMs ?? Date.parse(expiresAt) - Date.now());
   let delayMs = pollIntervalMs;
-  while (Date.now() < Date.parse(expiresAt)) {
+  while (performance.now() < deadline) {
     await sleep(delayMs, signal);
     try {
       const progress = await send<LoginProgress>(
