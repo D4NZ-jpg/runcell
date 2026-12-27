@@ -20,10 +20,17 @@ type PiUsage = PiAssistantMessage['usage'];
 type PiResultMethod = 'classify' | 'generateImages';
 type PiRequestResult = Awaited<ReturnType<ModelRuntime[PiResultMethod]>>;
 type PiRequestModel = Pick<PiModel, 'api' | 'provider' | 'id'>;
+type PiResultRequestOptions = {
+  signal?: AbortSignal;
+  onResponse?: (
+    response: PiProviderResponse,
+    model: PiRequestModel,
+  ) => void | Promise<void>;
+};
 type PiResultRequest = (
   model: PiRequestModel,
   context: unknown,
-  options?: { signal?: AbortSignal },
+  options?: PiResultRequestOptions,
 ) => Promise<PiRequestResult>;
 
 /** How a gated provider request ended. */
@@ -145,13 +152,16 @@ function installMethod(
 /**
  * Pi hands its transport setting and its response callback only to the
  * agent's own turns; compaction and branch-summary requests call the runtime
- * without them. Fill both in on every `streamSimple` and `stream` call of
- * the session's runtime (and with them `completeSimple` and `complete`), so
- * every request of the session uses the transport and reports its response
- * once. A per-request `onResponse` still runs, after the session's.
- * `getDefaults` is read per request, so a parked session can be handed a
- * new run's observer. Virtual models pass through like in the gate: their
- * routed physical call gets the defaults.
+ * without them, and `classify` and `generateImages`, which extensions reach
+ * through `ctx.modelRegistry`, have no transport. Fill the transport in on
+ * every `streamSimple` and `stream` call of the session's runtime (and with
+ * them `completeSimple` and `complete`), and the response callback on those
+ * and on `classify` and `generateImages`, so every request of the session
+ * uses the transport and reports its response once. A per-request
+ * `onResponse` still runs, after the session's. `getDefaults` is read per
+ * request, so a parked session can be handed a new run's observer. Virtual
+ * models pass through like in the gate: their routed physical call gets the
+ * defaults.
  */
 export function installProviderRequestDefaults(
   runtime: ModelRuntime,
@@ -169,27 +179,53 @@ export function installProviderRequestDefaults(
       );
     installMethod(runtime, method, withDefaults);
   }
+  for (const method of ['classify', 'generateImages'] as const) {
+    const inner = boundMethod<PiResultRequest>(runtime, method);
+    const withDefaults: PiResultRequest = (model, context, options) =>
+      inner(
+        model,
+        context,
+        withResponseObserver(options, getDefaults().onResponse),
+      );
+    installMethod(runtime, method, withDefaults);
+  }
 }
 
 function requestOptionsWithDefaults(
   options: PiRequestOptions | undefined,
   { transport, onResponse }: PiProviderRequestDefaults,
 ): PiRequestOptions | undefined {
-  if (!transport && !onResponse) {
+  if (!transport) {
+    return withResponseObserver(options, onResponse);
+  }
+  return { ...withResponseObserver(options, onResponse), transport };
+}
+
+/**
+ * Report each response to the session before any per-request callback. The
+ * model argument's type differs by method, so it is passed through as is.
+ */
+function withResponseObserver<
+  Options extends {
+    onResponse?: (
+      response: PiProviderResponse,
+      model: never,
+    ) => void | Promise<void>;
+  },
+>(
+  options: Options | undefined,
+  onResponse: PiProviderRequestDefaults['onResponse'],
+): Options | undefined {
+  if (!onResponse) {
     return options;
   }
   return {
     ...options,
-    ...(transport ? { transport } : {}),
-    ...(onResponse
-      ? {
-          onResponse: (response: PiProviderResponse, model: PiModel) => {
-            emitObservation(onResponse, response);
-            return options?.onResponse?.(response, model);
-          },
-        }
-      : {}),
-  };
+    onResponse: (response: PiProviderResponse, model: never) => {
+      emitObservation(onResponse, response);
+      return options?.onResponse?.(response, model);
+    },
+  } as Options;
 }
 
 /**
