@@ -2217,6 +2217,121 @@ describe('defaultRuntime', () => {
     );
   });
 
+  it('shares one locked read between concurrent shared credential reads and drops it on every write', async () => {
+    let blob: AuthBlob = {
+      anthropic: { type: 'api_key', key: 'v1' },
+      openai: { type: 'api_key', key: 'o1' },
+    };
+    // Every withLock call waits for the test to release it, in call order.
+    const waiting: (() => void)[] = [];
+    let failNextLock = false;
+    const store: CredentialStore = {
+      async withLock(_key, fn) {
+        if (failNextLock) {
+          failNextLock = false;
+          throw new Error('store down');
+        }
+        await new Promise<void>(resolve => waiting.push(resolve));
+        const { result, next } = await fn(blob);
+        if (next !== undefined) {
+          blob = next;
+        }
+        return result;
+      },
+    };
+    const release = () => waiting.shift()?.();
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [];
+      },
+    ]);
+    const runtime = await loadRuntime();
+
+    await runtime.run(
+      createRuntimeInput(z.object({ ok: z.boolean() }), {
+        config: { credentials: { mode: 'shared', key: 'tenant-a', store } },
+      }),
+    );
+
+    const piCredentials = (
+      state.piSettings[0] as {
+        piCredentials?: {
+          read(providerId: string): Promise<unknown>;
+          list(): Promise<readonly unknown[]>;
+          modify(
+            providerId: string,
+            fn: (current: unknown) => Promise<unknown>,
+          ): Promise<unknown>;
+          delete(providerId: string): Promise<void>;
+        };
+      }
+    ).piCredentials;
+    if (!piCredentials) {
+      throw new Error('expected piCredentials in the Pi settings');
+    }
+
+    // Concurrent reads and lists take the lock once.
+    const reads = Promise.all([
+      piCredentials.read('anthropic'),
+      piCredentials.read('openai'),
+      piCredentials.list(),
+      piCredentials.read('anthropic'),
+    ]);
+    expect(waiting).toHaveLength(1);
+    release();
+    await expect(reads).resolves.toEqual([
+      { type: 'api_key', key: 'v1' },
+      { type: 'api_key', key: 'o1' },
+      [
+        { providerId: 'anthropic', type: 'api_key' },
+        { providerId: 'openai', type: 'api_key' },
+      ],
+      { type: 'api_key', key: 'v1' },
+    ]);
+
+    // A read that starts after a write began does not share the earlier read.
+    const rotated = { type: 'api_key' as const, key: 'v2' };
+    const before = piCredentials.read('anthropic');
+    const write = piCredentials.modify('anthropic', () =>
+      Promise.resolve(rotated),
+    );
+    const during = piCredentials.read('anthropic');
+    expect(waiting).toHaveLength(3);
+    release();
+    await expect(before).resolves.toEqual({ type: 'api_key', key: 'v1' });
+    release();
+    await expect(write).resolves.toEqual(rotated);
+    release();
+    await expect(during).resolves.toEqual(rotated);
+
+    // A read that starts after the write finished takes a fresh lock.
+    const after = piCredentials.read('anthropic');
+    expect(waiting).toHaveLength(1);
+    release();
+    await expect(after).resolves.toEqual(rotated);
+
+    // A rejected read is not kept for the next reader.
+    failNextLock = true;
+    await expect(piCredentials.read('anthropic')).rejects.toThrow('store down');
+    const retried = piCredentials.read('anthropic');
+    expect(waiting).toHaveLength(1);
+    release();
+    await expect(retried).resolves.toEqual(rotated);
+
+    // A delete drops the shared read as well.
+    const cached = piCredentials.read('anthropic');
+    const removal = piCredentials.delete('anthropic');
+    const afterDelete = piCredentials.read('anthropic');
+    expect(waiting).toHaveLength(3);
+    release();
+    await expect(cached).resolves.toEqual(rotated);
+    release();
+    await removal;
+    release();
+    await expect(afterDelete).resolves.toBeUndefined();
+  });
+
   it('forwards visible stream events and collects changed files', async () => {
     const outputBytes = new Uint8Array([4, 5, 6]);
     const textEvents: string[] = [];
