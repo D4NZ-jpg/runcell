@@ -96,17 +96,21 @@ function decodeDataUrl(
   bytes: Uint8Array;
   mediaType?: string;
 } {
-  const match = /^data:([^;,]*)?(;base64)?,(.*)$/s.exec(url);
-  if (!match) {
+  const comma = url.indexOf(',');
+  if (!url.startsWith('data:') || comma === -1) {
     throw new InvalidOptionError(
       'file parts in "messages" must use a data URL. Fetch remote URLs in ' +
         'your application and inline the bytes.',
     );
   }
-  const [, mediaType, base64, data] = match;
+  const metadata = url.slice(5, comma).split(';');
+  const mediaType = metadata[0];
+  const base64 =
+    metadata.length > 1 && metadata.at(-1)?.toLowerCase() === 'base64';
+  const data = url.slice(comma + 1);
   const bytes = base64
-    ? Uint8Array.from(Buffer.from(data ?? '', 'base64'))
-    : new TextEncoder().encode(decodeURIComponent(data ?? ''));
+    ? Uint8Array.from(Buffer.from(data, 'base64'))
+    : new TextEncoder().encode(decodeURIComponent(data));
   if (bytes.byteLength > maxBytes) {
     throw new InvalidOptionError(
       `file parts in "messages" are limited to ${maxBytes} bytes each. ` +

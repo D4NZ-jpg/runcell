@@ -375,6 +375,38 @@ describe('uiChatMessagesToRunInput', () => {
     ]);
   });
 
+  it.each([
+    'data:text/plain;charset=utf-8,hello%20world',
+    'data:text/plain;charset=utf-8;base64,aGVsbG8gd29ybGQ=',
+    'data:text/plain;base64=value,hello%20world',
+    'data:text/plain;name=base64,hello%20world',
+  ])('accepts media type parameters in %s and replays attachments', url => {
+    const messages: UIChatMessage[] = [
+      { role: 'user', parts: [{ type: 'file', url }] },
+      { role: 'assistant', content: 'received' },
+      { role: 'user', content: 'summarize it' },
+    ];
+    const expected = {
+      path: 'attachments/attachment-1.txt',
+      mediaType: 'text/plain',
+      bytes: new TextEncoder().encode('hello world'),
+    };
+    expect(uiChatMessageAttachments(messages)).toEqual([expected]);
+    const { files, prompt } = uiChatMessagesToRunInput(messages);
+    expect(files).toEqual([expected]);
+    expect(prompt).toContain('[attached: attachments/attachment-1.txt]');
+  });
+
+  it('preserves commas in a parameterized data URL payload', () => {
+    const { files } = uiChatMessagesToRunInput([
+      {
+        role: 'user',
+        parts: [{ type: 'file', url: 'data:text/plain;charset=utf-8,a,b' }],
+      },
+    ]);
+    expect(files[0]?.bytes).toEqual(new TextEncoder().encode('a,b'));
+  });
+
   it('decodes non-base64 data URLs', () => {
     const { files } = uiChatMessagesToRunInput([
       {
