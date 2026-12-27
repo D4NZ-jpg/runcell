@@ -5,6 +5,7 @@ import type {
   ConcurrencyLimiter,
   ConcurrencyRequest,
 } from './concurrency.js';
+import { createConcurrencyLimiter } from './concurrency-limiter.js';
 import {
   combineRunConcurrency,
   createRunConcurrency,
@@ -28,6 +29,7 @@ const lease = (id = 'lease-1', ttlMs = 10_000): ConcurrencyLease => ({
 function setup(
   overridesLimiter: Partial<ConcurrencyLimiter>,
   overrides: Partial<RunContext> = {},
+  observe: (event: ConcurrencyEvent) => void = () => undefined,
 ) {
   const events: ConcurrencyEvent[] = [];
   const limiter: ConcurrencyLimiter = {
@@ -47,7 +49,10 @@ function setup(
       ...overrides,
       concurrency: { limiter, workload: undefined, metadata: { tenant: 't' } },
     },
-    event => events.push(event),
+    event => {
+      events.push(event);
+      observe(event);
+    },
   );
   return { run: concurrency, events, limiter };
 }
@@ -149,6 +154,40 @@ describe('createRunConcurrency', () => {
     expect(types(events)).toEqual(['wait-started', 'timed-out']);
   });
 
+  it('does not grant after a slow wait-started observer spent the budget', async () => {
+    vi.useFakeTimers();
+    const acquire = vi.fn(() => Promise.resolve(lease()));
+    const release = vi.fn(() => Promise.resolve());
+    const { run, events } = setup(
+      { acquire, release },
+      { deadline: Date.now() + 50 },
+      event => {
+        if (event.type === 'wait-started') vi.setSystemTime(Date.now() + 100);
+      },
+    );
+    await expect(admit(run)).rejects.toBeInstanceOf(ConcurrencyTimeoutError);
+    expect(types(events)).toEqual(['wait-started', 'timed-out']);
+    expect(release).toHaveBeenCalledTimes(acquire.mock.calls.length);
+  });
+
+  it('returns a grant that lands after the deadline', async () => {
+    vi.useFakeTimers();
+    const release = vi.fn(() => Promise.resolve());
+    const { run, events } = setup(
+      {
+        acquire: () => {
+          vi.setSystemTime(Date.now() + 100);
+          return Promise.resolve(lease('late'));
+        },
+        release,
+      },
+      { deadline: Date.now() + 50 },
+    );
+    await expect(admit(run)).rejects.toBeInstanceOf(ConcurrencyTimeoutError);
+    expect(release).toHaveBeenCalledWith(lease('late'));
+    expect(types(events)).toEqual(['wait-started', 'timed-out']);
+  });
+
   it('times out at once when the run budget is already spent', async () => {
     const acquire = vi.fn();
     const { run } = setup({ acquire }, { deadline: Date.now() - 1 });
@@ -242,6 +281,42 @@ describe('createRunConcurrency', () => {
     const count = renew.mock.calls.length;
     await vi.advanceTimersByTimeAsync(500);
     expect(renew.mock.calls.length).toBe(count);
+  });
+
+  it('starts the lease clock before the acquired observer runs', async () => {
+    vi.useFakeTimers();
+    const limiter = createConcurrencyLimiter({
+      maxConcurrent: 1,
+      leaseTtlMs: 100,
+    });
+    const first = setup(limiter, {}, event => {
+      if (event.type === 'acquired') vi.advanceTimersByTime(110);
+    });
+    const permit = await admit(first.run);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(permit.signal.aborted).toBe(true);
+    expect(first.run.failure()).toBeInstanceOf(ConcurrencyLeaseLostError);
+  });
+
+  it('renews before its own expiry estimate when renewals are slow', async () => {
+    vi.useFakeTimers();
+    const renewed = (): ConcurrencyLease => ({
+      ...lease('l', 100),
+      renewAfterMs: 80,
+    });
+    const { run, events } = setup({
+      acquire: () => Promise.resolve(renewed()),
+      renew: () =>
+        new Promise(resolve => {
+          setTimeout(() => {
+            resolve(renewed());
+          }, 30);
+        }),
+    });
+    const permit = await admit(run);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(permit.signal.aborted).toBe(false);
+    expect(types(events)).not.toContain('lease-lost');
   });
 
   it('treats a lease the backend no longer holds as lost', async () => {

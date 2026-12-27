@@ -140,13 +140,15 @@ export function createRunConcurrency(
       ...cancelSignals,
       deadlineController.signal,
     ]);
+    // Against the clock now, not `startedAt`: the observer may have been slow.
+    const budgetSpent = () => deadline !== undefined && Date.now() >= deadline;
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (deadline !== undefined) {
       timer = setTimeout(
         () => {
           deadlineController.abort(timeoutError());
         },
-        Math.max(0, deadline - startedAt),
+        Math.max(0, deadline - Date.now()),
       );
     }
 
@@ -203,12 +205,12 @@ export function createRunConcurrency(
 
     let lease: ConcurrencyLease;
     try {
-      if (deadline !== undefined && deadline <= startedAt) {
-        throw timeoutError();
-      }
       lease = await abandonOnAbort(
-        Promise.resolve().then(() =>
-          limiter.acquire({
+        Promise.resolve().then(() => {
+          if (budgetSpent()) {
+            throw timeoutError();
+          }
+          return limiter.acquire({
             workload,
             runId: context.runId,
             requestId,
@@ -216,12 +218,10 @@ export function createRunConcurrency(
             parentRunId: context.parentRunId,
             metadata,
             timeoutMs:
-              deadline !== undefined
-                ? Math.max(0, deadline - startedAt)
-                : undefined,
+              deadline !== undefined ? deadline - Date.now() : undefined,
             signal: acquireSignal,
-          }),
-        ),
+          });
+        }),
         acquireSignal,
         // A grant that lands after we stopped waiting is returned at once.
         late => void releaseQuietly(late, requestId),
@@ -233,9 +233,11 @@ export function createRunConcurrency(
     }
 
     // Granted concurrently with cancellation or the deadline: give it back.
-    if (acquireSignal.aborted) {
+    if (acquireSignal.aborted || budgetSpent()) {
       await releaseQuietly(lease, requestId);
-      throw classify(acquireSignal.reason);
+      throw classify(
+        acquireSignal.aborted ? acquireSignal.reason : timeoutError(),
+      );
     }
     if (!isValidLease(lease)) {
       const candidate: unknown = lease;
@@ -250,12 +252,13 @@ export function createRunConcurrency(
       );
     }
 
+    const permit = createPermit(lease, requestId);
     emit(requestId, {
       type: 'acquired',
       leaseId: lease.id,
       waitMs: Date.now() - startedAt,
     });
-    return createPermit(lease, requestId);
+    return permit;
   };
 
   const createPermit = (
@@ -273,8 +276,14 @@ export function createRunConcurrency(
     // A call, not a property read, so narrowing survives no await.
     const released = () => state.releasing !== undefined;
 
+    // Never later than halfway to the local expiry, whatever the backend
+    // suggests, so a slow renewal still completes before the estimate.
     const scheduleRenew = (delay: number) => {
-      renewTimer = setTimeout(() => void renew(), Math.max(0, delay));
+      const left = localExpiry - performance.now();
+      renewTimer = setTimeout(
+        () => void renew(),
+        Math.max(0, Math.min(delay, left / 2)),
+      );
     };
 
     const lose = () => {
@@ -337,7 +346,7 @@ export function createRunConcurrency(
           lose();
           return;
         }
-        scheduleRenew(Math.min(RENEW_RETRY_MAX_MS, left / 2));
+        scheduleRenew(RENEW_RETRY_MAX_MS);
       } finally {
         clearTimeout(timeout);
       }
