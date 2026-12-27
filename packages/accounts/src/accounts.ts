@@ -452,6 +452,7 @@ export function createAccounts<W extends string = string>(
     const lease: CredentialLease = {
       key,
       store: observed,
+      account: { id: row.id, name: row.name },
       ...(limit
         ? {
             concurrency: {

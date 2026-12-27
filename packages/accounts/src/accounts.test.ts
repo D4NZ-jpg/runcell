@@ -661,6 +661,13 @@ describe('credentials', () => {
     await expect(lease.release({})).resolves.toBeUndefined();
   });
 
+  it('names the account of the lease, and nothing else of it', async () => {
+    const { accounts, add } = setup();
+    const { id } = await add('a');
+    const lease = await poolOf(accounts).acquire(request());
+    expect(lease.account).toEqual({ id, name: 'a' });
+  });
+
   it('spreads runs over the accounts', async () => {
     const { accounts, add } = setup();
     await add('a');
