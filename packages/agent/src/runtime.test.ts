@@ -1507,12 +1507,33 @@ describe('defaultRuntime', () => {
     });
   });
 
-  it('appends credential guidance to provider auth failures', async () => {
+  it.each([
+    'No API key for provider: anthropic',
+    'No API key found for "anthropic"',
+    // Pi's preflight wording: provider id, period, login help.
+    'No API key found for anthropic.\n\nTo log in, run /login.',
+  ])('appends credential guidance to %j', async original => {
+    installRuntimeMocks([
+      () => [{ type: 'error', error: new Error(original) }],
+    ]);
+    const runtime = await loadRuntime();
+
+    const failure = await runtime
+      .run(createRuntimeInput(z.object({ ok: z.boolean() })))
+      .catch((error: unknown) => error);
+
+    const message = (failure as Error).message;
+    expect(message).toContain(original);
+    expect(message).toContain('ANTHROPIC_API_KEY');
+    expect(message).toContain('runcell.run/credentials');
+  });
+
+  it('does not invent a provider for a missing key on an unknown model', async () => {
     installRuntimeMocks([
       () => [
         {
           type: 'error',
-          error: new Error('No API key for provider: anthropic'),
+          error: new Error('No API key found for the selected model.'),
         },
       ],
     ]);
@@ -1522,10 +1543,9 @@ describe('defaultRuntime', () => {
       .run(createRuntimeInput(z.object({ ok: z.boolean() })))
       .catch((error: unknown) => error);
 
-    const message = (failure as Error).message;
-    expect(message).toContain('No API key for provider: anthropic');
-    expect(message).toContain('ANTHROPIC_API_KEY');
-    expect(message).toContain('runcell.run/credentials');
+    expect((failure as Error).message).toBe(
+      'No API key found for the selected model.',
+    );
   });
 
   it('maps shared credentials to a pi-ai credential store', async () => {
