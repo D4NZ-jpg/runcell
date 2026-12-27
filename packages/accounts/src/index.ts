@@ -15,7 +15,7 @@ export { accountsSql } from './database.js';
 export type { AccountsEvent } from './events.js';
 export type { AccountsHandlerOptions } from './handler.js';
 export type { AccountLimits } from './limits.js';
-export type { SubagentPolicy } from './policy.js';
+export type { FailoverPolicy, SubagentPolicy } from './policy.js';
 export {
   LoginRejectedError,
   type AccountFailure,

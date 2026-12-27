@@ -71,6 +71,7 @@ Each run uses one account. By default, accounts with more quota left and fewer
 runs get more of them. See [Choose the account](#choose-the-account) for other
 ways. If the account is out of quota or its login is refused, the run moves to
 another account, unless it already produced text or executed a tool. See
+[Move to another account](#move-to-another-account) to allow fewer moves, and
 [Know the account of a run](#know-the-account-of-a-run) to record which
 account served a run.
 
@@ -178,6 +179,49 @@ same account is the point. That cannot deadlock, because a run holds no slot
 while its tool runs, so with `maxConcurrent: 1` the parent's slot is free for
 the child's requests. The parent and the child must use the same `accounts`
 object; the `credentials()` calls can differ.
+
+## Move to another account
+
+When an account runs out of quota or its login is refused, the package takes
+the account out and the run moves to another one, as long as it has not
+produced text or executed a tool. `failover` allows fewer moves:
+
+```ts
+const accounts = createAccounts({
+  pool,
+  encryptionKey,
+  failover: {
+    maxAttempts: 2,
+    allowStreaming: false,
+    allowThreadContinuation: false,
+    allowSubagents: false,
+  },
+});
+```
+
+A run then tries at most two accounts of this pool, and a run that streams,
+continues a thread, or was started by a tool gets no other account from it:
+when that account fails, so does the run.
+
+| Option                    | Default                       | Meaning                                                                         |
+| ------------------------- | ----------------------------- | ------------------------------------------------------------------------------- |
+| `maxAttempts`             | no limit                      | Accounts a run tries at most.                                                   |
+| `on`                      | `['login_lost', 'exhausted']` | The failures the run moves on. A run whose account is only paused always moves. |
+| `allowStreaming`          | `true`                        | Whether a run of `agent.stream` moves.                                          |
+| `allowThreadContinuation` | `true`                        | Whether a run that continues a thread with messages moves.                      |
+| `allowSubagents`          | `true`                        | Whether a run that a tool started moves.                                        |
+| `requireNoAnswer`         | `false`                       | Move only when no provider request of the attempt completed.                    |
+
+The account's state changes all the same: a move that the policy forbids still
+marks the account `exhausted` or `login_lost` and sends the event. The policy
+also applies when this process cannot decrypt the login. The defaults keep the
+behavior of earlier versions.
+
+The policy decides only whether this pool lends another account. A
+[credentials chain](https://runcell.run/credentials#fallback-chain) still moves the run to
+its next source after a credential error, such as a refused login, and
+`maxAttempts` counts the leases of every pool of the chain. When a run must
+not change its login at all, give the agent `accounts.credentials()` alone.
 
 ## Know the account of a run
 
@@ -363,6 +407,7 @@ with a class, set `color-scheme` there too. Copied files do not change when you 
 | `strategy`               | `balanced`            | How a run [gets its account](#choose-the-account).               |
 | `limits`                 | none                  | Caps the requests of [each account](#limits-for-each-account).   |
 | `subagents`              | `select` for both     | What a run that a tool starts [takes over](#subagents).          |
+| `failover`               | moves always          | When a run [moves to another account](#move-to-another-account). |
 | `concurrencyTablePrefix` | `runcell_concurrency` | Prefix of the tables that `limits` uses.                         |
 | `table`                  | `runcell_accounts`    | Table of the accounts. `<table>_state` is created too.           |
 | `credentialsTable`       | `runcell_credentials` | Table of the encrypted logins.                                   |
