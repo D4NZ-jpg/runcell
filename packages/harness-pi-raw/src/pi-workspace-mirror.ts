@@ -27,7 +27,10 @@ import { shellQuote } from './pi-utils';
  * copied as real files. `.agents/skills` is frequently a symlink to a `skills`
  * directory living elsewhere in the workspace; a mirrored symlink would dangle
  * because its target falls outside the scoped mirror, so the linked content is
- * walked and copied verbatim instead.
+ * walked and copied verbatim instead. This needs `find -L`; the virtual
+ * sandbox's `find` has no `-L` and cannot list through links at all, so on the
+ * virtual sandbox links inside the config directories are not mirrored.
+ *
  */
 const PI_CONFIG_DIRS = ['.pi', '.agents'] as const;
 const PI_CONTEXT_FILENAMES = ['AGENTS.md', 'AGENTS.MD'] as const;
@@ -54,13 +57,14 @@ async function readCommandOutput(
   command: string,
 ): Promise<string> {
   const result = await sandbox.run({ command });
-  const output = result.stdout || result.stderr;
   if (result.exitCode != null && result.exitCode !== 0) {
     throw new Error(
-      output || `Sandbox command failed with exit code ${result.exitCode}`,
+      result.stderr ||
+        result.stdout ||
+        `Sandbox command failed with exit code ${result.exitCode}`,
     );
   }
-  return output;
+  return result.stdout;
 }
 
 async function listRemoteWorkspaceEntries(
@@ -72,61 +76,48 @@ async function listRemoteWorkspaceEntries(
   ).join(' -o ');
 
   // Enumerate only the `.pi`/`.agents` config subtrees plus the root-level
-  // context files — never the rest of the workspace. `find -L` dereferences
-  // symlinks so that linked targets (e.g. `.agents/skills` pointing elsewhere)
-  // are walked and reported through the symlinked path; the resolved file/dir
-  // types from `[ -d ]`/`[ -f ]` then tag each entry `d`/`f`, NUL-joined
-  // exactly like a full-tree walk so the reconcile below is unchanged.
-  const configFinds = PI_CONFIG_DIRS.map(
-    dir =>
-      `  if [ -d ./${dir} ]; then find -L ./${dir} \\( -type d -o -type f \\) -print0; fi;`,
-  );
+  // context files — never the rest of the workspace. The output is two
+  // NUL-delimited sections parsed here, because POSIX sh (dash) has no
+  // `read -d`. `find -L` dereferences symlinks so that linked targets (e.g.
+  // `.agents/skills` pointing elsewhere) are walked and reported through the
+  // symlinked path; it is used only where the sandbox's `find` accepts it
+  // (probed with separate redirections: the virtual sandbox misroutes `2>&1`).
+  // Every step is chained so a failed enumeration fails the sync instead of
+  // reconciling against a partial listing.
   const listCommand = [
-    '{',
-    ...configFinds,
-    `  find . -maxdepth 1 -type f \\( ${contextPredicate} \\) -print0;`,
-    '} |',
-    "while IFS= read -r -d '' entry; do",
-    '  rel=${entry#./}',
-    '  if [ -d "$entry" ]; then',
-    `    printf 'd\\t%s\\n' "$rel"`,
-    '  elif [ -f "$entry" ]; then',
-    `    printf 'f\\t%s\\n' "$rel"`,
-    '  fi',
-    'done | LC_ALL=C sort',
-  ].join('\n');
+    `cd ${shellQuote(sandboxWorkDir)}`,
+    'set --',
+    ...PI_CONFIG_DIRS.map(
+      dir => `{ [ ! -d ./${dir} ] || set -- "$@" ./${dir}; }`,
+    ),
+    'follow=$(find -L . -maxdepth 0 >/dev/null 2>/dev/null && printf %s -L; true)',
+    `printf 'directories\\0'`,
+    '{ [ $# -eq 0 ] || find $follow "$@" -type d -print0; }',
+    `printf 'files\\0'`,
+    '{ [ $# -eq 0 ] || find $follow "$@" -type f -print0; }',
+    `find $follow . -maxdepth 1 -type f \\( ${contextPredicate} \\) -print0`,
+  ].join(' && ');
 
-  const output = await readCommandOutput(
-    sandbox,
-    [`cd ${shellQuote(sandboxWorkDir)}`, listCommand].join(' && '),
-  );
+  const output = await readCommandOutput(sandbox, listCommand);
 
   const directories: string[] = [];
   const files: string[] = [];
+  let section: string[] | undefined;
 
-  for (const line of output.split('\n').filter(Boolean)) {
-    const [kind, rawPath] = line.split('\t', 2);
-    if (!rawPath) continue;
-
-    const relativePath = normalizeRelativePath(rawPath);
-    if (kind === 'd') directories.push(relativePath);
-    else if (kind === 'f') files.push(relativePath);
+  for (const record of output.split('\0')) {
+    if (record === 'directories') section = directories;
+    else if (record === 'files') section = files;
+    else if (record !== '') {
+      if (!section) {
+        throw new Error(
+          `Sandbox workspace listing is malformed: ${JSON.stringify(record)}`,
+        );
+      }
+      section.push(normalizeRelativePath(record));
+    }
   }
 
   return { directories, files };
-}
-
-async function pathKind(
-  target: string,
-): Promise<'file' | 'directory' | undefined> {
-  try {
-    const stats = await stat(target);
-    if (stats.isDirectory()) return 'directory';
-    if (stats.isFile()) return 'file';
-    return undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 async function collectHostSubtree(
@@ -146,6 +137,19 @@ async function collectHostSubtree(
     } else if (entry.isFile()) {
       files.push(relativePath);
     }
+  }
+}
+
+async function pathKind(
+  target: string,
+): Promise<'file' | 'directory' | undefined> {
+  try {
+    const stats = await stat(target);
+    if (stats.isDirectory()) return 'directory';
+    if (stats.isFile()) return 'file';
+    return undefined;
+  } catch {
+    return undefined;
   }
 }
 
