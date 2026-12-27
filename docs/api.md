@@ -181,9 +181,10 @@ const final = await result; // always await this
 | `toUIMessageStream(options?)`         | `AsyncIterable<UIMessageChunk>` | The run as AI SDK UI Message Stream chunks.                               |
 | `toUIMessageStreamResponse(options?)` | `Response`                      | The run as a UI Message Stream SSE response for `useChat` / assistant-ui. |
 
-Both accept `UIMessageStreamOptions`, mirroring the AI SDK: `sendReasoning`,
-`sendTools` (blanket, `'names-only'`, or per-tool), and `onError` (masked by
-default so server error details never reach the client).
+Both accept `UIMessageStreamOptions` (importable from `runcell`), mirroring
+the AI SDK: `sendReasoning`, `sendTools` (blanket, `'names-only'`, or per-tool),
+and `onError` (masked by default so server error details never reach the
+client).
 `toUIMessageStreamResponse` also accepts `ResponseInit` fields. See
 [wire-level controls](./streaming.md#wire-level-controls).
 
