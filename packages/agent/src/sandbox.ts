@@ -858,14 +858,18 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
   }
 
   // One pass over the original command, so inserted host text is never read
-  // again as a virtual path. When rootDir itself contains /workspace, an
-  // absolute host path under it is matched first and kept as it is.
+  // again as a virtual path. When rootDir has /workspace inside, an absolute
+  // host path under it is matched first and kept as it is. Under a rootDir
+  // that starts with /workspace, every such path is read as a virtual one.
   private toHostCommand(command: string): string {
     const stop = `\\s'";|&<>)`;
-    const hostRoot = escapeRegExp(this.settings.rootDir);
-    const hostPath = this.settings.rootDir.includes(HOST_VIRTUAL_ROOT)
-      ? `'${hostRoot}(?:/[^']*)?'|${hostRoot}(?![^${stop}/])[^${stop}]*`
-      : '(?!)';
+    const { rootDir } = this.settings;
+    const hostRoot = escapeRegExp(rootDir);
+    const hostPath =
+      rootDir.includes(HOST_VIRTUAL_ROOT) &&
+      !`${rootDir}/`.startsWith(`${HOST_VIRTUAL_ROOT}/`)
+        ? `'${hostRoot}(?:/[^']*)?'|${hostRoot}(?:/[^${stop}]*)?`
+        : '(?!)';
     const virtualRoot = escapeRegExp(HOST_VIRTUAL_ROOT);
     const commandPath = new RegExp(
       `(${hostPath})|'(${virtualRoot}[^']*)'|${virtualRoot}(?:/[^${stop}]*)?`,

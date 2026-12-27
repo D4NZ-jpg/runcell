@@ -821,7 +821,7 @@ describe.each([
       await expect(
         printed(
           rootDir,
-          `${hostRoot} ${hostRoot}/a.txt ${hostRoot}/sub/b '${hostRoot}/x y' "${hostRoot}/c" ${hostRoot}/d/workspace/e`,
+          `${hostRoot} ${hostRoot}/a.txt ${hostRoot}/sub/b '${hostRoot}/x y' "${hostRoot}/c" ${hostRoot}/d/workspace/e ${hostRoot}:/app ${hostRoot}-old/x ${hostRoot}@tmp`,
         ),
       ).resolves.toEqual([
         hostRoot,
@@ -830,6 +830,9 @@ describe.each([
         `${hostRoot}/x y`,
         `${hostRoot}/c`,
         `${hostRoot}/d/workspace/e`,
+        `${hostRoot}:/app`,
+        `${hostRoot}-old/x`,
+        `${hostRoot}@tmp`,
       ]);
     },
   );
@@ -907,6 +910,33 @@ function translateAs1160(command: string, rootDir: string): string {
       shellQuote(toHostPath(match)),
     );
 }
+
+describe('host sandbox command paths in a root at or below /workspace', () => {
+  it.each([
+    {
+      rootDir: '/workspace',
+      command:
+        "rm -rf -- '/workspace/pi-test-session/a b' && cat /workspace/c /workspace",
+      expected: "rm -rf -- '/workspace/a b' && cat '/workspace/c' '/workspace'",
+    },
+    {
+      rootDir: '/workspace/app',
+      command:
+        "cd '/workspace/pi-test-session' && cat /workspace/app/main.py '/workspace/d'",
+      expected:
+        "cd '/workspace/app' && cat '/workspace/app/app/main.py' '/workspace/app/d'",
+    },
+  ])('reads paths as virtual under $rootDir', async example => {
+    const session = await createHostSession(await createHostRoot('plain'));
+    // The test machine has no writable /workspace, so only the text is checked.
+    const host = session as unknown as {
+      settings: { rootDir: string };
+      toHostCommand(command: string): string;
+    };
+    host.settings.rootDir = example.rootDir;
+    expect(host.toHostCommand(example.command)).toBe(example.expected);
+  });
+});
 
 describe('host sandbox command paths in a root without /workspace', () => {
   it.each([

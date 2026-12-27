@@ -212,7 +212,9 @@ sandbox: { type: 'host', rootDir, isolation: 'external', inheritHostEnv: true }
 Commands see the workspace as `/workspace`. Before a command runs, bare and
 single-quoted `/workspace` paths (`cat /workspace/a.txt`, `'/workspace/a b'`)
 are rewritten to `rootDir` in one pass, so a `rootDir` that itself contains
-`/workspace` works and absolute host paths stay as they are. Double-quoted
+`/workspace` works and absolute host paths stay as they are. When `rootDir`
+is `/workspace` or a directory in it, every `/workspace` path in a command is
+read as a workspace path. Double-quoted
 paths, globs and variables (`"/workspace/a"`, `/workspace/*.md`,
 `/workspace/$NAME`) may not be rewritten correctly: prefer relative paths or
 the working directory. Virtual paths in `env` values are rewritten the same
