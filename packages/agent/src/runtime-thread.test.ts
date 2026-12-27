@@ -314,6 +314,42 @@ describe('thread continuation lifecycle', () => {
     expect(owned.destroyCount()).toBe(1);
   });
 
+  it('leaves the thread unchanged when the result data cannot be recorded', async () => {
+    installMocks();
+    const { defaultRuntime } = await import('./runtime.js');
+    const { createThread } = await import('./thread.js');
+
+    const thread = createThread({ id: 'chat' });
+    const uncloneable = z.object({ ok: z.boolean() }).transform(value => ({
+      ...value,
+      format: () => 'x',
+    }));
+    state.scripts = [okScript('one'), okScript('two'), okScript('three')];
+
+    await defaultRuntime.run(makeInput('first', { thread }));
+    const before = thread.toJSON();
+
+    const failure = await defaultRuntime
+      .run(makeInput('second', { thread, schema: uncloneable }))
+      .catch((error: unknown) => error);
+    expect((failure as Error).message).toContain('structured-cloneable');
+
+    // No orphaned user turn, and the earlier continuation still resumes.
+    expect(thread.toJSON()).toEqual(before);
+    await defaultRuntime.run(makeInput('third', { thread }));
+    const third = state.instances[2];
+    expect(third?.createSessionCalls[0]?.resumeFrom).toEqual(
+      before.continuation?.resume,
+    );
+    expect(third?.streamCalls[0]?.prompt).toBe('third');
+    expect(thread.messages.map(message => message.content)).toEqual([
+      'first',
+      'one',
+      'third',
+      'three',
+    ]);
+  });
+
   it('destroys the session and stores nothing without a thread', async () => {
     installMocks();
     const { defaultRuntime } = await import('./runtime.js');

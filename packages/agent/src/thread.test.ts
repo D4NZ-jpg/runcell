@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  appendThreadMessage,
+  appendThreadMessages,
   createThread,
   getThreadInternals,
   renderThreadContext,
@@ -26,12 +26,14 @@ describe('serialization', () => {
     const thread = createThread({ id: 'chat-2' });
     const internals = getThreadInternals(thread);
     if (!internals) throw new Error('expected internals');
-    appendThreadMessage(internals, { role: 'user', content: 'hello' });
-    appendThreadMessage(internals, {
-      role: 'agent',
-      content: 'hi',
-      data: { ok: true },
-    });
+    appendThreadMessages(internals, [{ role: 'user', content: 'hello' }]);
+    appendThreadMessages(internals, [
+      {
+        role: 'agent',
+        content: 'hi',
+        data: { ok: true },
+      },
+    ]);
 
     const json = thread.toJSON();
     expect(JSON.parse(JSON.stringify(json))).toEqual(json);
@@ -63,15 +65,17 @@ describe('clone', () => {
     const thread = createThread({ id: 'chat-4' });
     const internals = getThreadInternals(thread);
     if (!internals) throw new Error('expected internals');
-    appendThreadMessage(internals, { role: 'user', content: 'first' });
+    appendThreadMessages(internals, [{ role: 'user', content: 'first' }]);
 
     const branch = thread.clone();
     const branchInternals = getThreadInternals(branch);
     if (!branchInternals) throw new Error('expected branch internals');
-    appendThreadMessage(branchInternals, {
-      role: 'user',
-      content: 'only-branch',
-    });
+    appendThreadMessages(branchInternals, [
+      {
+        role: 'user',
+        content: 'only-branch',
+      },
+    ]);
 
     expect(thread.messages).toHaveLength(1);
     expect(branch.messages).toHaveLength(2);
@@ -82,11 +86,13 @@ describe('clone', () => {
     const thread = createThread({ id: 'chat-5' });
     const internals = getThreadInternals(thread);
     if (!internals) throw new Error('expected internals');
-    appendThreadMessage(internals, {
-      role: 'agent',
-      content: 'done',
-      data: { report: { score: 1 } },
-    });
+    appendThreadMessages(internals, [
+      {
+        role: 'agent',
+        content: 'done',
+        data: { report: { score: 1 } },
+      },
+    ]);
 
     const branch = thread.clone();
     (branch.messages[0]?.data as { report: { score: number } }).report.score =
@@ -103,7 +109,7 @@ describe('clone', () => {
     const thread = createThread({ id: 'chat-6' });
     const internals = getThreadInternals(thread);
     if (!internals) throw new Error('expected internals');
-    appendThreadMessage(internals, source);
+    appendThreadMessages(internals, [source]);
     source.data.n = 2;
     expect(thread.messages[0]?.data).toEqual({ n: 1 });
 
@@ -111,6 +117,26 @@ describe('clone', () => {
     const restored = threadFromJSON(state);
     (state.messages[0]?.data as { n: number }).n = 3;
     expect(restored.messages[0]?.data).toEqual({ n: 1 });
+  });
+});
+
+describe('appendThreadMessages', () => {
+  it('records all turns or none when a payload cannot be cloned', () => {
+    const thread = createThread({ id: 'chat-7' });
+    const internals = getThreadInternals(thread);
+    if (!internals) throw new Error('expected internals');
+    appendThreadMessages(internals, [{ role: 'user', content: 'earlier' }]);
+
+    expect(() => {
+      appendThreadMessages(internals, [
+        { role: 'user', content: 'prompt' },
+        { role: 'agent', content: 'done', data: { format: () => 'x' } },
+      ]);
+    }).toThrow(/structured-cloneable.*agent turn/);
+
+    expect(thread.messages.map(message => message.content)).toEqual([
+      'earlier',
+    ]);
   });
 });
 

@@ -94,3 +94,7 @@ machine.
 
 A thread is updated only after a successful run. If a run throws, the thread
 remains unchanged and can be reused for a retry.
+
+A thread deep-copies every turn it records, so a run's `data` must be
+structured-cloneable (plain values; no functions or proxies). A result that
+cannot be copied fails the run and leaves the thread unchanged.
