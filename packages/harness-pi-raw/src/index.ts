@@ -21,6 +21,7 @@ export type {
   PiResourceLoaderOptions,
   PiSessionSettings,
   PiThinkingLevel,
+  PiTransport,
 } from './pi-session';
 export {
   PI_PROVIDER_REQUEST_DENIED_MESSAGE,
