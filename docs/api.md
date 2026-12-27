@@ -342,9 +342,24 @@ thread. Store it without modifying it. See [Threads](./threads.md).
 interface ToolDefinition<TSchema extends AgentSchema = AgentSchema> {
   description: string;
   schema: TSchema; // Standard Schema; input validated + typed
-  execute(input: InferSchemaOutput<TSchema>): unknown; // sync or async
+  execute(
+    input: InferSchemaOutput<TSchema>,
+    context?: ToolExecuteContext,
+  ): unknown; // sync or async
+}
+
+interface ToolExecuteContext {
+  toolCallId: string; // the id onToolCall and onToolResult report
+  abortSignal: AbortSignal;
 }
 ```
+
+The runtime always passes `context`; it is optional in the type so a tool can
+still be called directly, for example in a test. `abortSignal` aborts with the
+caller's reason when the caller aborts, a parent run aborts, or the run exceeds
+`timeoutMs`, and with an `AbortError` `DOMException` when the turn ends while
+the tool still runs (for example after `submitResult` was accepted). Pass it to
+`fetch` and other cancellable work.
 
 Reserved tool names: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `find`, `ls`,
 `submitResult`, `fileChange`, `readPdfPages`.

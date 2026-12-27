@@ -98,6 +98,7 @@ import type {
   RunResult,
   RunUsage,
   ToolDefinition,
+  ToolExecuteContext,
 } from './types.js';
 
 // `createAgent` validates and normalizes before calling the runtime, so a
@@ -1545,10 +1546,56 @@ function createHostTool(
   return tool({
     description: definition.description,
     inputSchema: toToolInputSchema(definition.schema),
-    execute(input) {
-      return runInContext(runContext, () => definition.execute(input));
+    execute(input, { toolCallId, abortSignal }) {
+      // The harness passes the turn signal: the run signal (caller, parent,
+      // time budget) plus the end of the turn. Its type leaves it optional.
+      const turnSignal =
+        abortSignal ?? runContext.signal ?? new AbortController().signal;
+      const controller = new AbortController();
+      const abort = () => {
+        controller.abort(toolAbortReason(turnSignal.reason));
+      };
+      if (turnSignal.aborted) {
+        abort();
+      } else {
+        turnSignal.addEventListener('abort', abort, { once: true });
+      }
+      const release = () => {
+        turnSignal.removeEventListener('abort', abort);
+      };
+      const context: ToolExecuteContext = {
+        toolCallId,
+        abortSignal: controller.signal,
+      };
+      let result: unknown;
+      try {
+        result = runInContext(runContext, () =>
+          definition.execute(input, context),
+        );
+      } catch (error) {
+        release();
+        throw error;
+      }
+      if (isPromiseLike(result)) {
+        return Promise.resolve(result).finally(release);
+      }
+      release();
+      return result;
     },
   });
+}
+
+/**
+ * The turn's silent abort after an accepted submitResult is an internal
+ * sentinel; a tool still running then sees an ordinary AbortError.
+ */
+function toolAbortReason(reason: unknown): unknown {
+  return reason === PI_SILENT_TURN_ABORT_REASON
+    ? new DOMException(
+        'The run finished before the tool completed.',
+        'AbortError',
+      )
+    : reason;
 }
 
 function toToolInputSchema<TSchema extends AgentSchema>(

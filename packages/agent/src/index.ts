@@ -134,6 +134,7 @@ export type {
   UIMessageChunk,
   UIMessageStreamOptions,
   ToolDefinition,
+  ToolExecuteContext,
   ChangedFile,
   ToolCallEvent,
   ToolResultEvent,

@@ -1,7 +1,12 @@
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import type { StreamRun, UIMessageStreamOptions } from './index.js';
+import type {
+  StreamRun,
+  ToolDefinition,
+  ToolExecuteContext,
+  UIMessageStreamOptions,
+} from './index.js';
 
 const source = ts.createSourceFile(
   'types.ts',
@@ -26,6 +31,18 @@ describe('public type exports', () => {
     expectTypeOf<
       Parameters<StreamRun<unknown>['toUIMessageStreamResponse']>[0]
     >().toEqualTypeOf<(UIMessageStreamOptions & ResponseInit) | undefined>();
+  });
+
+  it('accepts tools with and without the execute context', () => {
+    expectTypeOf<Parameters<ToolDefinition['execute']>[1]>().toEqualTypeOf<
+      ToolExecuteContext | undefined
+    >();
+    expectTypeOf<(input: unknown) => unknown>().toExtend<
+      ToolDefinition['execute']
+    >();
+    expectTypeOf<
+      (input: unknown, context: ToolExecuteContext) => unknown
+    >().toExtend<ToolDefinition['execute']>();
   });
 });
 
