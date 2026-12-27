@@ -1443,6 +1443,94 @@ describe('defaultRuntime', () => {
       expect(fallbacks).toHaveLength(1);
     });
 
+    it('keeps retried usage apart from the fallback causes a listener can change', async () => {
+      for (const key of Object.keys(process.env)) {
+        if (
+          key.endsWith('_API_KEY') ||
+          key.endsWith('_BASE_URL') ||
+          key === 'ANTHROPIC_AUTH_TOKEN' ||
+          key === 'VERCEL_OIDC_TOKEN'
+        ) {
+          vi.stubEnv(key, '');
+        }
+      }
+      const emptyDir = await mkdtemp(join(tmpdir(), 'runcell-noauth-'));
+      const state = installRuntimeMocks([
+        agent => {
+          state.sessionUsageTotals.set(getTestSession(agent), {
+            inputTokens: 5,
+            outputTokens: 2,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            costUsd: 0.25,
+          });
+          return [
+            {
+              type: 'error',
+              error: new Error('OAuth refresh failed for anthropic'),
+            },
+          ];
+        },
+        agent => {
+          state.sessionUsageTotals.set(getTestSession(agent), {
+            inputTokens: 3,
+            outputTokens: 1,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            costUsd: 0.1,
+          });
+          agent.submit({ ok: true });
+          return [];
+        },
+      ]);
+      const runtime = await loadRuntime();
+      const { getRunUsage } = await import('./errors.js');
+      const seen: (number | undefined)[] = [];
+
+      const result = await runtime.run(
+        createRuntimeInput(z.object({ ok: z.boolean() }), {
+          agentOptions: {
+            events: {
+              onCredentialFallback: ({ cause }) => {
+                const usage = getRunUsage(cause);
+                seen.push(usage?.costUsd);
+                if (usage) {
+                  usage.inputTokens = 0;
+                  usage.outputTokens = 0;
+                  usage.totalTokens = 0;
+                  usage.costUsd = 0;
+                }
+                throw new Error('listener failed');
+              },
+            },
+          },
+          config: {
+            credentials: {
+              mode: 'chain',
+              sources: [
+                { mode: 'apiKeys', keys: { anthropic: 'first' } },
+                { mode: 'agentDir', path: emptyDir },
+                { mode: 'apiKeys', keys: { anthropic: 'second' } },
+              ],
+            },
+          },
+        }),
+      );
+
+      // The charged attempt's failure and the preflight failure both
+      // carried the usage so far; changing it did not change the run's.
+      expect(seen).toEqual([0.25, 0.25]);
+      expect(result.usage).toEqual({
+        inputTokens: 8,
+        outputTokens: 3,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 11,
+        costUsd: 0.35,
+        costMeasured: true,
+      });
+    });
+
     it('keeps a session-setup failure of the last source unchanged after a charged attempt', async () => {
       const initializationError = new Error('sandbox initialization failed');
       const fallbacks: { cause: unknown }[] = [];
@@ -1762,6 +1850,77 @@ describe('defaultRuntime', () => {
         cacheWriteTokens: 0,
         totalTokens: 16,
         costUsd: 0.55,
+        costMeasured: true,
+      });
+    });
+
+    it('keeps retried usage apart from the failure the pool and listeners receive', async () => {
+      const totals = [
+        { inputTokens: 5, outputTokens: 2, costUsd: 0.25 },
+        { inputTokens: 3, outputTokens: 1, costUsd: 0.1 },
+      ];
+      const state = installRuntimeMocks([
+        priced(totals, failWith('401 Unauthorized'), () => state),
+        priced(totals, answer, () => state),
+      ]);
+      const { getRunUsage } = await import('./errors.js');
+      const zeroUsage = (value: unknown) => {
+        const usage = getRunUsage(value);
+        if (usage) {
+          usage.inputTokens = 0;
+          usage.outputTokens = 0;
+          usage.totalTokens = 0;
+          usage.costUsd = 0;
+        }
+      };
+      let acquired = 0;
+      const pool: CredentialPool = {
+        acquire: async () => {
+          if (acquired++ > 0) {
+            const { CredentialError } = await import('./errors.js');
+            throw new CredentialError('no login available');
+          }
+          return {
+            key: 'a',
+            store: { withLock: vi.fn() },
+            release: ({ error }) => {
+              zeroUsage(error);
+              return Promise.resolve({ retry: true });
+            },
+          };
+        },
+      };
+      const runtime = await loadRuntime();
+
+      const result = await runtime.run(
+        createRuntimeInput(z.object({ ok: z.boolean() }), {
+          agentOptions: {
+            events: {
+              onCredentialFallback: ({ cause }) => {
+                zeroUsage(cause);
+                throw new Error('listener failed');
+              },
+            },
+          },
+          config: {
+            credentials: {
+              mode: 'chain',
+              sources: [
+                { mode: 'pool', pool },
+                { mode: 'apiKeys', keys: { anthropic: 'key' } },
+              ],
+            },
+          },
+        }),
+      );
+
+      expect(result.usage).toEqual({
+        inputTokens: 8,
+        outputTokens: 3,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 11,
+        costUsd: 0.35,
         costMeasured: true,
       });
     });
