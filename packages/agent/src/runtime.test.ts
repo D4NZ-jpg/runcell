@@ -1747,6 +1747,100 @@ describe('defaultRuntime', () => {
     ]);
   });
 
+  it('hides the synthetic compaction tool pair and keeps it from counting as a tool', async () => {
+    const streamParts: StreamPart[] = [];
+    const toolCalls: ToolCallEvent[] = [];
+    const toolResults: ToolResultEvent[] = [];
+    const fallbacks: unknown[] = [];
+    // The framework turns the adapter's compaction part into this pair.
+    const compactionPair: StreamPart[] = [
+      {
+        type: 'tool-call',
+        toolCallId: 'harness-compaction-abc123',
+        toolName: 'compaction',
+        input: {},
+        dynamic: true,
+        providerExecuted: true,
+      },
+      {
+        type: 'tool-result',
+        toolCallId: 'harness-compaction-abc123',
+        toolName: 'compaction',
+        input: {},
+        output: { trigger: 'auto', summary: 'secret summary' },
+        dynamic: true,
+        providerExecuted: true,
+      },
+    ];
+    const state = installRuntimeMocks([
+      () => [
+        ...compactionPair,
+        {
+          type: 'error',
+          error: new Error('OAuth refresh failed for anthropic'),
+        },
+      ],
+      agent => {
+        agent.submit({ ok: true });
+        return [
+          ...compactionPair,
+          // A user tool that happens to be named compaction is a real tool.
+          {
+            type: 'tool-call',
+            toolCallId: 'call-1',
+            toolName: 'compaction',
+            input: { level: 2 },
+          },
+          {
+            type: 'tool-result',
+            toolCallId: 'call-1',
+            toolName: 'compaction',
+            output: 'compacted',
+          },
+          { type: 'finish', finishReason: 'stop' },
+        ];
+      },
+    ]);
+    const runtime = await loadRuntime();
+
+    const result = await runtime.run({
+      ...createRuntimeInput(z.object({ ok: z.boolean() }), {
+        agentOptions: {
+          events: {
+            onToolCall: call => toolCalls.push(call),
+            onToolResult: result => toolResults.push(result),
+            onCredentialFallback: info => fallbacks.push(info),
+          },
+        },
+        config: {
+          credentials: {
+            mode: 'chain',
+            sources: [
+              { mode: 'apiKeys', keys: { anthropic: 'first' } },
+              { mode: 'apiKeys', keys: { anthropic: 'second' } },
+            ],
+          },
+        },
+      }),
+      onStreamPart: part => streamParts.push(part),
+    });
+
+    expect(result.data).toEqual({ ok: true });
+    // Compaction executed no tool, so the chain still moved to its next login.
+    expect(state.piSettings).toHaveLength(2);
+    expect(fallbacks).toHaveLength(1);
+    expect(toolCalls).toEqual([
+      { id: 'call-1', name: 'compaction', input: { level: 2 } },
+    ]);
+    expect(toolResults).toEqual([
+      { id: 'call-1', name: 'compaction', output: 'compacted' },
+    ]);
+    expect(JSON.stringify(streamParts)).not.toContain('secret summary');
+    expect(
+      streamParts.filter(part => part['toolName'] === 'compaction'),
+    ).toHaveLength(2);
+  });
+
   it('never lets throwing event callbacks break the run', async () => {
     installRuntimeMocks([
       agent => {
