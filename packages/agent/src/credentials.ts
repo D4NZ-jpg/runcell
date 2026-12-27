@@ -194,12 +194,18 @@ function normalizeSource(
   if (value === 'local') {
     return assertLocalAllowed(isProduction, false, {});
   }
+  if (typeof value !== 'object' || (value as unknown) === null) {
+    throw new CredentialError(
+      'Unsupported credentials source: expected "local" or an object with a "type" field.',
+    );
+  }
 
   switch (value.type) {
     case 'local':
       return assertLocalAllowed(
         isProduction,
-        value.allowInProduction === true,
+        Object.hasOwn(value, 'allowInProduction') &&
+          value.allowInProduction === true,
         {
           ...(value.agentDir === undefined ? {} : { agentDir: value.agentDir }),
         },
@@ -209,6 +215,11 @@ function normalizeSource(
       return { mode: 'env' };
 
     case 'apiKeys': {
+      if (typeof value.keys !== 'object' || (value.keys as unknown) === null) {
+        throw new CredentialError(
+          'apiKeys credentials require a "keys" object.',
+        );
+      }
       const entries = Object.entries(value.keys);
       if (entries.length === 0) {
         throw new CredentialError(
@@ -239,15 +250,35 @@ function normalizeSource(
           'shared credentials require a non-empty key.',
         );
       }
+      if (
+        typeof (value.store as Partial<CredentialStore> | undefined)
+          ?.withLock !== 'function'
+      ) {
+        throw new CredentialError(
+          'shared credentials require a store with a "withLock" function.',
+        );
+      }
       return { mode: 'shared', key: value.key, store: value.store };
     }
 
     case 'pool':
-      if (typeof (value.pool as Partial<CredentialPool>).acquire !== 'function')
+      if (
+        typeof (value.pool as Partial<CredentialPool> | undefined)?.acquire !==
+        'function'
+      )
         throw new CredentialError(
           'pool credentials require a pool with an "acquire" function.',
         );
       return { mode: 'pool', pool: value.pool };
+
+    default: {
+      const { type } = value as { type?: unknown };
+      throw new CredentialError(
+        `Unsupported credentials type ${
+          typeof type === 'string' ? `"${type}"` : `(${typeof type})`
+        }.`,
+      );
+    }
   }
 }
 

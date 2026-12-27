@@ -34,8 +34,70 @@ describe('normalizeCredentials', () => {
     ).toEqual({ mode: 'local', agentDir: '/secrets/pi' });
   });
 
+  it('ignores an inherited allowInProduction', () => {
+    const inherited = Object.assign(
+      Object.create({ allowInProduction: true }) as object,
+      { type: 'local' },
+    ) as CredentialSource;
+    expect(() =>
+      normalizeCredentials(inherited, { nodeEnv: 'production' }),
+    ).toThrow(CredentialError);
+    expect(() =>
+      normalizeCredentials([inherited, { type: 'env' }], {
+        nodeEnv: 'production',
+      }),
+    ).toThrow(CredentialError);
+    expect(() =>
+      normalizeCredentials({ type: 'local' }, { nodeEnv: 'production' }),
+    ).toThrow(CredentialError);
+  });
+
   it('resolves env credentials', () => {
     expect(normalizeCredentials({ type: 'env' })).toEqual({ mode: 'env' });
+  });
+
+  it('rejects unsupported sources', () => {
+    const unsupported = [
+      'env',
+      42,
+      { type: 'apiKey', keys: { openai: 'k' } },
+      { keys: { openai: 'k' } },
+      { type: 'apiKeys' },
+      { type: 'apiKeys', keys: 'sk-ant' },
+      { type: 'pool' },
+      { type: 'shared', key: 'prod' },
+      { type: 'shared', key: 'prod', store: {} },
+    ] as unknown as CredentialSource[];
+    for (const source of unsupported) {
+      expect(() =>
+        normalizeCredentials(source, { nodeEnv: 'development' }),
+      ).toThrow(CredentialError);
+      expect(() =>
+        normalizeCredentials([{ type: 'env' }, source], {
+          nodeEnv: 'development',
+        }),
+      ).toThrow(CredentialError);
+    }
+    expect(() =>
+      normalizeCredentials([null as unknown as CredentialSource], {
+        nodeEnv: 'development',
+      }),
+    ).toThrow(CredentialError);
+    expect(() =>
+      normalizeCredentials({ type: 'apiKey' } as unknown as CredentialSource),
+    ).toThrow('Unsupported credentials type "apiKey"');
+  });
+
+  it('rejects a type that cannot be serialized', () => {
+    const cyclic: { self?: unknown } = {};
+    cyclic.self = cyclic;
+    for (const type of [1n, cyclic, Symbol('x')]) {
+      const source = { type } as unknown as CredentialSource;
+      expect(() => normalizeCredentials(source)).toThrow(CredentialError);
+      expect(() => normalizeCredentials([{ type: 'env' }, source])).toThrow(
+        CredentialError,
+      );
+    }
   });
 
   it('resolves and copies apiKeys', () => {
