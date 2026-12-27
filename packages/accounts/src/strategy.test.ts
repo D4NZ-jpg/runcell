@@ -1,5 +1,5 @@
 import { setTimeout } from 'node:timers/promises';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { AccountsOptions } from './accounts.js';
 import { HOUR, poolOf, setup } from './testing.fixture.js';
 
@@ -107,6 +107,21 @@ describe('strategy', () => {
     await expect(start(accounts, [lease.key])).resolves.toMatchObject({
       name: 'b',
     });
+  });
+
+  it('balanced prefers an idle account to a full one', async () => {
+    const { start } = await setupThree({
+      strategy: 'balanced',
+      limits: { maxConcurrent: 1 },
+    });
+    // Picks the first account of the list while it is open.
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    await expect(start()).resolves.toMatchObject({ name: 'a' });
+    for (let run = 0; run < 5; run += 1) {
+      const { lease, name } = await start();
+      expect(name).not.toBe('a');
+      await lease.release({});
+    }
   });
 
   it.each(['fill-first', 'soonest-reset'] as const)(

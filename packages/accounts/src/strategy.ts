@@ -54,7 +54,7 @@ export async function pickCandidate(
   // Runs should not wait for the preferred account while another one is free.
   // When all are full, the least busy ones have the shortest wait.
   if (strategy === 'balanced' || open.length === 0) {
-    return pickBalanced(candidates);
+    return pickBalanced(open.length ? open : candidates);
   }
   switch (strategy) {
     case 'round-robin':
