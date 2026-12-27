@@ -1050,6 +1050,8 @@ export async function createPiSession(
           if (translatorState?.activeHostToolCalls.has(args.toolCallId)) {
             keepHostToolResult(translatorState, args.toolCallId, args.output);
             earlyToolResults.set(args.toolCallId, result);
+          } else {
+            translatorState?.awaitedHostToolResults.delete(args.toolCallId);
           }
           return;
         }

@@ -38,6 +38,7 @@ function assistantMessage(content: unknown[], stopReason: string) {
  */
 function fakeProvider(
   toolCalls: { id: string; name: string }[],
+  rounds = 1,
 ): ExtensionFactory {
   let calls = 0;
   return pi => {
@@ -61,7 +62,7 @@ function fakeProvider(
         const stream = createAssistantMessageEventStream();
         setTimeout(() => {
           stream.push(
-            index === 0
+            index < rounds
               ? ({
                   type: 'done',
                   reason: 'toolUse',
@@ -313,6 +314,46 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
       }),
     );
     expect(JSON.stringify(parts)).not.toContain('SECRET');
+  });
+
+  it('accepts an id again once the late host result of its blocked call arrived', async () => {
+    const session = await startSession('pi-late-result-then-reuse', [
+      fakeProvider([{ id: 'call-0', name: 'lookup' }], 2),
+      pi => {
+        let calls = 0;
+        pi.on('tool_call', () =>
+          Promise.resolve(
+            calls++ === 0 ? { block: true, reason: 'blocked' } : undefined,
+          ),
+        );
+      },
+    ]);
+    const parts: HarnessV1StreamPart[] = [];
+    let submissions = 0;
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'lookup' }],
+      skills: [],
+      emit: part => {
+        parts.push(part);
+        // The first result arrives after its call ended, before the next step.
+        const isDue =
+          submissions === 0
+            ? part.type === 'tool-result'
+            : part.type === 'tool-call';
+        if (!isDue) return;
+        void control.submitToolResult({
+          toolCallId: 'call-0',
+          output: submissions++ === 0 ? 'LATE' : 'FRESH',
+        });
+      },
+    });
+    await control.done;
+    await session.doDestroy();
+
+    expect(
+      parts.flatMap(part => (part.type === 'tool-result' ? [part.result] : [])),
+    ).toEqual(['blocked', 'FRESH']);
   });
 
   it('fails every waiting host call whose id another active call shares', async () => {

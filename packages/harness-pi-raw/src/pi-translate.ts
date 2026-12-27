@@ -53,9 +53,9 @@ export interface PiTranslatorState {
   activeHostToolCalls: Set<string>;
   /**
    * Tool-call ids of host tool calls whose result the host has not submitted
-   * yet (see `keepHostToolResult`). A call that ends while its id is still
-   * here (an extension hook blocked it) leaves a result on the way that
-   * would be taken for a later call with the same id.
+   * yet. A call can end first (an extension hook blocked it, or its input was
+   * invalid). Its id stays here until the late result arrives and is dropped,
+   * because a new call with the id could otherwise receive that result.
    */
   awaitedHostToolResults: Set<string>;
   /**
@@ -86,8 +86,7 @@ export interface PiTranslatorStateOptions {
   readonly builtinToolNames?: ReadonlyArray<string>;
   readonly hostToolNames?: ReadonlyArray<string>;
   readonly nativeToCommon?:
-    | ReadonlyMap<string, string>
-    | Record<string, string>;
+    ReadonlyMap<string, string> | Record<string, string>;
 }
 
 export function createPiTranslatorState(
@@ -300,6 +299,7 @@ export function translatePiEvent(
       const { wire, native } = resolveToolName(state, event.toolName);
       if (
         state.observedToolNames.has(event.toolCallId) ||
+        state.awaitedHostToolResults.has(event.toolCallId) ||
         state.duplicateToolCallIds.has(event.toolCallId)
       ) {
         state.duplicateToolCallIds.add(event.toolCallId);
@@ -359,9 +359,6 @@ export function translatePiEvent(
       state.observedToolNames.delete(event.toolCallId);
       state.hostToolResults.delete(event.toolCallId);
       state.activeHostToolCalls.delete(event.toolCallId);
-      if (state.awaitedHostToolResults.delete(event.toolCallId)) {
-        state.duplicateToolCallIds.add(event.toolCallId);
-      }
       return [
         {
           type: 'tool-result',
