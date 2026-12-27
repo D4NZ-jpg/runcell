@@ -125,6 +125,28 @@ describe('codexAccounts', () => {
     );
   });
 
+  it('names the account of a stored login, from the token when needed', () => {
+    expect(codex.identityOf?.(login('acc'))).toBe('acc');
+    const { accountId, ...bare } = login('acc');
+    expect(accountId).toBe('acc');
+    expect(codex.identityOf?.(bare)).toBe('acc');
+    expect(codex.identityOf?.({ ...bare, access: 'opaque' })).toBeUndefined();
+  });
+
+  it('reads the quota of a login that has no account id', async () => {
+    const requests = stubFetch({ [USAGE]: () => usage(10, 20) });
+    const { accountId, ...bare } = login('acc');
+    expect(accountId).toBe('acc');
+    await expect(codex.readQuota(bare, signal)).resolves.toMatchObject({
+      usedPercent: 20,
+    });
+    expect(requests[0]?.headers.get('chatgpt-account-id')).toBe('acc');
+    await expect(
+      codex.readQuota({ ...bare, access: 'opaque' }, signal),
+    ).rejects.toThrow('The login names no Codex account.');
+    expect(requests).toHaveLength(1);
+  });
+
   it('separates a refused refresh from a failed one', async () => {
     let status = 401;
     stubFetch({

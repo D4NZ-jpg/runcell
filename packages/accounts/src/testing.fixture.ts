@@ -151,6 +151,8 @@ export function createProvider(id = 'fake') {
         : message.includes('refused')
           ? { kind: 'login_lost' }
           : undefined,
+    identityOf: ({ accountId }) =>
+      typeof accountId === 'string' && accountId !== '' ? accountId : undefined,
   };
 
   return {
