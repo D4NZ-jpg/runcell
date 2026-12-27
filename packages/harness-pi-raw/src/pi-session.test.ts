@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   AgentSession,
   ResourceLoader,
+  Skill,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import type {
@@ -17,6 +18,7 @@ import {
   getPiSessionUsageTotals,
   PI_SILENT_TURN_ABORT_REASON,
   PiExtensionError,
+  type PiResourceLoaderOptions,
 } from './pi-session';
 import { toolContent } from './tool-content';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
@@ -33,6 +35,7 @@ const piMock = vi.hoisted(() => {
     session: undefined as AgentSession | undefined,
     extensionErrors: [] as { path: string; error: string }[],
     extensions: [] as { tools: Map<string, unknown> }[],
+    resourceLoaderOptions: undefined as PiResourceLoaderOptions | undefined,
   };
 });
 
@@ -43,6 +46,9 @@ vi.mock('@earendil-works/pi-coding-agent', () => {
     },
     createAgentSession: piMock.createAgentSession,
     DefaultResourceLoader: class {
+      constructor(options: PiResourceLoaderOptions) {
+        piMock.resourceLoaderOptions = options;
+      }
       getExtensions() {
         return {
           runtime: { pendingProviderRegistrations: [] },
@@ -82,6 +88,7 @@ describe('createPiSession', () => {
     piMock.session = undefined;
     piMock.extensionErrors = [];
     piMock.extensions = [];
+    piMock.resourceLoaderOptions = undefined;
     piMock.createAgentSession.mockReset();
     piMock.modelRuntimeCreate.mockReset();
     piMock.modelRuntimeCreate.mockImplementation(() =>
@@ -95,6 +102,52 @@ describe('createPiSession', () => {
       piMock.customTools = options.customTools;
       return { session: piMock.session };
     });
+  });
+
+  it('keeps workspace skills under two-dot names', async () => {
+    piMock.session = createPiAgentSession();
+    const sessionWorkDir = '/sandbox/two-dot-resources';
+    const session = await createPiSession({
+      sessionId: 'two-dot-resources',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir,
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    try {
+      const control = await session.doPromptTurn({
+        prompt: 'go',
+        tools: [],
+        emit: vi.fn(),
+      });
+      await control.done;
+      const skills: Skill[] = [
+        `${sessionWorkDir}/..data/SKILL.md`,
+        `${sessionWorkDir}/../outside/SKILL.md`,
+      ].map(filePath => ({
+        name: path.basename(path.dirname(filePath)),
+        description: 'test skill',
+        filePath,
+        baseDir: path.dirname(filePath),
+        sourceInfo: {
+          path: filePath,
+          source: 'test',
+          scope: 'project',
+          origin: 'top-level',
+        },
+        disableModelInvocation: false,
+      }));
+      const filtered = piMock.resourceLoaderOptions?.skillsOverride?.({
+        skills,
+        diagnostics: [],
+      });
+      expect(filtered?.skills.map(skill => skill.filePath)).toEqual([
+        skills[0].filePath,
+      ]);
+    } finally {
+      await session.doDestroy();
+    }
   });
 
   it('uses the explicit provider identity only for fresh journals', async () => {

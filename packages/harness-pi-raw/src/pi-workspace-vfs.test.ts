@@ -34,6 +34,18 @@ afterEach(() => {
 });
 
 describe('PiWorkspaceVfs', () => {
+  it('redirects names beginning with two dots without capturing parent paths', async () => {
+    await fsPromises.mkdir(path.join(backingRoot, '..data'));
+    writeFileSync(path.join(backingRoot, '..data', 'file'), 'content');
+    vfs.mount(backingRoot, mountPoint);
+    expect(readFileSync(path.join(mountPoint, '..data', 'file'), 'utf8')).toBe(
+      'content',
+    );
+    expect(() =>
+      readFileSync(path.join(mountPoint, '..', 'unmounted-file')),
+    ).toThrow();
+  });
+
   it('redirects writeFileSync against the logical mount to the backing root', () => {
     vfs.mount(backingRoot, mountPoint);
     writeFileSync(path.join(mountPoint, 'hello.txt'), 'hi');

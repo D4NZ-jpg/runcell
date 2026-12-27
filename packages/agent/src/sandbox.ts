@@ -777,7 +777,9 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
     const relative = path.relative(this.settings.rootDir, target);
     if (
       relative === '' ||
-      (!relative.startsWith('..') && !path.isAbsolute(relative))
+      (relative !== '..' &&
+        !relative.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relative))
     ) {
       return target;
     }
