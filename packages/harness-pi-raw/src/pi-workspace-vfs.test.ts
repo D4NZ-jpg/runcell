@@ -71,14 +71,16 @@ describe('PiWorkspaceVfs', () => {
   });
 
   it('leaves non-mount paths untouched', () => {
-    vfs.mount(backingRoot, mountPoint);
-    const tmpFile = path.join(backingRoot, '..', 'unrelated.txt');
-    // Just make sure that a path outside the mount goes through to the
-    // real filesystem unchanged — we'll write into the backing root's
-    // parent and read it back via a path that doesn't start with the mount.
-    writeFileSync(tmpFile, 'real');
-    expect(readFileSync(tmpFile, 'utf8')).toBe('real');
-    rmSync(tmpFile, { force: true });
+    const unrelatedDir = mkdtempSync(path.join(tmpdir(), 'pi-vfs-unrelated-'));
+    try {
+      vfs.mount(backingRoot, mountPoint);
+      const tmpFile = path.join(unrelatedDir, 'unrelated.txt');
+      writeFileSync(tmpFile, 'real');
+      expect(readFileSync(tmpFile, 'utf8')).toBe('real');
+      expect(existsSync(path.join(backingRoot, 'unrelated.txt'))).toBe(false);
+    } finally {
+      rmSync(unrelatedDir, { recursive: true, force: true });
+    }
   });
 
   it('restores patches after the last unmount', () => {
