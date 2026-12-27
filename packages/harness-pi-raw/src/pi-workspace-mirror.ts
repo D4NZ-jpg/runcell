@@ -1,11 +1,4 @@
-import {
-  mkdir,
-  readFile,
-  readdir,
-  rm,
-  stat,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import { shellQuote } from './pi-utils';
@@ -148,24 +141,14 @@ async function collectHostSubtree(
   }
 }
 
-async function pathKind(
-  target: string,
-): Promise<'file' | 'directory' | undefined> {
-  try {
-    const stats = await stat(target);
-    if (stats.isDirectory()) return 'directory';
-    if (stats.isFile()) return 'file';
-    return undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * Enumerate the locally-mirrored entries that fall within Pi's scope: the
  * `.pi`/`.agents` config subtrees and the root-level context files. Anything
  * else on the local side (it should not normally exist) is intentionally
- * ignored so the reconcile below neither copies nor deletes it.
+ * ignored so the reconcile below neither copies nor deletes it. Entries are
+ * matched by their exact directory-listing name: probing each name with
+ * `stat` would report `AGENTS.MD` on a case-insensitive filesystem that only
+ * holds `AGENTS.md`, and the stale-file pass would delete the real file.
  */
 async function collectHostScopedEntries(
   rootDir: string,
@@ -173,17 +156,23 @@ async function collectHostScopedEntries(
   const directories: string[] = [];
   const files: string[] = [];
 
-  for (const dir of PI_CONFIG_DIRS) {
-    const configDir = path.join(rootDir, dir);
-    if ((await pathKind(configDir)) === 'directory') {
-      directories.push(dir);
-      await collectHostSubtree(rootDir, configDir, directories, files);
-    }
-  }
-
-  for (const name of PI_CONTEXT_FILENAMES) {
-    if ((await pathKind(path.join(rootDir, name))) === 'file') {
-      files.push(name);
+  for (const entry of await readdir(rootDir, { withFileTypes: true })) {
+    if (
+      entry.isDirectory() &&
+      (PI_CONFIG_DIRS as readonly string[]).includes(entry.name)
+    ) {
+      directories.push(entry.name);
+      await collectHostSubtree(
+        rootDir,
+        path.join(rootDir, entry.name),
+        directories,
+        files,
+      );
+    } else if (
+      entry.isFile() &&
+      (PI_CONTEXT_FILENAMES as readonly string[]).includes(entry.name)
+    ) {
+      files.push(entry.name);
     }
   }
 

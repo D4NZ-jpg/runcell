@@ -275,6 +275,35 @@ describe('syncHostWorkspaceFromSandbox', () => {
     ).toBe('fresh');
   });
 
+  it('removes a stale context file and keeps an unchanged one in place', async () => {
+    writeFileSync(path.join(hostWorkDir, 'AGENTS.md'), '# Same');
+    writeFileSync(path.join(hostWorkDir, 'CLAUDE.md'), '# Gone');
+    const { sandbox, readBinaryFile } = makeSandbox({
+      directories: [],
+      files: { 'AGENTS.md': '# Same' },
+    });
+    const presentDuringRead: boolean[] = [];
+    readBinaryFile.mockImplementation(
+      async ({ path: requestedPath }: { path: string }) => {
+        presentDuringRead.push(existsSync(path.join(hostWorkDir, 'AGENTS.md')));
+        expect(requestedPath).toBe(`${sandboxWorkDir}/AGENTS.md`);
+        return new TextEncoder().encode('# Same');
+      },
+    );
+    await syncHostWorkspaceFromSandbox({
+      sandbox,
+      sandboxWorkDir,
+      hostWorkDir,
+    });
+    // On a case-insensitive filesystem, probing the `AGENTS.MD` alias must
+    // not delete `AGENTS.md` before it is compared and rewritten.
+    expect(presentDuringRead).toEqual([true]);
+    expect(readFileSync(path.join(hostWorkDir, 'AGENTS.md'), 'utf8')).toBe(
+      '# Same',
+    );
+    expect(existsSync(path.join(hostWorkDir, 'CLAUDE.md'))).toBe(false);
+  });
+
   it('skips writes when scoped content is already up to date', async () => {
     writeFileSync(path.join(hostWorkDir, 'AGENTS.md'), '# Same');
     const { sandbox } = makeSandbox({
