@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readUIMessageStream } from 'ai';
+import { readUIMessageStream, uiMessageChunkSchema } from 'ai';
 import { InvalidOptionError, TurnError } from './errors.js';
 import type { RunResult, RunUsage } from './types.js';
 import {
@@ -208,6 +208,37 @@ describe('createUIMessageChunkConverter', () => {
       errorText: 'An error occurred.',
     });
   });
+
+  it.each(['boom', { message: 42 }, { message: null }])(
+    'masks non-string onError results for tool failure %j',
+    async error => {
+      const converter = createUIMessageChunkConverter({
+        onError: value => (value as Error).message,
+      });
+      const chunks = converter.handlePart({
+        type: 'tool-error',
+        toolCallId: 'call-1',
+        toolName: 'weather',
+        error,
+      });
+      const chunk = chunks.at(-1);
+      expect(chunk).toEqual({
+        type: 'tool-output-error',
+        toolCallId: 'call-1',
+        errorText: 'An error occurred.',
+      });
+      const validateChunk = uiMessageChunkSchema().validate;
+      if (typeof validateChunk !== 'function') {
+        throw new Error('uiMessageChunkSchema no longer exposes validate()');
+      }
+      const wireChunk: unknown = JSON.parse(JSON.stringify(chunk));
+      expect((await validateChunk(wireChunk)).success).toBe(true);
+      expect(converter.fail(error).at(-1)).toEqual({
+        type: 'error',
+        errorText: 'An error occurred.',
+      });
+    },
+  );
 
   it.each(['names-only', { weather: 'names-only' }] as const)(
     'masks tool failures without calling onError for names-only policy %j',

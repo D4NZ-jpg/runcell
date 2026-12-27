@@ -142,7 +142,8 @@ Failed tools emit `tool-output-error` with their call ID, so the UI can finish
 that tool even if the model recovers and the run succeeds. `onError` formats
 these errors for fully visible tools; `'names-only'` always sends generic
 `"An error occurred."` text without calling `onError`, and hidden tools send
-no error chunk. If `onError` throws, the stream uses the same generic text.
+no error chunk. If `onError` throws or returns a non-string value, the stream
+uses the same generic text.
 
 Standard `ResponseInit` fields (`status`, `statusText`, `headers`) are also
 accepted by `toUIMessageStreamResponse`.
