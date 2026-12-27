@@ -218,6 +218,50 @@ describe('syncHostWorkspaceFromSandbox', () => {
     ).rejects.toThrow('find: permission denied');
   });
 
+  it('accepts a listing that GNU find -L only failed with loop diagnostics', async () => {
+    const { sandbox, run } = makeSandbox({
+      directories: ['.pi', '.pi/skills', '.pi/skills/demo'],
+      files: { '.pi/skills/demo/SKILL.md': '# Demo skill' },
+    });
+    run.mockResolvedValueOnce({
+      exitCode: 1,
+      stdout: listingOutput({
+        directories: ['.pi', '.pi/skills', '.pi/skills/demo'],
+        files: ['.pi/skills/demo/SKILL.md'],
+      }),
+      stderr: [
+        "find: File system loop detected; './.pi/self' is part of the same file system loop as './.pi'.",
+        "find: Symbolic link './.pi/skills/demo/again' is part of a loop in the directory hierarchy; we have already visited the directory to which it points.",
+        "find: File system loop detected; './.pi/self' is part of the same file system loop as './.pi'.",
+        '',
+      ].join('\n'),
+    });
+    await syncHostWorkspaceFromSandbox({ sandbox, sandboxWorkDir, hostWorkDir });
+    expect(
+      readFileSync(path.join(hostWorkDir, '.pi/skills/demo/SKILL.md'), 'utf8'),
+    ).toBe('# Demo skill');
+  });
+
+  it('fails the sync when find reports a loop and another error', async () => {
+    const { sandbox, run } = makeSandbox({
+      directories: ['.pi'],
+      files: { '.pi/SYSTEM.md': '# System' },
+    });
+    run.mockResolvedValueOnce({
+      exitCode: 1,
+      stdout: listingOutput({ directories: ['.pi'], files: ['.pi/SYSTEM.md'] }),
+      stderr: [
+        "find: File system loop detected; './.pi/self' is part of the same file system loop as './.pi'.",
+        "find: './.pi/skills/locked': Permission denied",
+        '',
+      ].join('\n'),
+    });
+    await expect(
+      syncHostWorkspaceFromSandbox({ sandbox, sandboxWorkDir, hostWorkDir }),
+    ).rejects.toThrow('Permission denied');
+    expect(existsSync(path.join(hostWorkDir, '.pi'))).toBe(false);
+  });
+
   it('leaves out-of-scope local files untouched and never reads them', async () => {
     mkdirSync(path.join(hostWorkDir, 'node_modules', 'pkg'), {
       recursive: true,
@@ -367,6 +411,59 @@ describe('syncHostWorkspaceFromSandbox', () => {
       );
       expect(existsSync(path.join(hostWorkDir, 'src'))).toBe(false);
     });
+
+    it('mirrors real files and skips links, which its find cannot follow', async () => {
+      const sandbox = await createJustBashNetworkSandboxSession();
+      const workDir = '/sandbox/work';
+      await sandbox.run({
+        command: [
+          `mkdir -p ${workDir}/skills/demo ${workDir}/templates ${workDir}/.pi/skills/real ${workDir}/.pi/prompts ${workDir}/.agents`,
+          `printf '# Linked skill' > ${workDir}/skills/demo/SKILL.md`,
+          `printf '# Real skill' > ${workDir}/.pi/skills/real/SKILL.md`,
+          `printf '# Prompt' > ${workDir}/templates/review.md`,
+          `printf '# System' > ${workDir}/.agents/SYSTEM.md`,
+          `ln -s ../skills/ ${workDir}/.agents/skills`,
+          `ln -s ../../templates/review.md ${workDir}/.pi/prompts/review.md`,
+          `ln -s . ${workDir}/.pi/self`,
+          `ln -s nowhere ${workDir}/.agents/dangling`,
+        ].join(' && '),
+      });
+      // A real directory mirrored earlier that the workspace turned into a link.
+      mkdirSync(path.join(hostWorkDir, '.agents', 'skills', 'demo'), {
+        recursive: true,
+      });
+      writeFileSync(
+        path.join(hostWorkDir, '.agents', 'skills', 'demo', 'SKILL.md'),
+        'stale',
+      );
+
+      await syncHostWorkspaceFromSandbox({
+        sandbox,
+        sandboxWorkDir: workDir,
+        hostWorkDir,
+      });
+
+      expect(
+        readFileSync(
+          path.join(hostWorkDir, '.pi', 'skills', 'real', 'SKILL.md'),
+          'utf8',
+        ),
+      ).toBe('# Real skill');
+      expect(
+        readFileSync(path.join(hostWorkDir, '.agents', 'SYSTEM.md'), 'utf8'),
+      ).toBe('# System');
+      expect(existsSync(path.join(hostWorkDir, '.agents', 'skills'))).toBe(
+        false,
+      );
+      expect(
+        existsSync(path.join(hostWorkDir, '.pi', 'prompts', 'review.md')),
+      ).toBe(false);
+      expect(existsSync(path.join(hostWorkDir, '.pi', 'self'))).toBe(false);
+      expect(existsSync(path.join(hostWorkDir, '.agents', 'dangling'))).toBe(
+        false,
+      );
+      expect(existsSync(path.join(hostWorkDir, 'skills'))).toBe(false);
+    });
   });
 
   describe.each(hostShells)('with host shell %s', shell => {
@@ -388,6 +485,7 @@ describe('syncHostWorkspaceFromSandbox', () => {
         path.join(rootDir, '.pi', 'skills', 'demo', 'SKILL.md'),
         '# Pi skill',
       );
+      mkdirSync(path.join(rootDir, '.pi', 'prompts'));
       mkdirSync(path.join(rootDir, 'elsewhere', 'skills', 'linked'), {
         recursive: true,
       });
@@ -395,40 +493,101 @@ describe('syncHostWorkspaceFromSandbox', () => {
         path.join(rootDir, 'elsewhere', 'skills', 'linked', 'SKILL.md'),
         '# Linked skill',
       );
+      mkdirSync(path.join(rootDir, 'elsewhere', 'skills', 'rel'));
+      mkdirSync(path.join(rootDir, 'templates'));
+      writeFileSync(path.join(rootDir, 'templates', 'SKILL.md'), '# Template');
+      writeFileSync(path.join(rootDir, 'templates', 'review.md'), '# Prompt');
       mkdirSync(path.join(rootDir, '.agents'));
+      writeFileSync(path.join(rootDir, '.agents', 'SYSTEM.md'), '# System');
+      // Links to links, a target ending with a slash, relative and absolute
+      // aliases of one config directory inside the other, an absolute link
+      // to a tree holding a relative link, a linked file, a dangling link,
+      // and loops back to an ancestor: at the config root, inside a skill
+      // directory, and through an alias of the workspace root.
+      symlinkSync('skills/', path.join(rootDir, 'elsewhere', 'skills-link'));
       symlinkSync(
-        path.join('..', 'elsewhere', 'skills'),
+        path.join('..', 'elsewhere', 'skills-link'),
         path.join(rootDir, '.agents', 'skills'),
+      );
+      symlinkSync(
+        path.join('..', '..', '..', 'templates', 'SKILL.md'),
+        path.join(rootDir, 'elsewhere', 'skills', 'rel', 'SKILL.md'),
+      );
+      symlinkSync(
+        path.join('..', '.agents'),
+        path.join(rootDir, '.pi', 'alias'),
+      );
+      symlinkSync(
+        path.join(rootDir, '.agents'),
+        path.join(rootDir, '.pi', 'agents'),
+      );
+      symlinkSync(
+        path.join(rootDir, 'elsewhere', 'skills'),
+        path.join(rootDir, '.pi', 'abs'),
+      );
+      symlinkSync(
+        path.join('..', '..', 'templates', 'review.md'),
+        path.join(rootDir, '.pi', 'prompts', 'review.md'),
+      );
+      symlinkSync('nowhere', path.join(rootDir, '.agents', 'dangling'));
+      symlinkSync('.', path.join(rootDir, '.pi', 'self'));
+      symlinkSync('.', path.join(rootDir, '.pi', 'skills', 'demo', 'again'));
+      symlinkSync('.', path.join(rootDir, 'www'));
+      symlinkSync(
+        path.join('..', 'www', '.pi'),
+        path.join(rootDir, '.pi', 'x'),
       );
       writeFileSync(path.join(rootDir, 'AGENTS.md'), '# Agents');
       writeFileSync(path.join(rootDir, 'AGENTS.override.md'), '# Override');
       writeFileSync(path.join(rootDir, 'index.ts'), 'export {};');
 
-      await syncHostWorkspaceFromSandbox({
-        sandbox: makeShellSandbox(shell, rootDir),
-        sandboxWorkDir: rootDir,
-        hostWorkDir,
-      });
+      const mirrored = {
+        '.pi/skills/demo/SKILL.md': '# Pi skill',
+        '.pi/prompts/review.md': '# Prompt',
+        '.pi/alias/SYSTEM.md': '# System',
+        '.pi/alias/skills/linked/SKILL.md': '# Linked skill',
+        '.pi/agents/SYSTEM.md': '# System',
+        '.pi/agents/skills/linked/SKILL.md': '# Linked skill',
+        '.pi/abs/linked/SKILL.md': '# Linked skill',
+        '.pi/abs/rel/SKILL.md': '# Template',
+        '.agents/SYSTEM.md': '# System',
+        '.agents/skills/linked/SKILL.md': '# Linked skill',
+        '.agents/skills/rel/SKILL.md': '# Template',
+        'AGENTS.md': '# Agents',
+        'AGENTS.override.md': '# Override',
+      };
+      const absent = [
+        'index.ts',
+        'skills',
+        'elsewhere',
+        'templates',
+        'www',
+        '.agents/dangling',
+        '.pi/self/skills',
+        '.pi/skills/demo/again/SKILL.md',
+        '.pi/x/skills',
+        '.pi/x/x',
+      ];
 
-      expect(
-        readFileSync(
-          path.join(hostWorkDir, '.pi', 'skills', 'demo', 'SKILL.md'),
-          'utf8',
-        ),
-      ).toBe('# Pi skill');
-      expect(
-        readFileSync(
-          path.join(hostWorkDir, '.agents', 'skills', 'linked', 'SKILL.md'),
-          'utf8',
-        ),
-      ).toBe('# Linked skill');
-      expect(readFileSync(path.join(hostWorkDir, 'AGENTS.md'), 'utf8')).toBe(
-        '# Agents',
-      );
-      expect(
-        readFileSync(path.join(hostWorkDir, 'AGENTS.override.md'), 'utf8'),
-      ).toBe('# Override');
-      expect(existsSync(path.join(hostWorkDir, 'index.ts'))).toBe(false);
+      for (let round = 0; round < 2; round += 1) {
+        await syncHostWorkspaceFromSandbox({
+          sandbox: makeShellSandbox(shell, rootDir),
+          sandboxWorkDir: rootDir,
+          hostWorkDir,
+        });
+        for (const [relativePath, content] of Object.entries(mirrored)) {
+          expect(
+            readFileSync(path.join(hostWorkDir, relativePath), 'utf8'),
+            relativePath,
+          ).toBe(content);
+        }
+        for (const relativePath of absent) {
+          expect(
+            existsSync(path.join(hostWorkDir, relativePath)),
+            relativePath,
+          ).toBe(false);
+        }
+      }
     });
 
     it.skipIf(process.getuid?.() === 0)(
