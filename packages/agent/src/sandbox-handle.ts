@@ -121,13 +121,6 @@ export interface VirtualSandboxOptions {
 }
 
 /**
- * Create a caller-owned sandbox handle on any configured backend. The handle
- * can be passed to multiple {@link Agent.run} calls to share one live
- * workspace; the caller must eventually call {@link Sandbox.destroy}.
- *
- * Defaults to the bundled virtual sandbox.
- */
-/**
  * Destroy a sandbox session, or stop it when it has no `destroy`.
  * `@ai-sdk/harness` now types `destroy` as required, but `type: 'custom'`
  * providers are user code that may predate that, so the fallback stays.
@@ -139,6 +132,13 @@ export function disposeSandboxSession(session: {
   return Promise.resolve(session.destroy ? session.destroy() : session.stop());
 }
 
+/**
+ * Create a caller-owned sandbox handle on any configured backend. The handle
+ * can be passed to multiple {@link Agent.run} calls to share one live
+ * workspace; the caller must eventually call {@link Sandbox.destroy}.
+ *
+ * Defaults to the bundled virtual sandbox.
+ */
 export async function createSandbox(
   option: SandboxOption = { type: 'virtual' },
 ): Promise<Sandbox> {
