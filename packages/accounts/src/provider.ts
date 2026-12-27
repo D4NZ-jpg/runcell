@@ -30,7 +30,14 @@ export type LoginPoll =
       label?: string;
       plan?: string;
     }
-  | { status: 'failed'; message: string };
+  | {
+      status: 'failed';
+      /**
+       * For a wrapper of the provider that logs it. The package reports
+       * the failure as `unknown` and does not log the message.
+       */
+      message?: string;
+    };
 
 /** Why a run failed, when its account is the cause. */
 export type AccountFailure =
