@@ -139,6 +139,14 @@ for (const type of ['virtual', 'host'] as const) {
       );
     });
 
+    it('reads and writes names beginning with two dots without accepting parent traversal', async () => {
+      await ops.writeFile('..data/file', 'hit');
+      expect((await ops.readBuffer('..data/file')).toString()).toBe('hit');
+      await expect(ops.writeFile('../escape', 'bad')).rejects.toThrow(
+        /escapes/,
+      );
+    });
+
     it('executes bash and supports read, edit and access', async () => {
       const chunks: Buffer[] = [];
       expect(
