@@ -56,7 +56,7 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
           ...Array.from({ length: 6 }, () =>
             createPostgresCredentialStore({
               pool,
-              table: credentialsTable,
+              table: `public.${credentialsTable}`,
             }).withLock('k', () => Promise.resolve({ result: 0 })),
           ),
         ]);

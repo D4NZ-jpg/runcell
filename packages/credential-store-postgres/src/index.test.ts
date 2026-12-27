@@ -791,8 +791,12 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
     const { default: pg } = await import('pg');
     const pool = new pg.Pool({ connectionString: pgUrl, max: 10 });
     const table = `runcell_credentials_test_ddl_${Date.now()}`;
-    const stores = Array.from({ length: 8 }, () =>
-      createPostgresCredentialStore({ pool, table }),
+    // Both spellings name the same relation and must take the same lock.
+    const stores = Array.from({ length: 8 }, (_, i) =>
+      createPostgresCredentialStore({
+        pool,
+        table: i % 2 ? table : `public.${table}`,
+      }),
     );
 
     try {
