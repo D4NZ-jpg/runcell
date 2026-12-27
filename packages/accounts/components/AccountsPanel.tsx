@@ -20,8 +20,9 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
   const [dialog, setDialog] = useState<OpenDialog>();
   const [enablingId, setEnablingId] = useState<string>();
   const [hasActionFailed, setHasActionFailed] = useState(false);
-  const close = () => {
-    setDialog(undefined);
+  /** A request that ends late must not close the dialog that replaced it. */
+  const close = (opened: OpenDialog) => {
+    setDialog(current => (current === opened ? undefined : current));
   };
   const connect = (account?: Account) => {
     setDialog(account ? { type: 'connect', account } : { type: 'connect' });
@@ -131,14 +132,18 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
           endpoint={endpoint}
           account={dialog.account}
           onConnected={() => void refresh()}
-          onClose={close}
+          onClose={() => {
+            close(dialog);
+          }}
         />
       )}
       {dialog?.type === 'disable' && (
         <DisableAccountDialog
           account={dialog.account}
           onDisable={reason => actions.disable(dialog.account.id, reason)}
-          onClose={close}
+          onClose={() => {
+            close(dialog);
+          }}
         />
       )}
     </section>

@@ -227,6 +227,35 @@ describe('AccountsPanel', () => {
     expect(text()).toContain('This data may be old.');
   });
 
+  it('leaves a new dialog open when a cancelled disable finishes', async () => {
+    const context = setup();
+    await context.add('a');
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>(resolve => (release = resolve));
+    onAction = async (action, respond) => {
+      if (action === 'disable') await gate;
+      return respond();
+    };
+    await render(context);
+    await until(() => text().includes('1 of 1 enabled accounts ready'));
+
+    await click('Use a');
+    await type('maintenance');
+    await click('Disable');
+    await click('Cancel');
+    context.fake.answerPoll({ status: 'pending' });
+    await click('Add account');
+    await click('Get code');
+    await until(() => text().includes('CODE'));
+
+    release();
+    await until(() => text().includes('No account is ready'));
+    await act(() => new Promise(resolve => setTimeout(resolve, 20)));
+    expect(text()).toContain('CODE');
+    context.fake.approve('b');
+    await until(() => text().includes('b@example.com is connected'));
+  });
+
   it('shows quota left, and a mark for even use', async () => {
     const context = setup();
     await context.add('a');
