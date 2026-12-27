@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   AgentSession,
   ResourceLoader,
@@ -19,6 +19,7 @@ import {
   PI_SILENT_TURN_ABORT_REASON,
   PiExtensionError,
   type PiResourceLoaderOptions,
+  type CreatePiSessionInput,
 } from './pi-session';
 import { toolContent } from './tool-content';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
@@ -190,6 +191,21 @@ describe('createPiSession', () => {
       await session.doDestroy();
     }
   });
+  // Sessions opened through `openPiSession` are destroyed after the test,
+  // including when an assertion fails, so no VFS mount or host mirror leaks.
+  const openSessions: HarnessV1Session[] = [];
+  afterEach(async () => {
+    for (const session of openSessions.splice(0)) {
+      await session.doDestroy();
+    }
+  });
+  async function openPiSession(
+    input: CreatePiSessionInput,
+  ): Promise<HarnessV1Session> {
+    const session = await createPiSession(input);
+    openSessions.push(session);
+    return session;
+  }
 
   it('uses the explicit provider identity only for fresh journals', async () => {
     piMock.session = createPiAgentSession();
@@ -821,7 +837,7 @@ describe('createPiSession', () => {
     piMock.session = createPiAgentSession({ abort, prompt });
 
     const sandboxSession = createSandboxSession();
-    const session = await createPiSession({
+    const session = await openPiSession({
       sessionId: 'session-1',
       sandboxSession,
       sessionWorkDir: '/sandbox/work',
@@ -845,7 +861,7 @@ describe('createPiSession', () => {
     });
     expect(abort).not.toHaveBeenCalled();
 
-    const resumedSession = await createPiSession({
+    const resumedSession = await openPiSession({
       sessionId: 'session-1',
       sandboxSession,
       sessionWorkDir: '/sandbox/work',
@@ -1006,7 +1022,7 @@ describe('createPiSession', () => {
     });
     piMock.session = createPiAgentSession({ prompt });
 
-    const session = await createPiSession({
+    const session = await openPiSession({
       sessionId: 'session-tool-content',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-tool-content',
@@ -1078,7 +1094,7 @@ describe('createPiSession', () => {
       }),
     });
 
-    const session = await createPiSession({
+    const session = await openPiSession({
       sessionId: 'session-early-result',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-early-result',
@@ -1126,7 +1142,7 @@ describe('createPiSession', () => {
     });
     piMock.session = createPiAgentSession({ prompt });
 
-    const session = await createPiSession({
+    const session = await openPiSession({
       sessionId: 'session-unknown-result',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-unknown-result',
@@ -1389,7 +1405,7 @@ describe('createPiSession', () => {
     });
     piMock.session = createPiAgentSession({ abort, prompt });
 
-    const session = await createPiSession({
+    const session = await openPiSession({
       sessionId: 'session-silent-abort-tool',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-silent-abort-tool',
@@ -1609,7 +1625,7 @@ describe('createPiSession', () => {
       }),
     });
 
-    const session = await createPiSession({
+    const session = await openPiSession({
       sessionId: 'session-extension-result',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-extension-result',
@@ -1661,7 +1677,7 @@ describe('createPiSession', () => {
     });
     piMock.session = createPiAgentSession({ prompt });
 
-    const session = await createPiSession({
+    const session = await openPiSession({
       sessionId: 'session-tool-error',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-tool-error',
@@ -1708,7 +1724,7 @@ describe('createPiSession', () => {
     });
     piMock.session = createPiAgentSession({ prompt });
 
-    const session = await createPiSession({
+    const session = await openPiSession({
       sessionId: 'session-look-alike',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-look-alike',
