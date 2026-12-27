@@ -263,6 +263,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       await readBuffer(inputPath);
     },
     async exec(command, cwd, input): Promise<{ exitCode: number | null }> {
+      input.signal?.throwIfAborted();
       const controller = new AbortController();
       // `input.timeout` is expressed in seconds (Pi's `bash` tool contract),
       // so convert to milliseconds for `setTimeout`.

@@ -239,6 +239,16 @@ describe('createPiRemoteOps.grepFiles', () => {
 });
 
 describe('createPiRemoteOps.exec', () => {
+  it('does not invoke sandbox.run when the signal is already aborted', async () => {
+    const env = makeOps({});
+    await expect(env.ops.exec('touch started', '.', {
+      onData: () => {},
+      signal: AbortSignal.abort(new Error('cancelled')),
+      timeout: 30,
+    })).rejects.toThrow('cancelled');
+    expect(env.runCalls).toEqual([]);
+  });
+
   it('runs through bash -lc and returns exit code', async () => {
     const env = makeOps({ run: () => ({ stdout: 'hello\n', exitCode: 0 }) });
     const chunks: Buffer[] = [];
