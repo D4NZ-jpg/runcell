@@ -284,11 +284,11 @@ export function translatePiEvent(
     case 'tool_execution_end':
     case 'tool_result': {
       if (!event.toolCallId) return [];
-      const recordedName = state.observedToolNames.get(event.toolCallId);
-      const nativeName = event.toolName;
-      const wire =
-        recordedName ??
-        (nativeName ? resolveToolName(state, nativeName).wire : undefined);
+      // The event's own name wins: parallel calls that share an id would
+      // otherwise all be reported under the last recorded name.
+      const wire = event.toolName
+        ? resolveToolName(state, event.toolName).wire
+        : state.observedToolNames.get(event.toolCallId);
       if (!wire) return [];
       /*
        * Prefer the exact value the host submitted for user-registered tools
