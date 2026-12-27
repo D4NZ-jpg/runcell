@@ -890,15 +890,16 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
     const options = { pool, table, lockTimeoutMs: 100 };
     const store = createPostgresCredentialStore(options);
     const other = createPostgresCredentialStore(options);
+    const order: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    let held: Promise<number> | undefined;
 
     try {
       await store.withLock('k', async () => ({ result: 0 }));
-      const order: string[] = [];
-      let release!: () => void;
-      const gate = new Promise<void>(resolve => {
-        release = resolve;
-      });
-      const held = store.withLock('k', async () => {
+      held = store.withLock('k', async () => {
         order.push('holder-in');
         await gate;
         return { result: 0 };
@@ -926,8 +927,14 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
       }
       expect(order).toEqual(['holder-in', 'later-in', 'later-in']);
     } finally {
-      await pool.query(`DROP TABLE IF EXISTS "${table}"`);
-      await pool.end();
+      // The holder's open transaction would block DROP TABLE.
+      release();
+      await held?.catch(() => undefined);
+      try {
+        await pool.query(`DROP TABLE IF EXISTS "${table}"`);
+      } finally {
+        await pool.end();
+      }
     }
   });
 });
