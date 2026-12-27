@@ -2,6 +2,16 @@ import type { StoredCredential } from 'runcell';
 
 export type OAuthCredential = Extract<StoredCredential, { type: 'oauth' }>;
 
+/** One quota window of an account. */
+export interface QuotaWindow {
+  /** Length of the window, in seconds. Leave out when it is not known. */
+  windowSeconds?: number;
+  usedPercent: number;
+  /** When the window began. Leave out when it is not known. */
+  startsAt?: Date;
+  resetsAt: Date | null;
+}
+
 export interface QuotaReading {
   /** Share of the quota window that blocks first, 0 to 100. */
   usedPercent: number;
@@ -9,6 +19,12 @@ export interface QuotaReading {
   startsAt?: Date;
   resetsAt: Date | null;
   plan?: string;
+  /**
+   * Every window the provider reports. The package picks the window that
+   * blocks first from them, so the fields above describe that window. A
+   * reading without `windows` is one window.
+   */
+  windows?: QuotaWindow[];
 }
 
 /** The provider refuses the login. Trying again with it cannot help. */

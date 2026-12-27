@@ -1,14 +1,39 @@
 import type { PostgresPool } from '@runcell/postgres-credentials';
 import { CredentialError } from 'runcell';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { NoAccountAvailableError } from './accounts.js';
-import { createDatabase, HOUR, poolOf, setup } from './testing.fixture.js';
+import type { QuotaReading } from './provider.js';
+import {
+  accountsSql010,
+  createDatabase,
+  HOUR,
+  poolOf,
+  setup,
+} from './testing.fixture.js';
 
 const request = (triedKeys: string[] = []) => ({
   provider: 'fake',
   runId: 'run',
   triedKeys,
 });
+
+const SHORT = 5 * 3600;
+const WEEK = 7 * 24 * 3600;
+
+/** A short and a weekly window, as Codex reports them. */
+function twoWindows(
+  short: { usedPercent: number; resetsAt: Date | null },
+  weekly: { usedPercent: number; resetsAt: Date | null },
+): QuotaReading {
+  const blocking = short.usedPercent >= 100 ? short : weekly;
+  return {
+    ...blocking,
+    windows: [
+      { windowSeconds: WEEK, ...weekly },
+      { windowSeconds: SHORT, ...short },
+    ],
+  };
+}
 
 describe('device login', () => {
   it('adds an account without exposing or storing its tokens in clear', async () => {
@@ -466,6 +491,7 @@ describe('credentials', () => {
           status: 'paused',
           statusUntil: expect.any(String) as string,
           quota: { usedPercent: 93, startsAt: null },
+          quotas: [{ windowSeconds: null, usedPercent: 93, isBlocking: false }],
         },
       ],
     });
@@ -489,5 +515,384 @@ describe('credentials', () => {
       'account.enabled',
       'pool.recovered',
     ]);
+  });
+});
+
+describe('quota windows', () => {
+  it('lists every window, shortest first, and marks the one that blocks', async () => {
+    const { accounts, add, fake } = setup();
+    await add('a');
+    const shortReset = new Date(Date.now() + 2 * HOUR);
+    const weeklyReset = new Date(Date.now() + 5 * 24 * HOUR);
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 100, resetsAt: shortReset },
+        { usedPercent: 60, resetsAt: weeklyReset },
+      ),
+    );
+    await accounts.check();
+
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [
+        {
+          status: 'exhausted',
+          statusUntil: shortReset.toISOString(),
+          quota: { usedPercent: 100, resetsAt: shortReset.toISOString() },
+          quotas: [
+            {
+              windowSeconds: SHORT,
+              usedPercent: 100,
+              startsAt: null,
+              resetsAt: shortReset.toISOString(),
+              isBlocking: true,
+            },
+            {
+              windowSeconds: WEEK,
+              usedPercent: 60,
+              resetsAt: weeklyReset.toISOString(),
+              isBlocking: false,
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('counts a window whose reset has passed as unknown', async () => {
+    const { accounts, add, fake } = setup();
+    await add('a');
+    const weeklyReset = new Date(Date.now() + 5 * 24 * HOUR);
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 100, resetsAt: new Date(Date.now() - 1000) },
+        { usedPercent: 40, resetsAt: weeklyReset },
+      ),
+    );
+    await accounts.check();
+
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [
+        {
+          status: 'ready',
+          quota: { usedPercent: 40, resetsAt: weeklyReset.toISOString() },
+          quotas: [{ windowSeconds: WEEK, usedPercent: 40 }],
+        },
+      ],
+    });
+  });
+
+  it('ends an exhaustion that a run reports at the reset of the fullest window', async () => {
+    const { accounts, add, fake } = setup();
+    const shortReset = new Date(Date.now() + 2 * HOUR);
+    const weeklyReset = new Date(Date.now() + 5 * 24 * HOUR);
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 97, resetsAt: shortReset },
+        { usedPercent: 40, resetsAt: weeklyReset },
+      ),
+    );
+    await add('a');
+    fake.provider.classifyFailure = () => ({
+      kind: 'exhausted',
+      resetsAt: null,
+    });
+    const lease = await poolOf(accounts).acquire(request());
+    await lease.release({ error: new Error('usage limit') });
+
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [
+        {
+          status: 'exhausted',
+          statusUntil: shortReset.toISOString(),
+          quotas: [
+            { windowSeconds: SHORT, usedPercent: 100, isBlocking: true },
+            { windowSeconds: WEEK, usedPercent: 40, isBlocking: false },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('stays exhausted by a full window without a reset when another full one has expired', async () => {
+    const { accounts, add, fake } = setup();
+    await add('a');
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 100, resetsAt: new Date(Date.now() - 1000) },
+        { usedPercent: 100, resetsAt: null },
+      ),
+    );
+    await accounts.check();
+
+    const {
+      accounts: [account],
+    } = await accounts.list();
+    expect(account).toMatchObject({
+      status: 'exhausted',
+      quotas: [{ windowSeconds: WEEK, usedPercent: 100, isBlocking: true }],
+    });
+    expect(Date.parse(account?.statusUntil ?? '')).toBeGreaterThan(Date.now());
+    await expect(poolOf(accounts).acquire(request())).rejects.toThrow(
+      NoAccountAvailableError,
+    );
+  });
+
+  it('counts an exhaustion against the window whose reset the run reports', async () => {
+    const { accounts, add, fake } = setup();
+    const shortReset = new Date(Date.now() + 2 * HOUR);
+    const weeklyReset = new Date(Date.now() + 5 * 24 * HOUR);
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 70, resetsAt: shortReset },
+        { usedPercent: 90, resetsAt: weeklyReset },
+      ),
+    );
+    await add('a');
+    const reported = new Date(shortReset.getTime() + 60_000);
+    fake.provider.classifyFailure = () => ({
+      kind: 'exhausted',
+      resetsAt: reported,
+    });
+    const lease = await poolOf(accounts).acquire(request());
+    await lease.release({ error: new Error('usage limit') });
+
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [
+        {
+          status: 'exhausted',
+          statusUntil: reported.toISOString(),
+          quotas: [
+            {
+              windowSeconds: SHORT,
+              usedPercent: 100,
+              resetsAt: reported.toISOString(),
+              isBlocking: true,
+            },
+            {
+              windowSeconds: WEEK,
+              usedPercent: 90,
+              resetsAt: weeklyReset.toISOString(),
+              isBlocking: false,
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('counts an exhaustion against the short window when only the weekly reset is known', async () => {
+    const { accounts, add, fake } = setup();
+    const weeklyReset = new Date(Date.now() + 5 * 24 * HOUR);
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 12, resetsAt: null },
+        { usedPercent: 90, resetsAt: weeklyReset },
+      ),
+    );
+    await add('a');
+    const reported = new Date(Date.now() + 4 * HOUR);
+    fake.provider.classifyFailure = () => ({
+      kind: 'exhausted',
+      resetsAt: reported,
+    });
+    const lease = await poolOf(accounts).acquire(request());
+    await lease.release({ error: new Error('usage limit') });
+
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [
+        {
+          status: 'exhausted',
+          statusUntil: reported.toISOString(),
+          quotas: [
+            {
+              windowSeconds: SHORT,
+              usedPercent: 100,
+              resetsAt: reported.toISOString(),
+              isBlocking: true,
+            },
+            {
+              windowSeconds: WEEK,
+              usedPercent: 90,
+              resetsAt: weeklyReset.toISOString(),
+              isBlocking: false,
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('stays exhausted by a full window without a reset after a full dated one resets', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { accounts, add, fake } = setup();
+      await add('a');
+      fake.quota.set(
+        'a',
+        twoWindows(
+          { usedPercent: 100, resetsAt: new Date(Date.now() + 10 * 60_000) },
+          { usedPercent: 100, resetsAt: null },
+        ),
+      );
+      await accounts.check();
+      await expect(accounts.list()).resolves.toMatchObject({
+        accounts: [
+          {
+            status: 'exhausted',
+            quotas: [{ isBlocking: false }, { isBlocking: true }],
+          },
+        ],
+      });
+
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      await expect(accounts.list()).resolves.toMatchObject({
+        accounts: [
+          {
+            status: 'exhausted',
+            quotas: [
+              { windowSeconds: WEEK, usedPercent: 100, isBlocking: true },
+            ],
+          },
+        ],
+      });
+      await expect(poolOf(accounts).acquire(request())).rejects.toThrow(
+        NoAccountAvailableError,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('takes a reading with an empty list of windows as one window', async () => {
+    const { accounts, add, fake } = setup();
+    const resetsAt = new Date(Date.now() + HOUR);
+    fake.quota.set('a', { usedPercent: 40, resetsAt, windows: [] });
+    await add('a');
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [{ quotas: [{ windowSeconds: null, usedPercent: 40 }] }],
+    });
+  });
+
+  it('balances runs by the fullest window', async () => {
+    const { accounts, add, fake } = setup();
+    const shortReset = new Date(Date.now() + 2 * HOUR);
+    const weeklyReset = new Date(Date.now() + 5 * 24 * HOUR);
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 95, resetsAt: shortReset },
+        { usedPercent: 10, resetsAt: weeklyReset },
+      ),
+    );
+    fake.quota.set(
+      'b',
+      twoWindows(
+        { usedPercent: 10, resetsAt: shortReset },
+        { usedPercent: 50, resetsAt: weeklyReset },
+      ),
+    );
+    await add('a');
+    const { id } = await add('b');
+    // Lands on `a` by its weekly window (90 % left), on `b` by its fullest.
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.3);
+    const lease = await poolOf(accounts).acquire(request());
+    random.mockRestore();
+    expect(lease.key).toBe(`account:${id}`);
+  });
+
+  it('picks the soonest reset by the longest window', async () => {
+    const { accounts, add, fake } = setup({ strategy: 'soonest-reset' });
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 10, resetsAt: new Date(Date.now() + HOUR) },
+        { usedPercent: 10, resetsAt: new Date(Date.now() + 6 * 24 * HOUR) },
+      ),
+    );
+    fake.quota.set(
+      'b',
+      twoWindows(
+        { usedPercent: 10, resetsAt: new Date(Date.now() + 4 * HOUR) },
+        { usedPercent: 10, resetsAt: new Date(Date.now() + 2 * 24 * HOUR) },
+      ),
+    );
+    await add('a');
+    const { id } = await add('b');
+    const lease = await poolOf(accounts).acquire(request());
+    expect(lease.key).toBe(`account:${id}`);
+  });
+});
+
+describe('schema upgrade', () => {
+  it('adds the columns of this version to the table of 0.1.0', async () => {
+    const { accounts, add, fake, sql, tables } = setup();
+    await sql.exec(accountsSql010(tables.table));
+    const shortReset = new Date(Date.now() + 2 * HOUR);
+    const weeklyReset = new Date(Date.now() + 5 * 24 * HOUR);
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 30, resetsAt: shortReset },
+        { usedPercent: 60, resetsAt: weeklyReset },
+      ),
+    );
+    await add('a');
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [{ quotas: [{ usedPercent: 30 }, { usedPercent: 60 }] }],
+    });
+
+    // A process on 0.1.0 writes the window that blocks first, and no more.
+    const write010 = (usedPercent: number, exhaustedUntil: Date | null) =>
+      sql.query(
+        `UPDATE "${tables.table}" SET quota_used_percent = $1::float8,
+           quota_resets_at = $2::timestamptz, exhausted_until = $3::timestamptz,
+           quota_starts_at = $4::timestamptz WHERE name = 'a'`,
+        [
+          usedPercent,
+          weeklyReset.toISOString(),
+          exhaustedUntil?.toISOString() ?? null,
+          new Date(weeklyReset.getTime() - WEEK * 1000).toISOString(),
+        ],
+      );
+    await write010(95, null);
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [
+        {
+          status: 'ready',
+          quota: { usedPercent: 95, resetsAt: weeklyReset.toISOString() },
+          quotas: [{ windowSeconds: WEEK, usedPercent: 95, isBlocking: false }],
+        },
+      ],
+    });
+    fake.quota.set(
+      'b',
+      twoWindows(
+        { usedPercent: 10, resetsAt: shortReset },
+        { usedPercent: 10, resetsAt: weeklyReset },
+      ),
+    );
+    const { id } = await add('b');
+    // By its stored windows `a` has 40 % left, by the newer columns 5 %.
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.3);
+    const lease = await poolOf(accounts).acquire(request());
+    random.mockRestore();
+    expect(lease.key).toBe(`account:${id}`);
+
+    await write010(100, weeklyReset);
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [
+        {
+          status: 'exhausted',
+          quotas: [{ windowSeconds: WEEK, usedPercent: 100, isBlocking: true }],
+        },
+        { name: 'b', status: 'ready' },
+      ],
+    });
   });
 });

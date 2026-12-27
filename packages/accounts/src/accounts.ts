@@ -30,6 +30,7 @@ import {
 } from './provider.js';
 import type {
   Account,
+  AccountQuota,
   AccountsSnapshot,
   AccountStatus,
   DeviceLogin,
@@ -39,6 +40,13 @@ import type {
 } from './protocol.js';
 import { openDatabase, type AccountRow } from './database.js';
 import {
+  blockingOf,
+  deadlineOf,
+  quotaOf,
+  windowsOf,
+  type StoredWindow,
+} from './quota.js';
+import {
   pickCandidate,
   validateStrategy,
   type AccountStrategy,
@@ -46,7 +54,6 @@ import {
 
 const LOW_QUOTA_PERCENT = 90;
 const DEFAULT_PAUSE_MS = 30_000;
-const UNKNOWN_RESET_MS = 60 * 60_000;
 const QUOTA_WRITE_INTERVAL_MS = 30_000;
 /** How long this process skips an account it could not use or update. */
 const EXCLUSION_MS = 5 * 60_000;
@@ -258,13 +265,25 @@ export function createAccounts<W extends string = string>(
     }
   };
 
-  const recordQuota = async (accountId: string, reading: QuotaReading) => {
+  const recordQuota = (accountId: string, reading: QuotaReading) =>
+    recordWindows(accountId, windowsOf(reading), reading.plan);
+
+  /** Stores the windows that are still known, and the one `quota` reports. */
+  const recordWindows = async (
+    accountId: string,
+    reported: StoredWindow[],
+    plan?: string,
+  ) => {
+    const windows = reported.filter(isKnown);
+    const blocking = blockingOf(windows);
+    const quota = quotaOf(windows);
     await db.setQuota(accountId, {
-      ...reading,
-      exhaustedUntil:
-        reading.usedPercent >= 100
-          ? (reading.resetsAt ?? new Date(Date.now() + UNKNOWN_RESET_MS))
-          : null,
+      usedPercent: quota?.usedPercent ?? null,
+      startsAt: quota?.startsAt ?? null,
+      resetsAt: quota?.resetsAt ?? null,
+      windows,
+      exhaustedUntil: blocking ? new Date(deadlineOf(blocking)) : null,
+      ...(plan ? { plan } : {}),
     });
     await announce(accountId);
   };
@@ -329,9 +348,7 @@ export function createAccounts<W extends string = string>(
         (unpaused.length ? unpaused : candidates).map(async candidate => ({
           id: candidate.id,
           usedPercent: usedPercentOf(candidate),
-          resetsAt: isFuture(candidate.quotaResetsAt)
-            ? candidate.quotaResetsAt
-            : null,
+          resetsAt: knownWindowsOf(candidate).at(-1)?.resetsAt ?? null,
           demand: await demandOf(candidate),
         })),
       ),
@@ -382,13 +399,10 @@ export function createAccounts<W extends string = string>(
         return;
       }
       if (!failure.resetsAt && isFuture(latest.exhaustedUntil)) return;
-      const known = isFuture(latest.quotaResetsAt)
-        ? latest.quotaResetsAt
-        : null;
-      await recordQuota(row.id, {
-        usedPercent: 100,
-        resetsAt: failure.resetsAt ?? known,
-      });
+      await recordWindows(
+        row.id,
+        exhaustedWindows(knownWindowsOf(latest), failure.resetsAt),
+      );
     };
 
     inFlight.set(row.id, (inFlight.get(row.id) ?? 0) + 1);
@@ -844,10 +858,76 @@ function isUsable(row: AccountRow): boolean {
   return ['ready', 'paused'].includes(statusOf(row).status);
 }
 
-/** The last known use, or `null` when that window has ended. */
+/** Its reset has not passed. */
+function isKnown(window: StoredWindow): boolean {
+  return window.resetsAt === null || isFuture(window.resetsAt);
+}
+
+/**
+ * The windows whose reset has not passed, shortest first. A process on 0.1.0
+ * writes only the columns of the window that `quota` reports, so when they
+ * differ from the stored windows, they are newer and the only reading.
+ */
+function knownWindowsOf(row: AccountRow): StoredWindow[] {
+  const stored = row.quotaWindows;
+  const windows =
+    stored && matchesColumns(quotaOf(stored), row)
+      ? stored
+      : row.quotaUsedPercent === null
+        ? []
+        : windowsOf({
+            usedPercent: row.quotaUsedPercent,
+            startsAt: row.quotaStartsAt ?? undefined,
+            resetsAt: row.quotaResetsAt,
+          });
+  return windows.filter(isKnown);
+}
+
+function matchesColumns(
+  quota: StoredWindow | undefined,
+  row: AccountRow,
+): boolean {
+  const time = (date: Date | null | undefined) => date?.getTime() ?? null;
+  return (
+    (quota?.usedPercent ?? null) === row.quotaUsedPercent &&
+    time(quota?.startsAt) === time(row.quotaStartsAt) &&
+    time(quota?.resetsAt) === time(row.quotaResetsAt)
+  );
+}
+
+/** The use of the fullest window, which blocks first. */
 function usedPercentOf(row: AccountRow): number | null {
-  if (row.quotaResetsAt && !isFuture(row.quotaResetsAt)) return null;
-  return row.quotaUsedPercent;
+  const used = knownWindowsOf(row).map(window => window.usedPercent);
+  return used.length ? Math.max(...used) : null;
+}
+
+/**
+ * The windows after a run ran out of quota. The run does not say which one:
+ * it is the shortest window that can end at the reported reset, or else the
+ * fullest one. It is full until the reported reset, or its own.
+ */
+function exhaustedWindows(
+  windows: StoredWindow[],
+  resetsAt: Date | null,
+): StoredWindow[] {
+  const canEndAt = (window: StoredWindow, reported: Date) => {
+    const from = window.resetsAt?.getTime() ?? Date.now();
+    const length = (window.windowSeconds ?? Infinity) * 1000;
+    return Math.abs(reported.getTime() - from) <= length;
+  };
+  const [fullest] = [...windows].sort((a, b) => b.usedPercent - a.usedPercent);
+  const ranOut =
+    (resetsAt && windows.find(window => canEndAt(window, resetsAt))) ?? fullest;
+  if (!ranOut) {
+    return [
+      { windowSeconds: null, usedPercent: 100, startsAt: null, resetsAt },
+    ];
+  }
+  return windows.map(window =>
+    window === ranOut
+      ? { ...window, usedPercent: 100, resetsAt: resetsAt ?? window.resetsAt }
+      : window,
+  );
 }
 
 function nextResetOf(rows: readonly AccountRow[]): Date | null {
@@ -861,25 +941,37 @@ function nextResetOf(rows: readonly AccountRow[]): Date | null {
 
 function toAccount(row: AccountRow): Account {
   const { status, since, until } = statusOf(row);
-  const usedPercent = usedPercentOf(row);
+  const windows = knownWindowsOf(row);
+  const quota = quotaOf(windows);
+  const blocking = status === 'exhausted' ? blockingOf(windows) : undefined;
   return {
     id: row.id,
     name: row.name,
     provider: row.provider,
     status,
     plan: row.plan,
-    quota:
-      usedPercent === null
-        ? null
-        : {
-            usedPercent,
-            startsAt: row.quotaStartsAt?.toISOString() ?? null,
-            resetsAt: row.quotaResetsAt?.toISOString() ?? null,
-          },
+    quota: quota ? toQuota(quota) : null,
+    quotas: windows.map(window => ({
+      ...toQuota(window),
+      windowSeconds: window.windowSeconds,
+      isBlocking: window === blocking,
+    })),
     statusSince: since?.toISOString() ?? null,
     statusUntil: until?.toISOString() ?? null,
     disabledReason: row.disabledReason,
     lastCheckedAt: row.checkedAt?.toISOString() ?? null,
+  };
+}
+
+function toQuota({
+  usedPercent,
+  startsAt,
+  resetsAt,
+}: StoredWindow): AccountQuota {
+  return {
+    usedPercent,
+    startsAt: startsAt?.toISOString() ?? null,
+    resetsAt: resetsAt?.toISOString() ?? null,
   };
 }
 
@@ -895,7 +987,9 @@ function announcedStateOf(row: AccountRow): AnnouncedState {
   ) {
     return status;
   }
-  return (usedPercentOf(row) ?? 0) >= LOW_QUOTA_PERCENT ? 'low' : 'ready';
+  // Of the window that `quota` reports: a short window refills by itself.
+  const used = quotaOf(knownWindowsOf(row))?.usedPercent ?? 0;
+  return used >= LOW_QUOTA_PERCENT ? 'low' : 'ready';
 }
 
 function stateEvent(

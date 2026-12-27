@@ -59,11 +59,11 @@ const tokenResponse = (accountId: string) =>
     expires_in: 864_000,
   });
 
-const usage = (primary: number, weekly: number) =>
+const usage = (primary: number, weekly: number, limitReached = false) =>
   Response.json({
     plan_type: 'pro',
     rate_limit: {
-      limit_reached: primary >= 100 || weekly >= 100,
+      limit_reached: limitReached || primary >= 100 || weekly >= 100,
       primary_window: {
         used_percent: primary,
         limit_window_seconds: 18_000,
@@ -148,18 +148,41 @@ describe('codexAccounts', () => {
     expect(failed).not.toBeInstanceOf(LoginRejectedError);
   });
 
-  it('reports the weekly window, or the window that blocks', async () => {
+  it('reports the weekly window, or the window that blocks, and both', async () => {
     let answer = usage(80, 30);
     stubFetch({ [USAGE]: () => answer });
-    await expect(codex.readQuota(login('acc'), signal)).resolves.toMatchObject({
+    await expect(codex.readQuota(login('acc'), signal)).resolves.toEqual({
       usedPercent: 30,
+      startsAt: new Date(1_999_895_200_000),
       resetsAt: new Date(2_000_500_000_000),
       plan: 'pro',
+      windows: [
+        {
+          windowSeconds: 18_000,
+          usedPercent: 80,
+          startsAt: new Date(1_999_982_000_000),
+          resetsAt: new Date(2_000_000_000_000),
+        },
+        {
+          windowSeconds: 604_800,
+          usedPercent: 30,
+          startsAt: new Date(1_999_895_200_000),
+          resetsAt: new Date(2_000_500_000_000),
+        },
+      ],
     });
     answer = usage(100, 30);
     await expect(codex.readQuota(login('acc'), signal)).resolves.toMatchObject({
       usedPercent: 100,
       resetsAt: new Date(2_000_000_000_000),
+      windows: [{ usedPercent: 100 }, { usedPercent: 30 }],
+    });
+    // The limit is reached, and the fullest window is the one that ran out.
+    answer = usage(95, 30, true);
+    await expect(codex.readQuota(login('acc'), signal)).resolves.toMatchObject({
+      usedPercent: 100,
+      resetsAt: new Date(2_000_000_000_000),
+      windows: [{ usedPercent: 100 }, { usedPercent: 30 }],
     });
   });
 
@@ -176,6 +199,15 @@ describe('codexAccounts', () => {
       usedPercent: 91.5,
       startsAt: new Date(1_999_895_200_000),
       resetsAt: new Date(2_000_500_000_000),
+      windows: [
+        { windowSeconds: 18_000, usedPercent: 12, resetsAt: null },
+        {
+          windowSeconds: 604_800,
+          usedPercent: 91.5,
+          startsAt: new Date(1_999_895_200_000),
+          resetsAt: new Date(2_000_500_000_000),
+        },
+      ],
     });
     expect(codex.quotaFromHeaders({})).toBeUndefined();
   });
