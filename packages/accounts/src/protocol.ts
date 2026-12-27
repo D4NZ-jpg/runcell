@@ -57,6 +57,8 @@ export interface DeviceLogin {
   userCode: string;
   verificationUrl: string;
   expiresAt: string;
+  /** Until `expiresAt`, by the clock of the server. Older servers omit it. */
+  expiresInMs?: number;
   pollIntervalMs: number;
 }
 
