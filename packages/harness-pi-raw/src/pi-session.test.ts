@@ -160,6 +160,8 @@ describe('createPiSession', () => {
       setRuntimeApiKey: vi.fn(),
       streamSimple: vi.fn(),
       stream: vi.fn(),
+      classify: vi.fn(),
+      generateImages: vi.fn(),
     });
     const subscribe = vi.fn(() => () => {});
     const streamFunction = vi.fn();
@@ -222,6 +224,8 @@ describe('createPiSession', () => {
       setRuntimeApiKey: vi.fn(() => Promise.resolve()),
       streamSimple: innerStream,
       stream: innerStream,
+      classify: vi.fn(),
+      generateImages: vi.fn(),
     };
     piMock.modelRuntimeCreate.mockImplementation(() =>
       Promise.resolve(runtime),
@@ -779,6 +783,8 @@ describe('createPiSession', () => {
       setRuntimeApiKey: vi.fn(),
       streamSimple: inner,
       stream: inner,
+      classify: vi.fn(),
+      generateImages: vi.fn(),
     };
     piMock.modelRuntimeCreate.mockResolvedValue(runtime);
     piMock.session = createPiAgentSession({

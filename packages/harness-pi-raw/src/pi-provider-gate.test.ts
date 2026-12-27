@@ -67,6 +67,14 @@ type StreamFn = (
   options?: { signal?: AbortSignal },
 ) => unknown;
 
+type ResultFn = (
+  model: { id: string; provider: string; api: string },
+  context: unknown,
+  options?: { signal?: AbortSignal; temperature?: number },
+) => Promise<unknown>;
+
+const unused: ResultFn = () => Promise.reject(new Error('unused'));
+
 /** A fake runtime with Pi's method shapes: `complete*` call `stream*`. */
 function gatedRuntime(
   streamSimple: StreamFn,
@@ -83,6 +91,8 @@ function gatedRuntime(
         o,
       ).result();
     },
+    classify: unused,
+    generateImages: unused,
   };
   installProviderRequestGate(
     runtime as unknown as ModelRuntime,
@@ -94,6 +104,28 @@ function gatedRuntime(
     stream: (...args: Parameters<StreamFn>) => Stream;
     completeSimple: (...args: Parameters<StreamFn>) => Promise<unknown>;
   };
+}
+
+/** A fake runtime whose `classify`/`generateImages` is `inner`. */
+function resultRuntime(
+  method: 'classify' | 'generateImages',
+  inner: ResultFn,
+  gate: PiProviderRequestGate | undefined,
+  observer?: (event: PiProviderRequestEvent) => void,
+) {
+  const runtime = {
+    streamSimple: replying(),
+    stream: replying(),
+    classify: unused,
+    generateImages: unused,
+    [method]: inner,
+  };
+  installProviderRequestGate(
+    runtime as unknown as ModelRuntime,
+    () => gate,
+    () => observer,
+  );
+  return runtime as unknown as Record<typeof method, ResultFn>;
 }
 
 function replying(
@@ -363,6 +395,190 @@ describe('installProviderRequestGate', () => {
     caller.abort();
     await vi.waitFor(() => {
       expect(outcomes).toEqual(['cancelled']);
+    });
+  });
+
+  describe.each(['classify', 'generateImages'] as const)('%s', method => {
+    const resultOf = (stopReason: 'stop' | 'error' | 'aborted') => ({
+      api: 'test-api',
+      provider: 'p',
+      model: 'm',
+      ...(method === 'classify' ? { answers: {} } : { output: [] }),
+      usage: assistantMessage().usage,
+      stopReason,
+      timestamp: Date.now(),
+    });
+
+    it('admits before the call, observes it, and releases before returning', async () => {
+      const { gate, log, outcomes, revoke } = recordingGate();
+      const observer = vi.fn();
+      const result = resultOf('stop');
+      const inner = vi.fn(async () => {
+        log.push('request');
+        return result;
+      });
+      const runtime = resultRuntime(method, inner, gate, observer);
+      const context = { input: 'secret' };
+      const options = { temperature: 0 };
+      await expect(runtime[method](model, context, options)).resolves.toBe(
+        result,
+      );
+      expect(log).toEqual(['admit', 'request', 'release:completed']);
+      expect(outcomes).toEqual(['completed']);
+      expect(inner).toHaveBeenCalledWith(model, context, {
+        ...options,
+        signal: revoke.signal,
+      });
+      expect(observer).toHaveBeenCalledOnce();
+      expect(observer).toHaveBeenCalledWith(
+        expect.objectContaining({
+          model: { provider: 'p', id: 'm' },
+          outcome: 'completed',
+          usage: result.usage,
+        }),
+      );
+      expect(JSON.stringify(observer.mock.calls)).not.toContain('secret');
+    });
+
+    it('serializes calls through a one-slot gate', async () => {
+      let active = 0;
+      let peak = 0;
+      let release!: () => void;
+      const blocked = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      const gate: PiProviderRequestGate = {
+        admit: async () => {
+          if (active > 0) await blocked;
+          active += 1;
+          return {
+            signal: new AbortController().signal,
+            release: async () => {
+              active -= 1;
+            },
+          };
+        },
+      };
+      let inFlight = 0;
+      const runtime = resultRuntime(
+        method,
+        async () => {
+          inFlight += 1;
+          peak = Math.max(peak, inFlight);
+          await new Promise(resolve => setTimeout(resolve, 5));
+          inFlight -= 1;
+          return resultOf('stop');
+        },
+        gate,
+      );
+      const first = runtime[method](model, {});
+      const second = runtime[method](model, {});
+      await first;
+      release();
+      await second;
+      expect(peak).toBe(1);
+    });
+
+    it('returns an error result instead of rejecting when admission is denied', async () => {
+      const inner = vi.fn();
+      const gate: PiProviderRequestGate = {
+        admit: () => Promise.reject(new Error('no capacity')),
+      };
+      const observer = vi.fn();
+      const result = await resultRuntime(method, inner, gate, observer)[method](
+        model,
+        {},
+      );
+      expect(result).toMatchObject({
+        stopReason: 'error',
+        errorMessage: PI_PROVIDER_REQUEST_DENIED_MESSAGE,
+        ...(method === 'classify' ? { answers: {} } : { output: [] }),
+      });
+      expect(inner).not.toHaveBeenCalled();
+      expect(observer).not.toHaveBeenCalled();
+    });
+
+    it('releases as failed or cancelled from the returned stop reason', async () => {
+      const failed = recordingGate();
+      await resultRuntime(method, async () => resultOf('error'), failed.gate)[
+        method
+      ](model, {});
+      expect(failed.outcomes).toEqual(['failed']);
+
+      const cancelled = recordingGate();
+      await resultRuntime(
+        method,
+        async () => resultOf('aborted'),
+        cancelled.gate,
+      )[method](model, {});
+      expect(cancelled.outcomes).toEqual(['cancelled']);
+    });
+
+    it('turns a thrown call into an error result and releases', async () => {
+      const { gate, outcomes } = recordingGate();
+      const result = await resultRuntime(
+        method,
+        async () => {
+          throw new Error('boom');
+        },
+        gate,
+      )[method](model, {});
+      expect(result).toMatchObject({
+        stopReason: 'error',
+        errorMessage: 'boom',
+      });
+      expect(outcomes).toEqual(['failed']);
+    });
+
+    it('aborts the call when the permit is revoked', async () => {
+      const { gate, revoke, outcomes } = recordingGate();
+      let providerSignal: AbortSignal | undefined;
+      const pending = resultRuntime(
+        method,
+        (_m, _c, options) => {
+          providerSignal = options?.signal;
+          return new Promise((_resolve, reject) => {
+            options?.signal?.addEventListener('abort', () =>
+              reject(new Error('aborted')),
+            );
+          });
+        },
+        gate,
+      )[method](model, {});
+      await vi.waitFor(() => {
+        expect(providerSignal).toBeDefined();
+      });
+      revoke.abort(new Error('lease lost'));
+      expect(providerSignal?.aborted).toBe(true);
+      await expect(pending).resolves.toMatchObject({ stopReason: 'aborted' });
+      expect(outcomes).toEqual(['cancelled']);
+    });
+
+    it('releases on caller cancellation even if the provider never settles', async () => {
+      const { gate, outcomes } = recordingGate();
+      const caller = new AbortController();
+      let started = false;
+      void resultRuntime(
+        method,
+        () => {
+          started = true;
+          return new Promise(() => undefined);
+        },
+        gate,
+      )[method](model, {}, { signal: caller.signal });
+      await vi.waitFor(() => {
+        expect(started).toBe(true);
+      });
+      caller.abort();
+      await vi.waitFor(() => {
+        expect(outcomes).toEqual(['cancelled']);
+      });
+    });
+
+    it('passes through untouched when no gate is configured', async () => {
+      const result = resultOf('stop');
+      const runtime = resultRuntime(method, async () => result, undefined);
+      await expect(runtime[method](model, {})).resolves.toBe(result);
     });
   });
 
