@@ -3,7 +3,7 @@ import { gunzipSync } from 'node:zlib';
 import { z } from 'zod';
 import type { ResolvedAgentConfig } from './create-agent.js';
 import type { SandboxOption, SandboxProvider } from './sandbox.js';
-import type { AgentOptions, RunOptions } from './types.js';
+import type { AgentOptions, AgentSchema, RunOptions } from './types.js';
 import type { Thread } from './thread.js';
 
 /**
@@ -161,7 +161,7 @@ const config: ResolvedAgentConfig = {
 
 function makeInput(
   prompt: string,
-  runOptions: Partial<RunOptions<typeof schema>>,
+  runOptions: Partial<RunOptions<AgentSchema>>,
 ) {
   const agentOptions: AgentOptions = { model: 'anthropic/test' };
   return {

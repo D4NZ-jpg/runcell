@@ -463,8 +463,8 @@ async function runAttemptWithHarness({
   const events = mergeEvents(agentOptions.events, runOptions.events);
   const threadInternals = getThreadInternals(runOptions.thread);
   let succeeded = false;
-  // The failure this run itself raised, if any; it keeps its identity when
-  // it reaches the caller, every other thrown value is wrapped.
+  // The failure this run raised itself keeps its identity; every other
+  // thrown value is wrapped.
   let ownFailure: TurnError | IncompleteResultError | undefined;
   const emitConcurrency = (event: ConcurrencyEvent) => {
     safeEmit(events?.onConcurrency, event);
@@ -874,13 +874,11 @@ function toRunFailure(
   ownFailure: TurnError | IncompleteResultError | undefined,
 ): Error {
   if (ownFailure !== undefined && error === ownFailure) {
-    if (ownFailure.usage === undefined) {
-      Object.defineProperty(ownFailure, 'usage', {
-        value: usage,
-        configurable: true,
-        enumerable: true,
-      });
-    }
+    Object.defineProperty(ownFailure, 'usage', {
+      value: usage,
+      configurable: true,
+      enumerable: true,
+    });
     return ownFailure;
   }
   return new TurnError(failureMessage(error), { cause: error, usage });
