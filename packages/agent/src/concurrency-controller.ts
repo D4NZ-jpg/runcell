@@ -16,7 +16,11 @@ import {
   ConcurrencyQueueFullError,
   ConcurrencyTimeoutError,
 } from './errors.js';
-import type { RunConcurrencyContext, RunContext } from './run-context.js';
+import {
+  isRunBudgetReason,
+  type RunConcurrencyContext,
+  type RunContext,
+} from './run-context.js';
 
 /** Renewal retry cadence after a transient failure, in milliseconds. */
 const RENEW_RETRY_MAX_MS = 1_000;
@@ -120,16 +124,11 @@ export function createRunConcurrency(
     emit(requestId, { type: 'wait-started', deadline });
 
     // Timers may fire a millisecond early against Date.now(); a run-budget
-    // abort (TimeoutError) at the deadline is the same event.
+    // abort at the deadline is the same event.
     const deadlineReached = () =>
       deadline !== undefined &&
       (Date.now() >= deadline - 5 ||
-        cancelSignals.some(
-          s =>
-            s.aborted &&
-            (s.reason as { name?: unknown } | undefined)?.name ===
-              'TimeoutError',
-        ));
+        cancelSignals.some(s => s.aborted && isRunBudgetReason(s.reason)));
     const timeoutError = (cause?: unknown) =>
       new ConcurrencyTimeoutError(
         `No "${limiterName}" concurrency slot was free within the run's time budget (waited ${Date.now() - startedAt} ms).`,

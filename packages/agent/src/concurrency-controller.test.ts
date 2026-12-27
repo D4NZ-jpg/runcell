@@ -17,7 +17,7 @@ import {
   ConcurrencyQueueFullError,
   ConcurrencyTimeoutError,
 } from './errors.js';
-import type { RunContext } from './run-context.js';
+import { createRunContext, type RunContext } from './run-context.js';
 
 const lease = (id = 'lease-1', ttlMs = 10_000): ConcurrencyLease => ({
   id,
@@ -106,6 +106,47 @@ describe('createRunConcurrency', () => {
     // The run is poisoned: later requests are denied with the same error.
     await expect(admit(run)).rejects.toBe(error);
     expect(acquire).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a caller timeout signal as cancellation, not as the run budget', async () => {
+    const acquire = vi.fn(() => new Promise<ConcurrencyLease>(() => undefined));
+    const { run, events } = setup(
+      { acquire },
+      { deadline: Date.now() + 60_000 },
+    );
+    const controller = new AbortController();
+    const pending = admit(run, controller.signal);
+    const reason = new DOMException('caller gave up', 'TimeoutError');
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(run.failure()).toBeUndefined();
+    expect(types(events)).toEqual(['wait-started', 'wait-cancelled']);
+  });
+
+  it('times out when the run budget expires while queued', async () => {
+    const budget = createRunContext({
+      concurrency: undefined,
+      runConcurrency: undefined,
+      timeoutMs: 30,
+      signal: undefined,
+      parent: undefined,
+    });
+    const { run, events } = setup(
+      {
+        acquire: ({ signal }) =>
+          new Promise<ConcurrencyLease>((_, reject) => {
+            signal.addEventListener('abort', () => {
+              reject(signal.reason as Error);
+            });
+          }),
+      },
+      budget.context,
+    );
+    const error = await admit(run).catch((e: unknown) => e);
+    budget.dispose();
+    expect(error).toBeInstanceOf(ConcurrencyTimeoutError);
+    expect(run.failure()).toBe(error);
+    expect(types(events)).toEqual(['wait-started', 'timed-out']);
   });
 
   it('times out at once when the run budget is already spent', async () => {

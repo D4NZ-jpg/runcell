@@ -33,6 +33,17 @@ export interface RunContext {
 
 const runContextStorage = new AsyncLocalStorage<RunContext>();
 
+// Abort reasons created by run-budget expiry. `AbortSignal.any` propagates
+// the same object to child runs, so identity survives signal composition.
+const budgetReasons = new WeakSet();
+
+/** Whether an abort reason came from a run's `timeoutMs` budget. */
+export function isRunBudgetReason(reason: unknown): boolean {
+  return (
+    typeof reason === 'object' && reason !== null && budgetReasons.has(reason)
+  );
+}
+
 /** The context of the run whose tool is currently executing, if any. */
 export function currentRunContext(): RunContext | undefined {
   return runContextStorage.getStore();
@@ -79,12 +90,12 @@ export function createRunContext({
   if (ownDeadline !== undefined) {
     const controller = new AbortController();
     timer = setTimeout(() => {
-      controller.abort(
-        new DOMException(
-          `Run exceeded its ${timeoutMs} ms time budget.`,
-          'TimeoutError',
-        ),
+      const reason = new DOMException(
+        `Run exceeded its ${timeoutMs} ms time budget.`,
+        'TimeoutError',
       );
+      budgetReasons.add(reason);
+      controller.abort(reason);
     }, timeoutMs);
     signals.push(controller.signal);
   }
