@@ -602,6 +602,7 @@ describe('installProviderRequestDefaults', () => {
   type RequestOptions = {
     signal?: AbortSignal;
     transport?: string;
+    timeoutMs?: number;
     onResponse?: (
       response: { status: number; headers: Record<string, string> },
       model: unknown,
@@ -669,6 +670,22 @@ describe('installProviderRequestDefaults', () => {
     ]);
     expect(onResponse).toHaveBeenCalledTimes(3);
     expect(onResponse).toHaveBeenCalledWith(response);
+  });
+
+  it('fills in the idle timeout unless the request brings its own', async () => {
+    const received: (number | undefined)[] = [];
+    const runtime = runtimeWithDefaults(
+      (_m, _c, options) => {
+        received.push(options?.timeoutMs);
+        return replying()(model, {}) as Stream;
+      },
+      { timeoutMs: 1_000 },
+    );
+
+    await runtime.streamSimple(model, {}).result();
+    await runtime.stream(model, {}, { timeoutMs: 50 }).result();
+
+    expect(received).toEqual([1_000, 50]);
   });
 
   it('keeps a per-request onResponse and runs it after the session one', async () => {
@@ -745,6 +762,7 @@ describe('installProviderRequestDefaults', () => {
       signal?: AbortSignal;
       temperature?: number;
       transport?: string;
+      timeoutMs?: number;
       onResponse?: (
         response: { status: number; headers: Record<string, string> },
         model: unknown,
@@ -820,6 +838,22 @@ describe('installProviderRequestDefaults', () => {
       expect(order).toEqual(['session:429', 'request']);
       expect(received[0]).toMatchObject({ temperature: 0.5 });
       expect(received[0]).not.toHaveProperty('transport');
+    });
+
+    it('fills in the idle timeout unless the request brings its own', async () => {
+      const received: (number | undefined)[] = [];
+      const runtime = resultRuntimeWithDefaults(
+        async (_m, _c, options) => {
+          received.push(options?.timeoutMs);
+          return result;
+        },
+        { timeoutMs: 1_000 },
+      );
+
+      await runtime[method](model, {});
+      await runtime[method](model, {}, { timeoutMs: 50 });
+
+      expect(received).toEqual([1_000, 50]);
     });
 
     it('observes the response under the concurrency gate and keeps the error result', async () => {
