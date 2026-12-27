@@ -7,12 +7,12 @@ export function CopyableCode({ code }: { code: string }) {
   const [isCopied, setIsCopied] = useState(false);
   const copy = async () => {
     // Without clipboard access, the code can still be selected.
-    await navigator.clipboard.writeText(code).then(
-      () => {
-        setIsCopied(true);
-      },
-      () => undefined,
-    );
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      return;
+    }
+    setIsCopied(true);
   };
   return (
     <div className="rc-code">
