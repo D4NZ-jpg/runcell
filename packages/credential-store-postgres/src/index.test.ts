@@ -379,40 +379,47 @@ describe('createPostgresCredentialStore', () => {
     expect(Date.now() - startedAt).toBeLessThan(300);
   });
 
-  it('waits for a healthy same-key call before refreshing offline', async () => {
-    const db = createFakeDb();
-    const store = createPostgresCredentialStore({ pool: db.pool });
-    const provider = createProvider();
-    await store.withLock('agent-1', async () => ({
-      result: 0,
-      next: provider.initial,
-    }));
+  it.each(['before', 'after'])(
+    'waits for a healthy same-key call before refreshing offline (outage %s it queues)',
+    async outage => {
+      const db = createFakeDb();
+      const store = createPostgresCredentialStore({ pool: db.pool });
+      const provider = createProvider();
+      await store.withLock('agent-1', async () => ({
+        result: 0,
+        next: provider.initial,
+      }));
 
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => {
-      release = resolve;
-    });
-    let started!: () => void;
-    const inCallback = new Promise<void>(resolve => {
-      started = resolve;
-    });
-    const healthy = store.withLock('agent-1', async current => {
-      started();
-      await gate;
-      return provider.refresh(current);
-    });
-    await inCallback;
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      let started!: () => void;
+      const inCallback = new Promise<void>(resolve => {
+        started = resolve;
+      });
+      const healthy = store.withLock('agent-1', async current => {
+        started();
+        await gate;
+        return provider.refresh(current);
+      });
+      await inCallback;
 
-    db.connectError = Object.assign(new Error('down'), {
-      code: 'ECONNREFUSED',
-    });
-    const failed = store.withLock('agent-1', provider.refresh);
-    await new Promise(resolve => setTimeout(resolve, 10));
-    release();
+      const goDown = () => {
+        db.connectError = Object.assign(new Error('down'), {
+          code: 'ECONNREFUSED',
+        });
+      };
+      if (outage === 'before') goDown();
+      const failed = store.withLock('agent-1', provider.refresh);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      goDown();
+      release();
 
-    await Promise.all([healthy, failed]);
-    expect(provider.sent).toEqual(['r0', 'r1']);
-  });
+      await Promise.all([healthy, failed]);
+      expect(provider.sent).toEqual(['r0', 'r1']);
+    },
+  );
 
   it.each([
     { at: 'UPDATE', code: 'ECONNRESET' },

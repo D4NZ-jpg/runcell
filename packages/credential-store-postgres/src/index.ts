@@ -612,7 +612,7 @@ const UNAVAILABLE_CODES = new Set([
 /**
  * Connection failures that node-postgres reports without a code. Not
  * among them: `timeout exceeded when trying to connect`, pg-pool's wait for
- * a free client, which means this process holds every connection.
+ * a free client, which also happens when a healthy pool is busy.
  */
 const UNAVAILABLE_MESSAGES = new Set([
   'Connection terminated due to connection timeout',
