@@ -1741,7 +1741,7 @@ function createPiSettings(
       return { ...base, auth: { customEnv: collectProviderEnv(process.env) } };
 
     case 'apiKeys':
-      return { ...base, auth: { customEnv: apiKeysToEnv(credentials.keys) } };
+      return { ...base, auth: { apiKeys: credentials.keys } };
 
     case 'local':
       return { ...base, agentDir: credentials.agentDir ?? getAgentDir() };
@@ -1774,14 +1774,6 @@ function collectProviderEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     ) {
       out[key] = value;
     }
-  }
-  return out;
-}
-
-function apiKeysToEnv(keys: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [provider, key] of Object.entries(keys)) {
-    out[providerToEnvPrefix(provider)] = key;
   }
   return out;
 }
