@@ -48,6 +48,12 @@ export interface PiTranslatorState {
    * the extension's own result.
    */
   activeHostToolCalls: Set<string>;
+  /**
+   * Tool-call ids that more than one call of the turn used. A host result
+   * cannot be matched to its call by such an id, so none is kept for it and
+   * every result is projected from Pi's own event.
+   */
+  duplicateToolCallIds: Set<string>;
   /** Names of the host-executed tools registered for the turn. */
   readonly hostToolNames: ReadonlySet<string>;
   /**
@@ -89,6 +95,7 @@ export function createPiTranslatorState(
     observedToolNames: new Map(),
     hostToolResults: new Map(),
     activeHostToolCalls: new Set(),
+    duplicateToolCallIds: new Set(),
     hostToolNames: new Set(options.hostToolNames ?? []),
     builtinToolNames: new Set(options.builtinToolNames ?? []),
     nativeToCommonNameMap: map,
@@ -141,6 +148,21 @@ function resolveToolName(
 ): { wire: string; native: string } {
   const common = state.nativeToCommonNameMap.get(nativeName);
   return { wire: common ?? nativeName, native: nativeName };
+}
+
+/**
+ * Keep the exact output the host submitted for a user-registered tool so the
+ * matching result event projects it (see `hostToolResults`). Nothing is kept
+ * for an id shared by several calls: the output could be projected under
+ * another call's name.
+ */
+export function keepHostToolResult(
+  state: PiTranslatorState,
+  toolCallId: string,
+  output: unknown,
+): void {
+  if (state.duplicateToolCallIds.has(toolCallId)) return;
+  state.hostToolResults.set(toolCallId, output);
 }
 
 /**
@@ -263,10 +285,14 @@ export function translatePiEvent(
     case 'tool_execution_start': {
       if (!event.toolCallId || !event.toolName) return [];
       const { wire, native } = resolveToolName(state, event.toolName);
-      state.observedToolNames.set(event.toolCallId, wire);
-      if (state.hostToolNames.has(native)) {
+      if (state.observedToolNames.has(event.toolCallId)) {
+        state.duplicateToolCallIds.add(event.toolCallId);
+        state.activeHostToolCalls.delete(event.toolCallId);
+        state.hostToolResults.delete(event.toolCallId);
+      } else if (state.hostToolNames.has(native)) {
         state.activeHostToolCalls.add(event.toolCallId);
       }
+      state.observedToolNames.set(event.toolCallId, wire);
       const providerExecuted = state.builtinToolNames.has(native);
       const input = serializeToolOutput(event.args ?? event.input ?? {});
       return [

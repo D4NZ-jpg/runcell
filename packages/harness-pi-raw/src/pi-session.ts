@@ -55,6 +55,7 @@ import {
 } from './pi-resume-state';
 import {
   createPiTranslatorState,
+  keepHostToolResult,
   translatePiEvent,
   type PiTranslatorState,
 } from './pi-translate';
@@ -1012,7 +1013,7 @@ export async function createPiSession(
         const pending = pendingToolResults.get(args.toolCallId);
         if (!pending) {
           if (translatorState?.activeHostToolCalls.has(args.toolCallId)) {
-            translatorState.hostToolResults.set(args.toolCallId, args.output);
+            keepHostToolResult(translatorState, args.toolCallId, args.output);
             earlyToolResults.set(args.toolCallId, result);
           }
           return;
@@ -1025,7 +1026,9 @@ export async function createPiSession(
          * the consumer-facing result would be the serialized string instead of
          * the original object.
          */
-        translatorState?.hostToolResults.set(args.toolCallId, args.output);
+        if (translatorState) {
+          keepHostToolResult(translatorState, args.toolCallId, args.output);
+        }
         pending.resolve(result);
       },
       async submitToolApproval(args) {
