@@ -458,16 +458,15 @@ function createAsyncQueue<T>(): {
   iterable: AsyncIterable<T>;
 } {
   const buffer: T[] = [];
-  let pending: ((result: IteratorResult<T>) => void) | undefined;
+  const pending: ((result: IteratorResult<T>) => void)[] = [];
   let done = false;
 
   const push = (value: T): void => {
     if (done) {
       return;
     }
-    if (pending) {
-      const resolve = pending;
-      pending = undefined;
+    const resolve = pending.shift();
+    if (resolve) {
       resolve({ value, done: false });
     } else {
       buffer.push(value);
@@ -479,9 +478,7 @@ function createAsyncQueue<T>(): {
       return;
     }
     done = true;
-    if (pending) {
-      const resolve = pending;
-      pending = undefined;
+    for (const resolve of pending.splice(0)) {
       resolve({ value: undefined, done: true });
     }
   };
@@ -497,7 +494,7 @@ function createAsyncQueue<T>(): {
           return Promise.resolve({ value: undefined, done: true });
         }
         return new Promise<IteratorResult<T>>(resolve => {
-          pending = resolve;
+          pending.push(resolve);
         });
       },
     }),
