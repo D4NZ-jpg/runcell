@@ -239,15 +239,10 @@ export function createSandboxProvider(config: SandboxConfig): SandboxProvider {
 function normalizeVercelSandboxConfig(
   input: Record<string, unknown>,
 ): VercelSandboxOption {
-  const out: VercelSandboxOption = { type: 'vercel' };
-
-  for (const [key, value] of Object.entries(input)) {
-    if (key !== 'type') {
-      out[key] = value;
-    }
-  }
-
-  return out;
+  // Spread, not keyed assignment: a `__proto__` key from JSON must stay an
+  // own property instead of becoming the prototype.
+  const { type: _type, ...settings } = input;
+  return { ...settings, type: 'vercel' };
 }
 
 /**
@@ -316,7 +311,10 @@ class LazyVercelSandboxProvider implements SandboxProvider {
     const vercel = await this.module();
     const lookup: Record<string, unknown> = {};
     for (const key of VERCEL_LOOKUP_KEYS) {
-      if (this.settings[key] !== undefined) {
+      if (
+        Object.hasOwn(this.settings, key) &&
+        this.settings[key] !== undefined
+      ) {
         lookup[key] = this.settings[key];
       }
     }

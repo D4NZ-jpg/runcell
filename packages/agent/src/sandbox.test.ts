@@ -75,6 +75,17 @@ describe('resolveSandboxConfig', () => {
     });
   });
 
+  it('keeps a __proto__ key from becoming inherited vercel settings', () => {
+    const config = resolveSandboxConfig(
+      JSON.parse(
+        '{"type":"vercel","__proto__":{"token":"test","teamId":"inherited"}}',
+      ),
+    );
+
+    expect(Object.getPrototypeOf(config)).toBe(Object.prototype);
+    expect(config).not.toMatchObject({ token: 'test' });
+  });
+
   it('rejects pre-created vercel sandboxes', () => {
     expect(() => resolveSandboxConfig({ type: 'vercel', sandbox: {} })).toThrow(
       InvalidOptionError,
@@ -438,4 +449,22 @@ describe('vercel sandbox provider', () => {
       });
     },
   );
+
+  it('resumes with own lookup settings only', async () => {
+    const resumeVercelNetworkSandboxSession = vi.fn().mockResolvedValue({});
+    vi.doMock('@ai-sdk/sandbox-vercel', () => ({
+      createVercelNetworkSandboxSession: vi.fn(),
+      resumeVercelNetworkSandboxSession,
+    }));
+
+    const provider = createSandboxProvider({
+      type: 'vercel',
+      __proto__: { token: 'test', teamId: 'inherited' },
+    });
+    await provider.resumeSession?.({ sessionId: 'test-session' });
+
+    expect(resumeVercelNetworkSandboxSession).toHaveBeenCalledWith({
+      sandboxId: 'ai-sdk-harness-session-test-session',
+    });
+  });
 });
