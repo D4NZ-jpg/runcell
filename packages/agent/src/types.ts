@@ -146,7 +146,8 @@ export interface PiOptions {
   thinkingLevel?: PiThinkingLevel;
   /**
    * Preferred provider transport, for providers that have more than one
-   * (today OpenAI Codex). Defaults to `'sse'` when the credential pool's
+   * (today OpenAI Codex). Applies to every provider request of a run,
+   * including compaction. Defaults to `'sse'` when the credential pool's
    * lease has `onResponse`, because a WebSocket reports no responses to the
    * pool, and to Pi's `'auto'` otherwise. An explicit value always wins.
    */

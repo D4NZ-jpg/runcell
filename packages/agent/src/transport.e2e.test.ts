@@ -7,14 +7,19 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createConcurrencyLimiter } from './concurrency-limiter.js';
 import { createAgent } from './create-agent.js';
+import { createThread } from './thread.js';
 import type {
   AuthBlob,
+  CredentialLease,
   CredentialPool,
   CredentialStore,
   ProviderResponseInfo,
 } from './credentials.js';
+import type { EngineEvent } from './types.js';
 
 const RESPONSES = 'https://chatgpt.com/backend-api/codex/responses';
+/** Longer than the 20k tokens Pi keeps out of a compaction. */
+const LONG_PROMPT = 'x'.repeat(100_000);
 
 function jwt(accountId: string): string {
   const payload = {
@@ -39,7 +44,7 @@ function memoryStore(initial: AuthBlob): CredentialStore {
   };
 }
 
-const codexEvents = (text: string) =>
+const codexEvents = (text: string, inputTokens = 1) =>
   [
     { type: 'response.created', response: { id: 'r' } },
     {
@@ -77,16 +82,24 @@ const codexEvents = (text: string) =>
       response: {
         id: 'r',
         status: 'completed',
-        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        usage: {
+          input_tokens: inputTokens,
+          output_tokens: 1,
+          total_tokens: inputTokens + 1,
+        },
       },
     },
   ]
     .map(event => `data: ${JSON.stringify(event)}\n\n`)
     .join('');
 
-/** Register `fake/model`, recording the options of each request. */
+/**
+ * Register `fake/model`, recording the options of each request. The provider
+ * reports `inputTokens` and calls `onResponse` like Pi's HTTP providers.
+ */
 function recordingProvider(
   requests: Record<string, unknown>[],
+  inputTokens = 1,
 ): ExtensionFactory {
   return pi => {
     pi.registerProvider('fake', {
@@ -104,8 +117,9 @@ function recordingProvider(
           maxTokens: 1_000,
         },
       ],
-      streamSimple: (_model, _context, options) => {
+      streamSimple: (model, _context, options) => {
         requests.push({ ...options });
+        void options?.onResponse?.({ status: 200, headers: {} }, model);
         const stream = createAssistantMessageEventStream();
         const message = {
           role: 'assistant',
@@ -114,11 +128,11 @@ function recordingProvider(
           provider: 'fake',
           model: 'model',
           usage: {
-            input: 1,
+            input: inputTokens,
             output: 1,
             cacheRead: 0,
             cacheWrite: 0,
-            totalTokens: 2,
+            totalTokens: inputTokens + 1,
             cost: {
               input: 0,
               output: 0,
@@ -230,6 +244,7 @@ describe('provider transport', { timeout: 30_000 }, () => {
 
   it('keeps cache warming off under a lease limit when the transport and idle timeout are set', async () => {
     const settings: Record<string, unknown>[] = [];
+    const requests: Record<string, unknown>[] = [];
     const pool: CredentialPool = {
       acquire: () =>
         Promise.resolve({
@@ -246,7 +261,7 @@ describe('provider transport', { timeout: 30_000 }, () => {
       credentials: { type: 'pool', pool },
       pi: {
         extensions: [
-          recordingProvider([]),
+          recordingProvider(requests),
           pi => {
             pi.on('turn_start', () => {
               settings.push({ ...pi.getSettings() });
@@ -264,9 +279,114 @@ describe('provider transport', { timeout: 30_000 }, () => {
     expect(settings).toEqual([
       expect.objectContaining({
         cacheWarming: 'off',
-        transport: 'sse',
         httpIdleTimeoutMs: 120_000,
       }),
     ]);
+    expect(requests).toEqual([
+      expect.objectContaining({ transport: 'sse', timeoutMs: 120_000 }),
+    ]);
+  });
+
+  it('reports the compaction summary of a Codex thread to the pool over SSE', async () => {
+    const webSocket = vi.fn(() => {
+      throw new Error('no WebSocket in this test');
+    });
+    vi.stubGlobal('WebSocket', webSocket);
+    // Two turns fill the context window, so Pi compacts after the second one.
+    const CODEX_CONTEXT_WINDOW = 272_000;
+    let fetches = 0;
+    vi.stubGlobal('fetch', (input: string | URL | Request) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url !== RESPONSES) {
+        return Promise.reject(new Error(`Unexpected request to ${url}`));
+      }
+      fetches += 1;
+      return Promise.resolve(
+        new Response(
+          codexEvents('hello', fetches <= 2 ? CODEX_CONTEXT_WINDOW - 1 : 1),
+          { headers: { 'content-type': 'text/event-stream' } },
+        ),
+      );
+    });
+    const responses: { lease: number; status: number }[] = [];
+    let leases = 0;
+    const pool: CredentialPool = {
+      acquire: () => {
+        const lease = ++leases;
+        return Promise.resolve<CredentialLease>({
+          key: 'login',
+          store: memoryStore({
+            'openai-codex': {
+              type: 'oauth',
+              access: jwt('acct'),
+              refresh: 'refresh',
+              expires: Date.now() + 864_000_000,
+              accountId: 'acct',
+            },
+          }),
+          onResponse: ({ status }) => {
+            responses.push({ lease, status });
+          },
+          release: () => Promise.resolve(undefined),
+        });
+      },
+    };
+    const compactions: EngineEvent[] = [];
+    const agent = createAgent({
+      model: 'openai-codex/gpt-5.6-luna',
+      credentials: { type: 'pool', pool },
+      events: {
+        onEngineEvent: event => {
+          if (event.type === 'compaction') compactions.push(event);
+        },
+      },
+    });
+    const thread = createThread();
+
+    await agent.run({ prompt: LONG_PROMPT, thread, timeoutMs: 20_000 });
+    await agent.run({ prompt: LONG_PROMPT, thread, timeoutMs: 20_000 });
+
+    expect(compactions).toEqual([
+      expect.objectContaining({ phase: 'start', reason: 'threshold' }),
+      expect.objectContaining({ phase: 'end', reason: 'threshold' }),
+    ]);
+    expect(webSocket).not.toHaveBeenCalled();
+    expect(fetches).toBe(3);
+    expect(responses).toEqual([
+      { lease: 1, status: 200 },
+      { lease: 2, status: 200 },
+      { lease: 2, status: 200 },
+    ]);
+  });
+
+  it('sends the explicit transport with the compaction summary request', async () => {
+    const requests: Record<string, unknown>[] = [];
+    const compactions: EngineEvent[] = [];
+    const agent = createAgent({
+      model: 'fake/model',
+      events: {
+        onEngineEvent: event => {
+          if (event.type === 'compaction') compactions.push(event);
+        },
+      },
+      pi: {
+        extensions: [recordingProvider(requests, 99_000)],
+        transport: 'websocket',
+        httpIdleTimeoutMs: 120_000,
+      },
+    });
+    const thread = createThread();
+
+    await agent.run({ prompt: LONG_PROMPT, thread, timeoutMs: 20_000 });
+    await agent.run({ prompt: LONG_PROMPT, thread, timeoutMs: 20_000 });
+
+    expect(compactions.map(event => event.phase)).toEqual(['start', 'end']);
+    expect(requests).toHaveLength(3);
+    for (const request of requests) {
+      expect(request).toMatchObject({
+        transport: 'websocket',
+        timeoutMs: 120_000,
+      });
+    }
   });
 });

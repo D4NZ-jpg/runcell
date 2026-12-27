@@ -2068,16 +2068,18 @@ describe('defaultRuntime', () => {
     });
 
     describe('transport', () => {
-      function observingPool(observe: boolean): CredentialPool {
-        return {
+      function observingPool(observe: boolean) {
+        const onResponse = vi.fn();
+        const pool: CredentialPool = {
           acquire: () =>
             Promise.resolve({
               key: 'a',
               store: { withLock: vi.fn() },
-              ...(observe ? { onResponse: vi.fn() } : {}),
+              ...(observe ? { onResponse } : {}),
               release: () => Promise.resolve(undefined),
             }),
         };
+        return { pool, onResponse };
       }
 
       async function settingsWithPool(
@@ -2095,20 +2097,26 @@ describe('defaultRuntime', () => {
         return state.piSettings[0] as Record<string, unknown>;
       }
 
-      it('uses sse when the lease observes responses', async () => {
-        const settings = await settingsWithPool(observingPool(true));
+      it('uses sse and forwards every response to a lease that observes them', async () => {
+        const { pool, onResponse } = observingPool(true);
+        const settings = await settingsWithPool(pool);
 
         expect(settings).toMatchObject({ transport: 'sse' });
+        expect('extensionFactories' in settings).toBe(false);
+        const response = { status: 429, headers: { 'retry-after': '7' } };
+        (settings['onProviderResponse'] as (r: unknown) => void)(response);
+        expect(onResponse).toHaveBeenCalledWith(response);
       });
 
       it('keeps the Pi default when the lease does not observe responses', async () => {
-        const settings = await settingsWithPool(observingPool(false));
+        const settings = await settingsWithPool(observingPool(false).pool);
 
         expect('transport' in settings).toBe(false);
+        expect('onProviderResponse' in settings).toBe(false);
       });
 
       it('lets an explicit transport win over the observing default', async () => {
-        const settings = await settingsWithPool(observingPool(true), {
+        const settings = await settingsWithPool(observingPool(true).pool, {
           transport: 'websocket',
         });
 
