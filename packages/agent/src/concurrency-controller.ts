@@ -254,18 +254,13 @@ export function createRunConcurrency(
       );
     }
 
-    const permit = createPermit(lease, requestId);
-    emit(requestId, {
-      type: 'acquired',
-      leaseId: lease.id,
-      waitMs: Date.now() - startedAt,
-    });
-    return permit;
+    return createPermit(lease, requestId, Date.now() - startedAt);
   };
 
   const createPermit = (
     granted: ConcurrencyLease,
     requestId: string,
+    waitMs: number,
   ): PiProviderRequestPermit => {
     const revoke = new AbortController();
     const acquiredAt = performance.now();
@@ -288,12 +283,12 @@ export function createRunConcurrency(
       );
     };
 
-    const lose = () => {
-      if (released()) return;
+    const lose = (): ConcurrencyLeaseLostError => {
       const error = new ConcurrencyLeaseLostError(
         `Concurrency slot on "${limiterName}" was lost; the provider request was aborted.`,
         ids(requestId),
       );
+      if (released()) return error;
       fail(error);
       emit(requestId, {
         type: 'lease-lost',
@@ -302,6 +297,7 @@ export function createRunConcurrency(
       });
       revoke.abort(error);
       void release('lease-lost');
+      return error;
     };
 
     const renew = async () => {
@@ -373,6 +369,12 @@ export function createRunConcurrency(
     const handle = { release };
     permits.add(handle);
     scheduleRenew(granted.renewAfterMs ?? granted.ttlMs / 2);
+    emit(requestId, { type: 'acquired', leaseId: granted.id, waitMs });
+    // A blocking observer may have outlived the lease; another holder can
+    // already have the slot, and no timer could run to notice.
+    if (performance.now() >= localExpiry) {
+      throw lose();
+    }
     return {
       signal: revoke.signal,
       release: outcome => release(outcome),
