@@ -188,6 +188,19 @@ describe('createRunConcurrency', () => {
     expect(types(events)).toEqual(['wait-started', 'timed-out']);
   });
 
+  it('waits for a deadline beyond the 2^31-1 ms timer limit', async () => {
+    vi.useFakeTimers();
+    const { run, events } = setup(
+      { acquire: () => new Promise<ConcurrencyLease>(() => undefined) },
+      { deadline: Date.now() + 2_147_483_647 + 5 },
+    );
+    const pending = admit(run).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(2_147_483_647 + 4);
+    expect(types(events)).toEqual(['wait-started']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toBeInstanceOf(ConcurrencyTimeoutError);
+  });
+
   it('times out at once when the run budget is already spent', async () => {
     const acquire = vi.fn();
     const { run } = setup({ acquire }, { deadline: Date.now() - 1 });
@@ -317,6 +330,22 @@ describe('createRunConcurrency', () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(permit.signal.aborted).toBe(false);
     expect(types(events)).not.toContain('lease-lost');
+  });
+
+  it('renews a lease whose ttl is beyond the 2^31-1 ms timer limit on time', async () => {
+    vi.useFakeTimers();
+    const renew = vi.fn((l: ConcurrencyLease) => Promise.resolve(l));
+    const { run } = setup({
+      acquire: () => Promise.resolve(lease('l', 2 ** 32)),
+      renew,
+    });
+    const permit = await admit(run);
+    await vi.advanceTimersByTimeAsync(2 ** 31 - 1);
+    expect(renew).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(renew).toHaveBeenCalledTimes(1);
+    expect(permit.signal.aborted).toBe(false);
+    await permit.release('completed');
   });
 
   it('treats a lease the backend no longer holds as lost', async () => {

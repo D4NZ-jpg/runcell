@@ -17,6 +17,11 @@ import {
   ConcurrencyQueueFullError,
   ConcurrencyTimeoutError,
 } from './errors.js';
+import {
+  clearLongTimeout,
+  setLongTimeout,
+  type LongTimeout,
+} from './long-timeout.js';
 
 export interface ConcurrencyLimiterOptions<
   W extends string = string,
@@ -93,7 +98,7 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
 
   const slots = new Map<string, Slot>();
   const waiters = new Map<string, Waiter<W>>();
-  let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  let expiryTimer: LongTimeout | undefined;
   let seq = 0;
 
   const purgeExpired = (now: number) => {
@@ -113,7 +118,7 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
 
   // Wake waiters when the earliest held lease expires unrenewed.
   const armExpiryTimer = () => {
-    clearTimeout(expiryTimer);
+    clearLongTimeout(expiryTimer);
     expiryTimer = undefined;
     if (waiters.size === 0 || slots.size === 0) {
       return;
@@ -122,13 +127,10 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
     for (const slot of slots.values()) {
       next = Math.min(next, slot.expiresAt);
     }
-    expiryTimer = setTimeout(
-      () => {
-        expiryTimer = undefined;
-        schedule();
-      },
-      Math.max(0, next - Date.now()),
-    );
+    expiryTimer = setLongTimeout(() => {
+      expiryTimer = undefined;
+      schedule();
+    }, next - Date.now());
   };
 
   const schedule = () => {
@@ -190,7 +192,7 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
           reject(signal.reason as Error);
           return;
         }
-        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timer: LongTimeout | undefined;
         const onAbort = () => {
           if (waiters.delete(waiter.id)) {
             // Abort reasons are rejected unchanged, whatever their type.
@@ -203,7 +205,7 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
           workload: workload.name,
           seq: (seq += 1),
           settle(result) {
-            clearTimeout(timer);
+            clearLongTimeout(timer);
             signal.removeEventListener('abort', onAbort);
             if ('lease' in result) {
               resolve(result.lease);
@@ -237,21 +239,18 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
         );
         if (waitMs !== undefined) {
           const enqueuedAt = Date.now();
-          timer = setTimeout(
-            () => {
-              if (!waiters.delete(waiter.id)) {
-                return;
-              }
-              waiter.settle({
-                error: new ConcurrencyTimeoutError(
-                  `No "${name}" concurrency slot was free after ${Date.now() - enqueuedAt} ms.`,
-                  { limiter: name, workload: workload.name },
-                ),
-              });
-              armExpiryTimer();
-            },
-            Math.max(0, waitMs),
-          );
+          timer = setLongTimeout(() => {
+            if (!waiters.delete(waiter.id)) {
+              return;
+            }
+            waiter.settle({
+              error: new ConcurrencyTimeoutError(
+                `No "${name}" concurrency slot was free after ${Date.now() - enqueuedAt} ms.`,
+                { limiter: name, workload: workload.name },
+              ),
+            });
+            armExpiryTimer();
+          }, waitMs);
         }
       });
     },

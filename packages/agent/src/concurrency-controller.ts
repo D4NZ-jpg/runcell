@@ -17,6 +17,11 @@ import {
   ConcurrencyTimeoutError,
 } from './errors.js';
 import {
+  clearLongTimeout,
+  setLongTimeout,
+  type LongTimeout,
+} from './long-timeout.js';
+import {
   isRunBudgetReason,
   type RunConcurrencyContext,
   type RunContext,
@@ -142,14 +147,11 @@ export function createRunConcurrency(
     ]);
     // Against the clock now, not `startedAt`: the observer may have been slow.
     const budgetSpent = () => deadline !== undefined && Date.now() >= deadline;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer: LongTimeout | undefined;
     if (deadline !== undefined) {
-      timer = setTimeout(
-        () => {
-          deadlineController.abort(timeoutError());
-        },
-        Math.max(0, deadline - Date.now()),
-      );
+      timer = setLongTimeout(() => {
+        deadlineController.abort(timeoutError());
+      }, deadline - Date.now());
     }
 
     // Classify a failed or abandoned acquisition. Deadline wins over a
@@ -229,7 +231,7 @@ export function createRunConcurrency(
     } catch (error) {
       throw classify(error);
     } finally {
-      clearTimeout(timer);
+      clearLongTimeout(timer);
     }
 
     // Granted concurrently with cancellation or the deadline: give it back.
@@ -269,7 +271,7 @@ export function createRunConcurrency(
     const acquiredAt = performance.now();
     let current = granted;
     let localExpiry = acquiredAt + granted.ttlMs;
-    let renewTimer: ReturnType<typeof setTimeout> | undefined;
+    let renewTimer: LongTimeout | undefined;
     const state: { releasing: Promise<void> | undefined } = {
       releasing: undefined,
     };
@@ -280,9 +282,9 @@ export function createRunConcurrency(
     // suggests, so a slow renewal still completes before the estimate.
     const scheduleRenew = (delay: number) => {
       const left = localExpiry - performance.now();
-      renewTimer = setTimeout(
+      renewTimer = setLongTimeout(
         () => void renew(),
-        Math.max(0, Math.min(delay, left / 2)),
+        Math.min(delay, left / 2),
       );
     };
 
@@ -311,7 +313,7 @@ export function createRunConcurrency(
         return;
       }
       const control = new AbortController();
-      const timeout = setTimeout(() => {
+      const timeout = setLongTimeout(() => {
         control.abort(
           new Error('Renewal did not complete before lease expiry.'),
         );
@@ -348,13 +350,13 @@ export function createRunConcurrency(
         }
         scheduleRenew(RENEW_RETRY_MAX_MS);
       } finally {
-        clearTimeout(timeout);
+        clearLongTimeout(timeout);
       }
     };
 
     const release = (outcome: ConcurrencyReleaseOutcome): Promise<void> => {
       if (state.releasing) return state.releasing;
-      clearTimeout(renewTimer);
+      clearLongTimeout(renewTimer);
       permits.delete(handle);
       state.releasing = (async () => {
         await releaseQuietly(current, requestId);
