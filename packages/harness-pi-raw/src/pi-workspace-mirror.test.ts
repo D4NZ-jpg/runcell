@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createJustBashNetworkSandboxSession } from '@ai-sdk/sandbox-just-bash';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
+import { loadProjectContextFiles } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { syncHostWorkspaceFromSandbox } from './pi-workspace-mirror';
 
@@ -137,6 +138,50 @@ describe('syncHostWorkspaceFromSandbox', () => {
     );
   });
 
+  it('mirrors every context file name Pi loads, so Pi applies its own precedence', async () => {
+    const { sandbox } = makeSandbox({
+      directories: [],
+      files: {
+        'AGENTS.override.md': '# Override',
+        'AGENTS.md': '# Agents',
+        'CLAUDE.md': '# Claude',
+      },
+    });
+    await syncHostWorkspaceFromSandbox({
+      sandbox,
+      sandboxWorkDir,
+      hostWorkDir,
+    });
+    for (const name of ['AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md']) {
+      expect(existsSync(path.join(hostWorkDir, name))).toBe(true);
+    }
+    const agentDir = mkdtempSync(path.join(tmpdir(), 'pi-wmirror-agent-'));
+    try {
+      const loaded = loadProjectContextFiles({
+        cwd: hostWorkDir,
+        agentDir,
+      }).filter(file => path.dirname(file.path) === hostWorkDir);
+      expect(loaded.map(file => file.content)).toEqual(['# Override']);
+    } finally {
+      rmSync(agentDir, { recursive: true, force: true });
+    }
+  });
+
+  it('mirrors a workspace whose only context file is CLAUDE.md', async () => {
+    const { sandbox } = makeSandbox({
+      directories: [],
+      files: { 'CLAUDE.md': '# Claude only' },
+    });
+    await syncHostWorkspaceFromSandbox({
+      sandbox,
+      sandboxWorkDir,
+      hostWorkDir,
+    });
+    expect(readFileSync(path.join(hostWorkDir, 'CLAUDE.md'), 'utf8')).toBe(
+      '# Claude only',
+    );
+  });
+
   it('enumerates only the scoped paths, never the full workspace', async () => {
     const { sandbox, run } = makeSandbox({ directories: [], files: {} });
     await syncHostWorkspaceFromSandbox({
@@ -150,7 +195,13 @@ describe('syncHostWorkspaceFromSandbox', () => {
     expect(command).toContain('./.pi');
     expect(command).toContain('./.agents');
     expect(command).toContain('-maxdepth 1');
-    for (const name of ['AGENTS.md', 'AGENTS.MD']) {
+    for (const name of [
+      'AGENTS.override.md',
+      'AGENTS.md',
+      'AGENTS.MD',
+      'CLAUDE.md',
+      'CLAUDE.MD',
+    ]) {
       expect(command).toContain(`-name '${name}'`);
     }
   });
@@ -250,6 +301,7 @@ describe('syncHostWorkspaceFromSandbox', () => {
           `printf '# Pi skill' > '${workDir}/.pi/skills/pi-demo/SKILL.md'`,
           `printf '# Agents skill' > '${workDir}/.agents/skills/agents-demo/SKILL.md'`,
           `printf '# Agents' > '${workDir}/AGENTS.md'`,
+          `printf '# Claude' > '${workDir}/CLAUDE.md'`,
           `printf 'export {};' > '${workDir}/src/index.ts'`,
         ].join(' && '),
       });
@@ -280,6 +332,9 @@ describe('syncHostWorkspaceFromSandbox', () => {
       ).toBe('# Agents skill');
       expect(readFileSync(path.join(hostWorkDir, 'AGENTS.md'), 'utf8')).toBe(
         '# Agents',
+      );
+      expect(readFileSync(path.join(hostWorkDir, 'CLAUDE.md'), 'utf8')).toBe(
+        '# Claude',
       );
       expect(existsSync(path.join(hostWorkDir, 'src'))).toBe(false);
     });
@@ -317,6 +372,7 @@ describe('syncHostWorkspaceFromSandbox', () => {
         path.join(rootDir, '.agents', 'skills'),
       );
       writeFileSync(path.join(rootDir, 'AGENTS.md'), '# Agents');
+      writeFileSync(path.join(rootDir, 'AGENTS.override.md'), '# Override');
       writeFileSync(path.join(rootDir, 'index.ts'), 'export {};');
 
       await syncHostWorkspaceFromSandbox({
@@ -340,6 +396,9 @@ describe('syncHostWorkspaceFromSandbox', () => {
       expect(readFileSync(path.join(hostWorkDir, 'AGENTS.md'), 'utf8')).toBe(
         '# Agents',
       );
+      expect(
+        readFileSync(path.join(hostWorkDir, 'AGENTS.override.md'), 'utf8'),
+      ).toBe('# Override');
       expect(existsSync(path.join(hostWorkDir, 'index.ts'))).toBe(false);
     });
 
