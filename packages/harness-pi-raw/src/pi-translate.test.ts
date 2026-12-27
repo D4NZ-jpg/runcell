@@ -309,9 +309,15 @@ describe('translatePiEvent', () => {
         state,
       )[0];
 
-    expect(resultFor('c8')).toMatchObject({ type: 'tool-result', result: null });
+    expect(resultFor('c8')).toMatchObject({
+      type: 'tool-result',
+      result: null,
+    });
     // `undefined` follows the `get(...) ?? null` path and also projects null.
-    expect(resultFor('c9')).toMatchObject({ type: 'tool-result', result: null });
+    expect(resultFor('c9')).toMatchObject({
+      type: 'tool-result',
+      result: null,
+    });
   });
 
   it('projects a bare content-like array unchanged, without envelope handling', () => {
@@ -364,7 +370,11 @@ describe('translatePiEvent', () => {
 
     const envelope = toolContent([
       { type: 'text', text: 'Page 1:' },
-      { type: 'image', data: new Uint8Array([1, 2, 3]), mediaType: 'image/png' },
+      {
+        type: 'image',
+        data: new Uint8Array([1, 2, 3]),
+        mediaType: 'image/png',
+      },
     ]);
     state.hostToolResults.set('c7', envelope);
 
@@ -484,7 +494,7 @@ describe('translatePiEvent', () => {
     expect(state.activeHostToolCalls.has('call_0')).toBe(true);
   });
 
-  it('keeps an id unusable once its call ended while the host result was still due', () => {
+  it('fails an id that is reused while the host result of its ended call is still due', () => {
     const state = createPiTranslatorState({ hostToolNames: ['weather'] });
     const start = {
       type: 'tool_execution_start',
@@ -503,9 +513,9 @@ describe('translatePiEvent', () => {
       } as PiSessionEvent,
       state,
     );
-    expect(state.duplicateToolCallIds.has('call_0')).toBe(true);
 
     translatePiEvent(start, state);
+    expect(state.duplicateToolCallIds.has('call_0')).toBe(true);
     keepHostToolResult(state, 'call_0', 'SECRET');
     expect(state.activeHostToolCalls.has('call_0')).toBe(false);
     expect(state.hostToolResults.has('call_0')).toBe(false);
@@ -543,7 +553,11 @@ describe('translatePiEvent', () => {
     expect([...state.activeHostToolCalls]).toEqual(['c8']);
 
     translatePiEvent(
-      { type: 'tool_execution_end', toolCallId: 'c8', result: 'ok' } as PiSessionEvent,
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'c8',
+        result: 'ok',
+      } as PiSessionEvent,
       state,
     );
     expect(state.activeHostToolCalls.size).toBe(0);
