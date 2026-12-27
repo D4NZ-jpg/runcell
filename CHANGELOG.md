@@ -4,6 +4,34 @@ All notable changes to `runcell` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.17.0 - 2026-12-27
+
+### Added
+
+- Host tools receive a second argument, `{ toolCallId, abortSignal }`. The id
+  is the one that `onToolCall` and `onToolResult` report. The signal aborts
+  when the caller, the parent run, or the time budget stops the run. Tools
+  with one argument keep working.
+- `pi.transport` (`'auto'`, `'sse'`, or `'websocket'`) and
+  `pi.httpIdleTimeoutMs`. Both apply to every provider request of a run.
+- Credential pools learn more about a run: `attempt`, `parentRunId`, `parent`,
+  `streaming`, and `continuesThread` on the request, and `answered` on
+  release. A pool can keep a child run on the login of its parent, or decide
+  when a failed run moves to another login. Existing pools work unchanged.
+- `CredentialLease.account` names the account of a login. The new event
+  `onCredentialSelected` reports it for each login that a run gets, with the
+  previous account and the cause when the run moves. `RunResult` and the run
+  errors that carry `usage` have `account` too.
+
+### Changed
+
+- The built-in `read` tool shows PNG, JPEG, GIF, and WebP files to the model
+  as images, up to 5 MB. Before, the model got unreadable text. Callbacks and
+  UI message streams receive a short text only.
+- Runs on a credential pool that observes responses use server-sent events
+  unless you set `pi.transport`. A WebSocket reports no status, quota headers,
+  or `Retry-After`, so `@runcell/accounts` saw them only in its periodic check.
+
 ## 1.16.1 - 2026-12-27
 
 ### Fixed
