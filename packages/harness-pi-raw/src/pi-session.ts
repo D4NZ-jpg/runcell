@@ -1330,6 +1330,9 @@ export async function createPiSession(
     });
 
     turnOpts.emit({ type: 'stream-start' });
+    for (const part of pendingCompactionParts.splice(0)) {
+      turnOpts.emit(part);
+    }
     turnOpts.onPromptStart?.();
 
     const turnPromise = (async () => {

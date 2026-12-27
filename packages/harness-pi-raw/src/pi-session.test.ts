@@ -1860,6 +1860,71 @@ describe('createPiSession', () => {
     await session.doDestroy();
   });
 
+  it('delivers a between-turn compaction once, on the next turn', async () => {
+    const listeners: ((event: unknown) => void)[] = [];
+    piMock.session = createPiAgentSession({
+      subscribe: vi.fn((listener: (event: unknown) => void) => {
+        listeners.push(listener);
+        return () => {};
+      }),
+    });
+    const session = await createPiSession({
+      sessionId: 'session-compaction-between-turns',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-compaction-between-turns',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const first = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      emit: vi.fn(),
+    });
+    await first.done;
+
+    // A manual `ctx.compact()` between turns ends after the turn's emit
+    // channel is gone.
+    for (const listener of listeners) {
+      listener({
+        type: 'compaction_end',
+        reason: 'manual',
+        result: { summary: 'earlier work', tokensBefore: 1200 },
+      });
+    }
+    const compactionParts = (emit: ReturnType<typeof vi.fn>) =>
+      emit.mock.calls.filter(([part]) => part.type === 'compaction');
+
+    const secondEmit = vi.fn();
+    const second = await session.doPromptTurn({
+      prompt: 'next',
+      tools: [],
+      emit: secondEmit,
+    });
+    await second.done;
+    expect(compactionParts(secondEmit)).toEqual([
+      [
+        {
+          type: 'compaction',
+          trigger: 'manual',
+          summary: 'earlier work',
+          tokensBefore: 1200,
+        },
+      ],
+    ]);
+    expect(secondEmit.mock.calls[0]?.[0]).toEqual({ type: 'stream-start' });
+
+    const thirdEmit = vi.fn();
+    const third = await session.doPromptTurn({
+      prompt: 'again',
+      tools: [],
+      emit: thirdEmit,
+    });
+    await third.done;
+    expect(compactionParts(thirdEmit)).toEqual([]);
+    await session.doDestroy();
+  });
+
   it('emits session_shutdown to extensions before disposing', async () => {
     const events: unknown[] = [];
     const dispose = vi.fn(() => {
