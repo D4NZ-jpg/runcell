@@ -776,14 +776,13 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
   private assertInsideRoot(target: string): string {
     const relative = path.relative(this.settings.rootDir, target);
     if (
-      relative === '' ||
-      (relative !== '..' &&
-        !relative.startsWith(`..${path.sep}`) &&
-        !path.isAbsolute(relative))
+      relative === '..' ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative)
     ) {
-      return target;
+      throw new Error(`Host sandbox path escapes rootDir: ${target}`);
     }
-    throw new Error(`Host sandbox path escapes rootDir: ${target}`);
+    return target;
   }
 
   private toVirtualOutput(output: string, displayCwd: string): string {
