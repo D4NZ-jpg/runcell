@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/require-await --
  * `CredentialStore.withLock` callbacks must return a Promise, so async
  * arrows without awaits are inherent to exercising the contract. */
+import { scrypt } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { CredentialError, type AuthBlob } from 'runcell';
 import {
@@ -10,6 +11,11 @@ import {
   type PostgresClient,
   type PostgresPool,
 } from './index.js';
+
+vi.mock('node:crypto', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:crypto')>();
+  return { ...actual, scrypt: vi.fn(actual.scrypt) };
+});
 
 interface FakeDb {
   pool: PostgresPool;
@@ -559,6 +565,46 @@ describe('createPostgresCredentialStore', () => {
 
     const stored = db.rows.get('agent-1') as Record<string, unknown>;
     expect(stored.__runcell_encrypted).toBe(1);
+  });
+
+  it('bounds the derived-key cache and keeps the current row cached', async () => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({
+      pool: db.pool,
+      encryptionKey: 'secret',
+    });
+    const derive = vi.mocked(scrypt).mockImplementation(((
+      _password: string,
+      salt: Buffer,
+      keylen: number,
+      callback: (err: Error | null, key: Buffer) => void,
+    ) => {
+      callback(null, Buffer.alloc(keylen, salt));
+    }) as typeof scrypt);
+
+    try {
+      await store.withLock('agent-1', async () => ({ result: 0, next: blobA }));
+      const first = db.rows.get('agent-1') ?? null;
+      for (let i = 0; i < 1024; i++) {
+        await store.withLock('agent-1', async () => ({
+          result: 0,
+          next: blobB,
+        }));
+      }
+
+      derive.mockClear();
+      const seen = await store.withLock('agent-1', async current => ({
+        result: current,
+      }));
+      expect(seen).toEqual(blobB);
+      expect(derive).not.toHaveBeenCalled();
+
+      db.rows.set('agent-1', first);
+      await store.withLock('agent-1', async () => ({ result: 0 }));
+      expect(derive).toHaveBeenCalledTimes(1);
+    } finally {
+      derive.mockRestore();
+    }
   });
 
   it('rejects an empty encryption key', () => {

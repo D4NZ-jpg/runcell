@@ -401,6 +401,9 @@ interface Snapshot {
   blob: AuthBlob | undefined;
 }
 
+/** Distinct salts whose derived key stays cached per store. */
+const DERIVED_KEY_CACHE_SIZE = 1024;
+
 /** Marker property of an encrypted blob envelope. */
 const ENCRYPTED_MARKER = '__runcell_encrypted';
 
@@ -433,13 +436,21 @@ function createBlobCipher(secret: string): BlobCipher {
   }
   // scrypt is deliberately slow; cache derivations per salt so reads of a
   // row pay the cost once per process, not once per credential access.
+  // Every write uses a fresh salt, so the cache drops its least recently
+  // used entry once it is full.
   const derivedKeys = new Map<string, Promise<Buffer>>();
   const keyFor = (saltBase64: string): Promise<Buffer> => {
     let derived = derivedKeys.get(saltBase64);
     if (derived === undefined) {
       derived = scrypt(secret, Buffer.from(saltBase64, 'base64'), 32);
-      derivedKeys.set(saltBase64, derived);
+      if (derivedKeys.size >= DERIVED_KEY_CACHE_SIZE) {
+        const [oldest] = derivedKeys.keys();
+        derivedKeys.delete(oldest);
+      }
+    } else {
+      derivedKeys.delete(saltBase64);
     }
+    derivedKeys.set(saltBase64, derived);
     return derived;
   };
 
