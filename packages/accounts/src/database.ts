@@ -141,7 +141,7 @@ export function openDatabase({
           .reverse();
         await client.query(
           `SELECT pg_advisory_xact_lock(hashtext(
-  'runcell-credentials-schema:' || coalesce($1::text, current_schema()) || '.' || $2
+  'runcell-credentials-schema:' || coalesce($1::name, current_schema()) || '.' || $2::name
 ))`,
           [schema, name],
         );
