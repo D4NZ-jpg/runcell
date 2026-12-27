@@ -536,8 +536,11 @@ async function runAttemptWithHarness({
   } = resolveRunSandbox({ config, runOptions });
 
   // A thread carries its own compressed journal, so it can resume the exact
-  // conversation in any sandbox. Without one, fall back to neutral replay.
-  const continuation = readPiContinuation(threadInternals?.continuation);
+  // conversation in any sandbox. Without one, or with one whose bytes no
+  // longer decode, fall back to neutral replay.
+  const continuation = decodePiContinuation(
+    readPiContinuation(threadInternals?.continuation),
+  );
   const resumeFrom = continuation?.resume;
   const threadContext =
     threadInternals && continuation === undefined
@@ -1033,6 +1036,28 @@ interface PiContinuation {
   journalGz: string;
 }
 
+/** A continuation whose journal decoded, ready to re-materialize. */
+interface DecodedPiContinuation {
+  resume: HarnessAgentResumeSessionState;
+  journal: Uint8Array;
+}
+
+function decodePiContinuation(
+  continuation: PiContinuation | undefined,
+): DecodedPiContinuation | undefined {
+  if (!continuation) {
+    return undefined;
+  }
+  try {
+    return {
+      resume: continuation.resume,
+      journal: gunzipFromBase64(continuation.journalGz),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Read a Pi continuation from a thread's opaque state, or `undefined` when
  * absent or malformed. Exported for testing.
@@ -1055,7 +1080,7 @@ export function readPiContinuation(
 }
 
 function continuationSessionId(
-  continuation: PiContinuation,
+  continuation: DecodedPiContinuation,
 ): string | undefined {
   const sessionId = (continuation.resume as { sessionId?: unknown }).sessionId;
   return typeof sessionId === 'string' ? sessionId : undefined;
@@ -1080,7 +1105,7 @@ async function writeJournal({
 }: {
   session: Experimental_SandboxSession;
   workDir: string;
-  continuation: PiContinuation;
+  continuation: DecodedPiContinuation;
   abortSignal?: AbortSignal;
 }): Promise<void> {
   const path = journalPath(workDir, continuation.resume);
@@ -1089,7 +1114,7 @@ async function writeJournal({
   }
   await session.writeBinaryFile({
     path,
-    content: gunzipFromBase64(continuation.journalGz),
+    content: continuation.journal,
     ...(abortSignal ? { abortSignal } : {}),
   });
 }
