@@ -509,6 +509,7 @@ async function runAttemptWithHarness({
   const events = mergeEvents(agentOptions.events, runOptions.events);
   const threadInternals = getThreadInternals(runOptions.thread);
   let succeeded = false;
+  let interrupted = false;
   // The failure this run raised itself keeps its identity; every other
   // thrown value is wrapped.
   let ownFailure: TurnError | IncompleteResultError | undefined;
@@ -844,6 +845,7 @@ async function runAttemptWithHarness({
     // the harness or stream lost the race by throwing a different error. The
     // abort reason travels as `cause` of the thrown TurnError.
     const callerAborted = runOptions.signal?.aborted === true;
+    interrupted = callerAborted;
     const runError: unknown = callerAborted
       ? (runOptions.signal?.reason as unknown)
       : error;
@@ -879,19 +881,25 @@ async function runAttemptWithHarness({
     throw failure;
   } finally {
     await concurrency?.dispose();
-    if (succeeded && threadInternals) {
-      // Flush Pi's journal into the sandbox (leaves it running) and capture
-      // it into the thread. The continuation is cleared up front so a failed
-      // capture leaves neutral replay rather than a stale journal, and an
-      // owned sandbox is disposed regardless of how the capture went.
-      threadInternals.continuation = undefined;
-      await bestEffort(async () => {
-        const resume = await session.detach();
-        const journalGz = await readJournal(sandboxContext, resume);
-        if (journalGz) {
-          threadInternals.continuation = { engine: 'pi', resume, journalGz };
+    // An interrupted turn is kept too, so the next run on the thread picks
+    // the conversation up where the caller stopped it.
+    if ((succeeded || interrupted) && threadInternals) {
+      // A failed capture destroys the session, and an owned sandbox is
+      // disposed regardless of how the capture went.
+      const captured = await bestEffort(() =>
+        captureContinuation({ session, sandboxContext, interrupted }),
+      );
+      if (captured) {
+        threadInternals.continuation = captured;
+      } else {
+        // A completed turn outdates the previous journal, so neutral replay
+        // replaces it. The messages of an interrupted turn are unchanged, so
+        // the previous journal still matches them and stays.
+        if (succeeded) {
+          threadInternals.continuation = undefined;
         }
-      });
+        await bestEffort(() => session.destroy());
+      }
     } else {
       await bestEffort(() => session.destroy());
     }
@@ -1017,12 +1025,64 @@ function appendCredentialGuidance(message: string): string {
   return message;
 }
 
-/** Teardown is best-effort: a failure only degrades the next run. */
-async function bestEffort(fn: () => Promise<unknown>): Promise<void> {
+const INTERRUPTED_CAPTURE_TIMEOUT_MS = 10_000;
+
+/**
+ * Flush Pi's journal into the sandbox (leaves it running) and return it as
+ * the thread's continuation. The stream loop of an interrupted run can end
+ * before Pi's abort has settled the turn; detaching then would freeze the
+ * turn and the stored state would refuse every later prompt, so such a turn
+ * is not captured. An interrupted run also stops waiting for a sandbox that
+ * no longer answers, so its cancellation still settles the run.
+ */
+async function captureContinuation({
+  session,
+  sandboxContext,
+  interrupted,
+}: {
+  session: {
+    hasUnfinishedTurn(): boolean;
+    detach(): Promise<HarnessAgentResumeSessionState>;
+  };
+  sandboxContext: SandboxContext | undefined;
+  interrupted: boolean;
+}): Promise<PiContinuation | undefined> {
+  if (interrupted && session.hasUnfinishedTurn()) {
+    return undefined;
+  }
+  const capture = (async () => {
+    const resume = await session.detach();
+    const journalGz = await readJournal(sandboxContext, resume);
+    return journalGz ? { engine: 'pi' as const, resume, journalGz } : undefined;
+  })();
+  return interrupted
+    ? withTimeout(capture, INTERRUPTED_CAPTURE_TIMEOUT_MS)
+    : capture;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Capture did not complete within ${ms} ms.`));
+      }, ms);
+    }),
+  ]).finally(() => {
+    clearTimeout(timer);
+  });
+}
+
+/**
+ * Teardown is best-effort: a failure only degrades the next run and yields
+ * `undefined`.
+ */
+async function bestEffort<T>(fn: () => Promise<T>): Promise<T | undefined> {
   try {
-    await fn();
+    return await fn();
   } catch {
-    // Intentionally swallowed.
+    return undefined;
   }
 }
 
@@ -1114,7 +1174,9 @@ function decodePiContinuation(
 
 /**
  * Read a Pi continuation from a thread's opaque state, or `undefined` when
- * absent or malformed. Exported for testing.
+ * absent or malformed. A resume state that froze an unfinished turn is
+ * unusable too: the harness would refuse a new prompt on it until the turn
+ * is continued, so it falls back to replay. Exported for testing.
  */
 export function readPiContinuation(
   continuation: ThreadContinuation | undefined,
@@ -1122,7 +1184,8 @@ export function readPiContinuation(
   if (
     continuation?.engine === 'pi' &&
     typeof continuation.journalGz === 'string' &&
-    continuation.resume != null
+    continuation.resume != null &&
+    (continuation.resume as { continueFrom?: unknown }).continueFrom == null
   ) {
     return {
       engine: 'pi',

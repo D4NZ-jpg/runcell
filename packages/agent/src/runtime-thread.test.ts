@@ -51,10 +51,14 @@ class FakeSandbox {
 class MockSession {
   detachCount = 0;
   destroyCount = 0;
+  unfinishedTurn = false;
   constructor(
     readonly sessionId: string,
     private readonly sandbox: FakeSandbox,
   ) {}
+  hasUnfinishedTurn(): boolean {
+    return this.unfinishedTurn;
+  }
   detach(): Promise<unknown> {
     this.detachCount += 1;
     // Simulate Pi flushing its journal into the sandbox on detach. The resume
@@ -345,7 +349,7 @@ describe('thread continuation lifecycle', () => {
     expect(owned.destroyCount()).toBe(1);
   });
 
-  it('disposes an owned sandbox even when detach fails', async () => {
+  it('destroys the session and disposes an owned sandbox when detach fails', async () => {
     installMocks();
     const { defaultRuntime } = await import('./runtime.js');
     const { createThread, getThreadInternals } = await import('./thread.js');
@@ -368,6 +372,7 @@ describe('thread continuation lifecycle', () => {
     );
 
     expect(getThreadInternals(thread)?.continuation).toBeUndefined();
+    expect(state.instances[0]?.session?.destroyCount).toBe(1);
     expect(owned.destroyCount()).toBe(1);
   });
 
@@ -407,6 +412,194 @@ describe('thread continuation lifecycle', () => {
     ]);
   });
 
+  it('keeps the interrupted conversation when the caller aborts', async () => {
+    installMocks();
+    const { defaultRuntime } = await import('./runtime.js');
+    const { createThread, getThreadInternals } = await import('./thread.js');
+
+    const thread = createThread({ id: 'chat' });
+    const controller = new AbortController();
+    const stop = new Error('caller stop');
+    state.scripts = [
+      okScript('one'),
+      () => {
+        controller.abort(stop);
+        return [];
+      },
+      okScript('three'),
+    ];
+
+    await defaultRuntime.run(makeInput('first', { thread }));
+    const before = getThreadInternals(thread)?.continuation;
+    const failure = await defaultRuntime
+      .run(makeInput('second', { thread, signal: controller.signal }))
+      .catch((error: unknown) => error);
+    expect((failure as Error).cause).toBe(stop);
+
+    // The interrupted turn is captured from the live session, not replayed
+    // from messages, which record only completed turns.
+    const second = state.instances[1];
+    expect(second?.session?.detachCount).toBe(1);
+    expect(second?.session?.destroyCount).toBe(0);
+    const after = getThreadInternals(thread)?.continuation;
+    expect(after).toBeDefined();
+    expect(after).not.toBe(before);
+    expect(thread.messages.map(message => message.content)).toEqual([
+      'first',
+      'one',
+    ]);
+
+    await defaultRuntime.run(makeInput('third', { thread }));
+    const third = state.instances[2];
+    expect(third?.createSessionCalls[0]?.resumeFrom).toEqual(after?.resume);
+    expect(third?.streamCalls[0]?.prompt).toBe('third');
+  });
+
+  it('destroys the session and keeps the previous continuation when the capture of an interrupted turn fails', async () => {
+    installMocks();
+    const { defaultRuntime } = await import('./runtime.js');
+    const { createThread } = await import('./thread.js');
+
+    const thread = createThread({ id: 'chat' });
+    const controller = new AbortController();
+    state.scripts = [
+      okScript('one'),
+      agent => {
+        agent.sandbox.readBinaryFile = () =>
+          Promise.reject(new Error('read failed'));
+        controller.abort(new Error('caller stop'));
+        return [];
+      },
+      okScript('three'),
+    ];
+
+    await defaultRuntime.run(makeInput('first', { thread }));
+    const before = thread.toJSON();
+    await defaultRuntime
+      .run(makeInput('second', { thread, signal: controller.signal }))
+      .catch(() => undefined);
+
+    // The thread still matches the previous journal, which the aborted run
+    // never outdated, so it resumes from there instead of replaying text.
+    const second = state.instances[1];
+    expect(second?.session?.detachCount).toBe(1);
+    expect(second?.session?.destroyCount).toBe(1);
+    expect(thread.toJSON()).toEqual(before);
+
+    await defaultRuntime.run(makeInput('third', { thread }));
+    const third = state.instances[2];
+    expect(third?.createSessionCalls[0]?.resumeFrom).toEqual(
+      before.continuation?.resume,
+    );
+    expect(third?.streamCalls[0]?.prompt).toBe('third');
+  });
+
+  it('destroys a turn that is still running when the caller aborts instead of freezing it', async () => {
+    installMocks();
+    const { defaultRuntime } = await import('./runtime.js');
+    const { createThread } = await import('./thread.js');
+
+    const thread = createThread({ id: 'chat' });
+    const controller = new AbortController();
+    state.scripts = [
+      okScript('one'),
+      agent => {
+        // The stream loop ends before Pi's abort settles the turn.
+        if (agent.session) agent.session.unfinishedTurn = true;
+        controller.abort(new Error('caller stop'));
+        return [];
+      },
+      okScript('three'),
+    ];
+
+    await defaultRuntime.run(makeInput('first', { thread }));
+    const before = thread.toJSON();
+    await defaultRuntime
+      .run(makeInput('second', { thread, signal: controller.signal }))
+      .catch(() => undefined);
+
+    const second = state.instances[1];
+    expect(second?.session?.detachCount).toBe(0);
+    expect(second?.session?.destroyCount).toBe(1);
+    expect(thread.toJSON()).toEqual(before);
+
+    await defaultRuntime.run(makeInput('third', { thread }));
+    expect(state.instances[2]?.createSessionCalls[0]?.resumeFrom).toEqual(
+      before.continuation?.resume,
+    );
+  });
+
+  it('stops waiting for the journal of an interrupted turn when the sandbox does not answer', async () => {
+    installMocks();
+    vi.useFakeTimers();
+    try {
+      const { defaultRuntime } = await import('./runtime.js');
+      const { createThread } = await import('./thread.js');
+
+      const thread = createThread({ id: 'chat' });
+      const controller = new AbortController();
+      const stop = new Error('caller stop');
+      state.scripts = [
+        okScript('one'),
+        agent => {
+          agent.sandbox.readBinaryFile = () => new Promise(() => undefined);
+          controller.abort(stop);
+          return [];
+        },
+      ];
+
+      await defaultRuntime.run(makeInput('first', { thread }));
+      const before = thread.toJSON();
+      const interrupted = defaultRuntime
+        .run(makeInput('second', { thread, signal: controller.signal }))
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(((await interrupted) as Error).cause).toBe(stop);
+      expect(state.instances[1]?.session?.destroyCount).toBe(1);
+      expect(thread.toJSON()).toEqual(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('destroys the session of an interrupted turn whose detach does not finish', async () => {
+    installMocks();
+    vi.useFakeTimers();
+    try {
+      const { defaultRuntime } = await import('./runtime.js');
+      const { createThread } = await import('./thread.js');
+
+      const thread = createThread({ id: 'chat' });
+      const controller = new AbortController();
+      const stop = new Error('caller stop');
+      state.scripts = [
+        okScript('one'),
+        agent => {
+          // The journal write inside detach hangs, so detach never settles.
+          if (agent.session) {
+            agent.session.detach = () => new Promise(() => undefined);
+          }
+          controller.abort(stop);
+          return [];
+        },
+      ];
+
+      await defaultRuntime.run(makeInput('first', { thread }));
+      const before = thread.toJSON();
+      const interrupted = defaultRuntime
+        .run(makeInput('second', { thread, signal: controller.signal }))
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(((await interrupted) as Error).cause).toBe(stop);
+      expect(state.instances[1]?.session?.destroyCount).toBe(1);
+      expect(thread.toJSON()).toEqual(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('destroys the session and stores nothing without a thread', async () => {
     installMocks();
     const { defaultRuntime } = await import('./runtime.js');
@@ -427,6 +620,19 @@ describe('readPiContinuation', () => {
     expect(
       readPiContinuation({ engine: 'pi', resume, journalGz: 'AAAA' }),
     ).toEqual({ engine: 'pi', resume, journalGz: 'AAAA' });
+  });
+
+  it('rejects a resume state that froze an unfinished turn', async () => {
+    installMocks();
+    const { readPiContinuation } = await import('./runtime.js');
+    const resume = {
+      type: 'resume-session',
+      data: { sessionFileName: 'x' },
+      continueFrom: { type: 'continue-turn', data: { sessionFileName: 'x' } },
+    };
+    expect(
+      readPiContinuation({ engine: 'pi', resume, journalGz: 'AAAA' }),
+    ).toBeUndefined();
   });
 
   it('rejects absent or malformed continuations', async () => {

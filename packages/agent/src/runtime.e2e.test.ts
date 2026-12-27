@@ -9,11 +9,17 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createAgent } from './create-agent.js';
 import { TurnError } from './errors.js';
+import {
+  createVirtualSandboxProvider,
+  type SandboxProvider,
+} from './sandbox.js';
+import { createThread } from './thread.js';
 
 type Reply =
   | { text: string }
   | { toolCall: { name: string; arguments: Record<string, unknown> } }
-  | { error: string };
+  | { error: string }
+  | { waitForAbort: true };
 
 const COST_PER_REQUEST = 0.25;
 
@@ -48,8 +54,14 @@ function message(
   };
 }
 
-/** Register `fake/model`, answering request `index` with `script(index)`. */
-function fakeProvider(script: (index: number) => Reply): ExtensionFactory {
+/**
+ * Register `fake/model`, answering request `index` with `script(index)`.
+ * `requests` receives the user turns the model saw in each request.
+ */
+function fakeProvider(
+  script: (index: number) => Reply,
+  requests: string[][] = [],
+): ExtensionFactory {
   let calls = 0;
   return pi => {
     pi.registerProvider('fake', {
@@ -67,10 +79,21 @@ function fakeProvider(script: (index: number) => Reply): ExtensionFactory {
           maxTokens: 1_000,
         },
       ],
-      streamSimple: () => {
+      streamSimple: (_model, context, options) => {
         const index = calls++;
+        requests.push(userTurns(context.messages));
         const reply = script(index);
         const stream = createAssistantMessageEventStream();
+        if ('waitForAbort' in reply) {
+          options?.signal?.addEventListener('abort', () => {
+            stream.push({
+              type: 'error',
+              reason: 'aborted',
+              error: message([], 'aborted', 'aborted'),
+            } as never);
+          });
+          return stream;
+        }
         setTimeout(() => {
           if ('error' in reply) {
             stream.push({
@@ -118,6 +141,30 @@ function fakeProvider(script: (index: number) => Reply): ExtensionFactory {
   };
 }
 
+function userTurns(
+  messages: readonly { role: string; content: unknown }[],
+): string[] {
+  return messages.flatMap(({ role, content }) => {
+    if (role !== 'user') return [];
+    return typeof content === 'string'
+      ? [content]
+      : (content as { type: string; text?: string }[])
+          .filter(part => part.type === 'text')
+          .map(part => part.text ?? '');
+  });
+}
+
+function until(condition: () => boolean): Promise<void> {
+  return new Promise(resolve => {
+    const poll = setInterval(() => {
+      if (condition()) {
+        clearInterval(poll);
+        resolve();
+      }
+    }, 5);
+  });
+}
+
 describe('runtime through the real harness agent', { timeout: 30_000 }, () => {
   it('reports the usage of a priced tool round on a failed run', async () => {
     const agent = createAgent({
@@ -150,4 +197,195 @@ describe('runtime through the real harness agent', { timeout: 30_000 }, () => {
     expect(usage?.costUsd).toBeGreaterThanOrEqual(COST_PER_REQUEST);
     expect(usage?.costMeasured).toBe(true);
   });
+
+  it('continues the conversation on the next run after a caller abort', async () => {
+    const requests: string[][] = [];
+    const agent = createAgent({
+      model: 'fake/model',
+      pi: {
+        extensions: [
+          fakeProvider(
+            index =>
+              index === 1 ? { waitForAbort: true } : { text: `reply-${index}` },
+            requests,
+          ),
+        ],
+      },
+    });
+    const thread = createThread();
+    const stop = new Error('caller stop');
+
+    await agent.run({ prompt: 'first', thread });
+    const controller = new AbortController();
+    const interrupted = agent.run({
+      prompt: 'second',
+      thread,
+      signal: controller.signal,
+    });
+    await until(() => requests.length === 2);
+    controller.abort(stop);
+    const failure = await interrupted.catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(TurnError);
+    expect((failure as TurnError).cause).toBe(stop);
+    expect(thread.messages.map(entry => entry.content)).toEqual([
+      'first',
+      'reply-0',
+    ]);
+
+    const result = await agent.run({ prompt: 'third', thread });
+
+    expect(result.text).toBe('reply-2');
+    expect(requests[2]).toEqual(['first', 'second', 'third']);
+  });
+
+  it('continues the conversation after an abort that interrupts a host tool', async () => {
+    const requests: string[][] = [];
+    let finishTool!: () => void;
+    let toolStarted = false;
+    const agent = createAgent({
+      model: 'fake/model',
+      tools: {
+        slow: {
+          description: 'Takes a while.',
+          schema: z.object({}),
+          execute: async () => {
+            toolStarted = true;
+            await new Promise<void>(resolve => {
+              finishTool = resolve;
+            });
+            return 'done';
+          },
+        },
+      },
+      pi: {
+        extensions: [
+          fakeProvider(
+            index =>
+              index === 1
+                ? { toolCall: { name: 'slow', arguments: {} } }
+                : { text: `reply-${index}` },
+            requests,
+          ),
+        ],
+      },
+    });
+    const thread = createThread();
+
+    await agent.run({ prompt: 'first', thread });
+    const controller = new AbortController();
+    const interrupted = agent
+      .run({ prompt: 'second', thread, signal: controller.signal })
+      .catch((e: unknown) => e);
+    await until(() => toolStarted);
+    controller.abort(new Error('caller stop'));
+    setTimeout(finishTool, 50);
+    expect(await interrupted).toBeInstanceOf(TurnError);
+
+    const result = await agent.run({ prompt: 'third', thread });
+
+    expect(result.text).toBe('reply-2');
+    expect(requests[2]).toEqual(['first', 'second', 'third']);
+  });
+
+  it("keeps the thread usable when the abort lands in the run's own file read", async () => {
+    const requests: string[][] = [];
+    const controller = new AbortController();
+    const stop = new Error('caller stop');
+    let armed = false;
+    // The runtime reads a changed file while Pi's turn is still running; the
+    // abort fires inside that read, so the stream loop ends before the turn.
+    const provider = interceptingSandboxProvider((path, input) => {
+      if (armed && path.endsWith('/note.txt') && input.abortSignal) {
+        armed = false;
+        controller.abort(stop);
+        throw stop;
+      }
+      return undefined;
+    });
+    const agent = createAgent({
+      model: 'fake/model',
+      sandbox: { type: 'custom', provider },
+      pi: {
+        extensions: [
+          fakeProvider(
+            index =>
+              index === 1
+                ? {
+                    toolCall: {
+                      name: 'write',
+                      arguments: { file_path: 'note.txt', content: 'hi' },
+                    },
+                  }
+                : { text: `reply-${index}` },
+            requests,
+          ),
+        ],
+      },
+    });
+    const thread = createThread();
+
+    await agent.run({ prompt: 'first', thread });
+    const before = thread.toJSON();
+    const failure = await agent
+      .run({
+        prompt: 'second',
+        thread,
+        signal: controller.signal,
+        events: {
+          onToolCall: call => {
+            armed ||= call.name === 'write';
+          },
+        },
+      })
+      .catch((e: unknown) => e);
+    expect((failure as TurnError).cause).toBe(stop);
+    // The unfinished turn is not frozen into the thread; the previous
+    // continuation stays and the next run starts from it.
+    expect(thread.toJSON()).toEqual(before);
+
+    const result = await agent.run({ prompt: 'third', thread });
+
+    expect(result.text).toBe('reply-2');
+    expect(requests[2]).toEqual(['first', 'third']);
+  });
 });
+
+/**
+ * A virtual sandbox whose sessions let `onRead` observe every binary file
+ * read made through the harness.
+ */
+function interceptingSandboxProvider(
+  onRead: (path: string, input: { abortSignal?: AbortSignal }) => void,
+): SandboxProvider {
+  const inner = createVirtualSandboxProvider();
+  return {
+    ...inner,
+    createSession: async options => {
+      const session = await inner.createSession(options);
+      return new Proxy(session, {
+        // Without `restricted` the harness uses the session itself, so the
+        // intercepted method is the one it calls.
+        has: (target, prop) => prop !== 'restricted' && prop in target,
+        get(target, prop, receiver) {
+          if (prop === 'restricted') return undefined;
+          const value = Reflect.get(target, prop, receiver) as unknown;
+          if (prop === 'readBinaryFile') {
+            return async (input: {
+              path: string;
+              abortSignal?: AbortSignal;
+            }) => {
+              onRead(input.path, input);
+              return (value as typeof target.readBinaryFile).call(
+                target,
+                input,
+              );
+            };
+          }
+          return typeof value === 'function'
+            ? (value as (...args: unknown[]) => unknown).bind(target)
+            : value;
+        },
+      });
+    },
+  };
+}
