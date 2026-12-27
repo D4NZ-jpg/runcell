@@ -72,6 +72,27 @@ function pglitePool(instance: PGlite): PostgresPool & { failConnect?: Error } {
   return pool;
 }
 
+/** A pool whose clients wait `delayMs` before each COMMIT. */
+function slowCommitPool(delayMs: number): PostgresPool {
+  const inner = pglitePool(pg);
+  return {
+    async connect() {
+      const client = await inner.connect();
+      return {
+        async query(sql, params) {
+          if (sql === 'COMMIT') {
+            await new Promise(resolve => setTimeout(resolve, delayMs));
+          }
+          return client.query(sql, params);
+        },
+        release: error => {
+          client.release(error);
+        },
+      };
+    },
+  };
+}
+
 beforeAll(async () => {
   pg = await PGlite.create();
 }, 60_000);
@@ -317,6 +338,43 @@ describe('createPostgresConcurrencyLimiter', () => {
     );
     expect(rows).toHaveLength(0);
     await worker.release(lease);
+  }, 30_000);
+
+  it('fails closed instead of returning a slot that expired before it was returned', async () => {
+    const tablePrefix = freshPrefix();
+    const slow = limiter(
+      { maxConcurrent: 1 },
+      { db: slowCommitPool(100), tablePrefix, leaseTtlMs: 50 },
+    );
+    await expect(slow.acquire(request(undefined))).rejects.toThrow(/expired/);
+    expect(await slow.stats()).toMatchObject({ active: 0, queued: 0 });
+
+    // The same for a slot granted while polling. The granting worker sets
+    // the TTL.
+    const fast = limiter({ maxConcurrent: 1 }, { tablePrefix, leaseTtlMs: 50 });
+    const held = await fast.acquire(request(undefined));
+    const polled = slow.acquire(request(undefined));
+    await fast.release(held);
+    await expect(polled).rejects.toThrow(/expired/);
+    expect(await fast.stats()).toMatchObject({ active: 0, queued: 0 });
+
+    // And for a renewal.
+    const long = limiter({ maxConcurrent: 1 }, { tablePrefix });
+    const lease = await long.acquire(request(undefined));
+    expect(
+      await slow.renew(lease, { signal: new AbortController().signal }),
+    ).toBeUndefined();
+    await long.release(lease);
+
+    // A round trip within the TTL only shortens the lease.
+    const within = limiter(
+      { maxConcurrent: 1 },
+      { db: slowCommitPool(100), tablePrefix, leaseTtlMs: 1_000 },
+    );
+    const shortened = await within.acquire(request(undefined));
+    expect(shortened.ttlMs).toBeGreaterThan(0);
+    expect(shortened.ttlMs).toBeLessThanOrEqual(900);
+    await within.release(shortened);
   }, 30_000);
 
   it('rejects workers that share a name with different limits', async () => {

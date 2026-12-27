@@ -396,9 +396,11 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       return [];
     }
     const placeholders = grants.map((_, i) => `$${i + 2}`).join(', ');
+    // `clock_timestamp()`, not `now()`: the transaction may have waited for
+    // the row lock since it started.
     const granted = await client.query(
       `UPDATE ${t.entries}
-       SET state = 'granted', lease_expires_at = now() + ${ms('$1')}, wait_deadline = NULL
+       SET state = 'granted', lease_expires_at = clock_timestamp() + ${ms('$1')}, wait_deadline = NULL
        WHERE state = 'waiting' AND id IN (${placeholders})
        RETURNING id`,
       [leaseTtlMs, ...grants],
@@ -407,18 +409,24 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   };
 
   // Subtract the round trip so RunCell's local expiry never outlives the
-  // database's.
+  // database's. Undefined when the slot may already have expired.
   const lease = (
     id: string,
     workload: string,
     ttlMs: number,
     roundTripMs: number,
-  ): ConcurrencyLease<W> => ({
-    id,
-    // Entries are only created for resolved workload names.
-    workload: workload as W,
-    ttlMs: Math.max(1, Math.floor(ttlMs - roundTripMs)),
-  });
+  ): ConcurrencyLease<W> | undefined => {
+    const remainingMs = Math.floor(ttlMs - roundTripMs);
+    if (remainingMs <= 0) {
+      return undefined;
+    }
+    return {
+      id,
+      // Entries are only created for resolved workload names.
+      workload: workload as W,
+      ttlMs: remainingMs,
+    };
+  };
 
   // Remove a queue entry, or return a grant that raced the cancellation.
   const cancelEntry = (id: string) =>
@@ -432,6 +440,11 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
         await allocate(client);
       }
     });
+
+  const expiredError = () =>
+    new Error(
+      `Concurrency slot on limiter "${name}" expired before it was returned.`,
+    );
 
   const workloadError = (error: unknown) =>
     error instanceof ConcurrencyConfigError
@@ -478,6 +491,8 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
           request.rootRunId,
         ],
       );
+      // The lease starts at the grant, after the wait for the row lock.
+      started = performance.now();
       if ((await allocate(client)).includes(id)) {
         return 'granted' as const;
       }
@@ -503,6 +518,10 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       if (isAborted(signal)) {
         await cancelEntry(id);
         throw signal.reason;
+      }
+      if (result === undefined) {
+        await cancelEntry(id);
+        throw expiredError();
       }
       return result;
     }
@@ -544,6 +563,9 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
           );
           if (isAborted(signal)) {
             throw signal.reason;
+          }
+          if (result === undefined) {
+            throw expiredError();
           }
           return result;
         }
@@ -593,7 +615,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       const started = performance.now();
       const rows = await transaction(async client => {
         const result = await client.query(
-          `UPDATE ${t.entries} SET lease_expires_at = now() + ${ms('$3')}
+          `UPDATE ${t.entries} SET lease_expires_at = clock_timestamp() + ${ms('$3')}
            WHERE id = $1 AND limiter = $2 AND state = 'granted' AND lease_expires_at > now()
            RETURNING workload`,
           [current.id, name, leaseTtlMs],
