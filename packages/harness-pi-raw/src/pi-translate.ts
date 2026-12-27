@@ -26,7 +26,10 @@ export interface PiTranslatorState {
   currentReasoningId: string | undefined;
   /** Whether a `reasoning-start` event has already been emitted. */
   reasoningStarted: boolean;
-  /** Tool-call id → tool name (used to fill in `toolName` on results). */
+  /**
+   * Tool-call id → tool name for the calls Pi has started and not yet ended
+   * (used to fill in `toolName` on results).
+   */
   observedToolNames: Map<string, string>;
   /**
    * Tool-call id → the exact output value the host submitted for a
@@ -49,9 +52,10 @@ export interface PiTranslatorState {
    */
   activeHostToolCalls: Set<string>;
   /**
-   * Tool-call ids that more than one call of the turn used. A host result
-   * cannot be matched to its call by such an id, so none is kept for it and
-   * every result is projected from Pi's own event.
+   * Tool-call ids a call used while another call with the same id was still
+   * running. A host result cannot be matched to its call by such an id, so
+   * none is kept for it, every result is projected from Pi's own event, and
+   * the session fails every host call with the id.
    */
   duplicateToolCallIds: Set<string>;
   /** Names of the host-executed tools registered for the turn. */
@@ -153,7 +157,7 @@ function resolveToolName(
 /**
  * Keep the exact output the host submitted for a user-registered tool so the
  * matching result event projects it (see `hostToolResults`). Nothing is kept
- * for an id shared by several calls: the output could be projected under
+ * for an id shared by concurrent calls: the output could be projected under
  * another call's name.
  */
 export function keepHostToolResult(
@@ -338,6 +342,7 @@ export function translatePiEvent(
             ? stored.content
             : stored
       ) as Extract<HarnessV1StreamPart, { type: 'tool-result' }>['result'];
+      state.observedToolNames.delete(event.toolCallId);
       state.hostToolResults.delete(event.toolCallId);
       state.activeHostToolCalls.delete(event.toolCallId);
       return [

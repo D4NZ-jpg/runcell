@@ -487,6 +487,15 @@ interface HostToolResult {
   readonly isError: boolean;
 }
 
+/*
+ * Result of every host tool call whose id another running call shares: the
+ * host's results are keyed by id, so none of them can be matched to its call.
+ */
+const DUPLICATE_TOOL_CALL_RESULT: HostToolResult = {
+  output: { error: 'duplicate tool call id' },
+  isError: true,
+};
+
 interface PendingToolResult {
   resolve: (value: HostToolResult) => void;
 }
@@ -933,7 +942,8 @@ export async function createPiSession(
    * Pi emits `tool_execution_start` before it awaits the tool's `execute`,
    * and async `tool_call` extension hooks run in between. A host tool that
    * finishes in that window submits before anything is waiting; its result is
-   * kept here, keyed by tool call id, until Pi asks for it.
+   * kept here, keyed by tool call id, until Pi asks for it or the call ends
+   * without running.
    */
   const earlyToolResults = new Map<string, HostToolResult>();
   const pendingToolApprovals = new Map<string, PendingToolApproval>();
@@ -975,6 +985,30 @@ export async function createPiSession(
     pendingToolApprovals.clear();
   }
 
+  function isDuplicateToolCall(toolCallId: string): boolean {
+    return translatorState?.duplicateToolCallIds.has(toolCallId) ?? false;
+  }
+
+  /*
+   * A call that ends without running (an extension hook blocked it) never
+   * used the result the host submitted early; nothing of it may stay for a
+   * later call with the same id, and the projection must show Pi's own
+   * result. Runs before the end event is translated.
+   */
+  function dropUnusedEarlyToolResult(toolCallId: string): void {
+    if (earlyToolResults.delete(toolCallId)) {
+      translatorState?.hostToolResults.delete(toolCallId);
+    }
+  }
+
+  function failDuplicateToolCall(toolCallId: string): void {
+    earlyToolResults.delete(toolCallId);
+    const pending = pendingToolResults.get(toolCallId);
+    if (!pending) return;
+    pendingToolResults.delete(toolCallId);
+    pending.resolve(DUPLICATE_TOOL_CALL_RESULT);
+  }
+
   async function persistSessionFile(): Promise<void> {
     if (!sessionFileName) return;
     await persistSessionFileToSandbox({
@@ -1009,6 +1043,7 @@ export async function createPiSession(
 
     return {
       async submitToolResult(args) {
+        if (isDuplicateToolCall(args.toolCallId)) return;
         const result = { output: args.output, isError: args.isError === true };
         const pending = pendingToolResults.get(args.toolCallId);
         if (!pending) {
@@ -1085,6 +1120,7 @@ export async function createPiSession(
         buildUserToolDefinition(spec, {
           pending: pendingToolResults,
           early: earlyToolResults,
+          isDuplicate: isDuplicateToolCall,
           settleOnAbort: () => !silentAbort,
         }),
       ),
@@ -1204,6 +1240,9 @@ export async function createPiSession(
       if (!translatorState) return;
       const event = parseNativeEvent(rawEvent);
       if (!event) return;
+      if (event.type === 'tool_execution_end' && event.toolCallId) {
+        dropUnusedEarlyToolResult(event.toolCallId);
+      }
       for (const part of translatePiEvent(event, translatorState)) {
         if (currentEmit) {
           currentEmit(part);
@@ -1212,6 +1251,13 @@ export async function createPiSession(
           pendingCompactionParts.push(part);
         }
         // Other event types outside a turn have no consumer and are dropped.
+      }
+      if (
+        event.type === 'tool_execution_start' &&
+        event.toolCallId &&
+        isDuplicateToolCall(event.toolCallId)
+      ) {
+        failDuplicateToolCall(event.toolCallId);
       }
     });
   }
@@ -1922,10 +1968,12 @@ function buildUserToolDefinition(
   {
     pending,
     early,
+    isDuplicate,
     settleOnAbort,
   }: {
     pending: Map<string, PendingToolResult>;
     early: Map<string, HostToolResult>;
+    isDuplicate: (toolCallId: string) => boolean;
     settleOnAbort: () => boolean;
   },
 ): ToolDefinition {
@@ -1940,6 +1988,9 @@ function buildUserToolDefinition(
     description: spec.description ?? `User-registered tool ${spec.name}`,
     parameters: toolSpecToTypeBoxParameters(schema),
     async execute(toolCallId, _params, signal) {
+      if (isDuplicate(toolCallId)) {
+        return toPiUserToolResult(DUPLICATE_TOOL_CALL_RESULT);
+      }
       const earlyResult = early.get(toolCallId);
       if (earlyResult) {
         early.delete(toolCallId);
