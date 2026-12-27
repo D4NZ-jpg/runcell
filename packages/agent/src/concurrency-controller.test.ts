@@ -5,7 +5,6 @@ import type {
   ConcurrencyLimiter,
   ConcurrencyRequest,
 } from './concurrency.js';
-import { createConcurrencyLimiter } from './concurrency-limiter.js';
 import {
   combineRunConcurrency,
   createRunConcurrency,
@@ -63,6 +62,7 @@ const admit = (run: RunConcurrency, signal?: AbortSignal) =>
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe('createRunConcurrency', () => {
@@ -296,19 +296,29 @@ describe('createRunConcurrency', () => {
     expect(renew.mock.calls.length).toBe(count);
   });
 
-  it('starts the lease clock before the acquired observer runs', async () => {
-    vi.useFakeTimers();
-    const limiter = createConcurrencyLimiter({
-      maxConcurrent: 1,
-      leaseTtlMs: 100,
+  it('denies a grant that a slow acquired observer outlived', async () => {
+    const release = vi.fn(() => Promise.resolve());
+    const { run, events } = setup(
+      { acquire: () => Promise.resolve(lease('l', 100)), release },
+      {},
+      event => {
+        // Blocks past the lease without any timer getting to run.
+        if (event.type === 'acquired') {
+          vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 110);
+        }
+      },
+    );
+    await expect(admit(run)).rejects.toBeInstanceOf(ConcurrencyLeaseLostError);
+    expect(run.failure()).toBeInstanceOf(ConcurrencyLeaseLostError);
+    await vi.waitFor(() => {
+      expect(types(events)).toEqual([
+        'wait-started',
+        'acquired',
+        'lease-lost',
+        'released',
+      ]);
     });
-    const first = setup(limiter, {}, event => {
-      if (event.type === 'acquired') vi.advanceTimersByTime(110);
-    });
-    const permit = await admit(first.run);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(permit.signal.aborted).toBe(true);
-    expect(first.run.failure()).toBeInstanceOf(ConcurrencyLeaseLostError);
+    expect(release).toHaveBeenCalledTimes(1);
   });
 
   it('renews before its own expiry estimate when renewals are slow', async () => {
