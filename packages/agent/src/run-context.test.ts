@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConcurrencyLimiter } from './concurrency.js';
 import { createConcurrencyLimiter } from './concurrency-limiter.js';
 import { createAgent } from './create-agent.js';
@@ -21,6 +21,10 @@ const root = (options: Partial<Parameters<typeof createRunContext>[0]> = {}) =>
     parent: undefined,
     ...options,
   });
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe('createRunContext', () => {
   it('starts a root lineage without a limit by default', () => {
@@ -114,6 +118,34 @@ describe('createRunContext', () => {
     });
     expect((context.signal?.reason as Error).name).toBe('TimeoutError');
     dispose();
+  });
+
+  it('keeps a budget beyond the 2^31-1 ms timer limit', async () => {
+    vi.useFakeTimers();
+    const atLimit = root({ timeoutMs: 2_147_483_647 });
+    const beyond = root({ timeoutMs: 2_147_483_647 + 5 });
+    await vi.advanceTimersByTimeAsync(2_147_483_646);
+    expect(atLimit.context.signal?.aborted).toBe(false);
+    expect(beyond.context.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(atLimit.context.signal?.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(4);
+    expect(beyond.context.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(beyond.context.signal?.aborted).toBe(true);
+    expect((beyond.context.signal?.reason as Error).name).toBe('TimeoutError');
+    atLimit.dispose();
+    beyond.dispose();
+  });
+
+  it('dispose stops a budget timer beyond the timer limit', async () => {
+    vi.useFakeTimers();
+    const { context, dispose } = root({ timeoutMs: 2_147_483_647 + 5 });
+    await vi.advanceTimersByTimeAsync(2_147_483_647);
+    dispose();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(context.signal?.aborted).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

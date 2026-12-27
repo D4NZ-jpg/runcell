@@ -131,6 +131,25 @@ describe('createConcurrencyLimiter', () => {
     expect((await limiter.stats()).queued).toBe(0);
   });
 
+  it('keeps wait limits and lease ttls beyond the 2^31-1 ms timer limit', async () => {
+    vi.useFakeTimers();
+    const limiter = createConcurrencyLimiter({
+      maxConcurrent: 1,
+      leaseTtlMs: 2 ** 32,
+      workloads: { w: { maxWaitMs: 2_147_483_647 + 5 } },
+    });
+    await limiter.acquire(request('w'));
+    let settled = false;
+    const waiting = limiter.acquire(request('w')).catch((error: unknown) => {
+      settled = true;
+      return error;
+    });
+    await vi.advanceTimersByTimeAsync(2_147_483_647 + 4);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await waiting).toBeInstanceOf(ConcurrencyTimeoutError);
+  });
+
   it('rejects unknown workloads with the limiter name', async () => {
     const limiter = createConcurrencyLimiter({
       name: 'claude',

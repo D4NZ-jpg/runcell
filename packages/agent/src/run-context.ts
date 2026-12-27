@@ -6,6 +6,11 @@ import type {
   RunConcurrencyOptions,
 } from './concurrency.js';
 import { InvalidOptionError } from './errors.js';
+import {
+  clearLongTimeout,
+  setLongTimeout,
+  type LongTimeout,
+} from './long-timeout.js';
 
 /** Resolved concurrency settings for one run. */
 export interface RunConcurrencyContext {
@@ -83,13 +88,13 @@ export function createRunContext({
     parent?.concurrency,
   );
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: LongTimeout | undefined;
   const signals: AbortSignal[] = [];
   if (callerSignal) signals.push(callerSignal);
   if (parent?.signal) signals.push(parent.signal);
-  if (ownDeadline !== undefined) {
+  if (timeoutMs !== undefined) {
     const controller = new AbortController();
-    timer = setTimeout(() => {
+    timer = setLongTimeout(() => {
       const reason = new DOMException(
         `Run exceeded its ${timeoutMs} ms time budget.`,
         'TimeoutError',
@@ -116,7 +121,7 @@ export function createRunContext({
       concurrency,
     },
     dispose: () => {
-      clearTimeout(timer);
+      clearLongTimeout(timer);
     },
   };
 }
