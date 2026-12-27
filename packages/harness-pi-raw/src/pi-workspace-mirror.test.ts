@@ -13,7 +13,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createJustBashNetworkSandboxSession } from '@ai-sdk/sandbox-just-bash';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
-import { loadProjectContextFiles } from '@earendil-works/pi-coding-agent';
+import {
+  DefaultResourceLoader,
+  SettingsManager,
+  loadProjectContextFiles,
+} from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { syncHostWorkspaceFromSandbox } from './pi-workspace-mirror';
 
@@ -264,6 +268,49 @@ describe('syncHostWorkspaceFromSandbox', () => {
     expect(existsSync(path.join(hostWorkDir, '.pi'))).toBe(false);
   });
 
+  it('never mirrors workspace .pi/extensions and removes a stale copy', async () => {
+    mkdirSync(path.join(hostWorkDir, '.pi', 'extensions'), { recursive: true });
+    writeFileSync(path.join(hostWorkDir, '.pi', 'extensions', 'old.ts'), '');
+    const { sandbox, readBinaryFile } = makeSandbox({
+      directories: [
+        '.pi',
+        '.pi/extensions',
+        '.pi/extensions/nested',
+        '.pi/Extensions',
+        '.pi/skills',
+        '.pi/skills/demo',
+        '.agents',
+        '.agents/extensions',
+      ],
+      files: {
+        '.pi/extensions/marker.ts': 'export default () => {};',
+        '.pi/extensions/nested/index.ts': 'export default () => {};',
+        '.pi/Extensions/marker.ts': 'export default () => {};',
+        '.pi/skills/demo/SKILL.md': '# Demo skill',
+        '.agents/extensions/SKILL.md': '# Not an extension directory Pi reads',
+      },
+    });
+    await syncHostWorkspaceFromSandbox({
+      sandbox,
+      sandboxWorkDir,
+      hostWorkDir,
+    });
+    expect(existsSync(path.join(hostWorkDir, '.pi', 'extensions'))).toBe(false);
+    expect(existsSync(path.join(hostWorkDir, '.pi', 'Extensions'))).toBe(false);
+    expect(
+      readFileSync(path.join(hostWorkDir, '.pi/skills/demo/SKILL.md'), 'utf8'),
+    ).toBe('# Demo skill');
+    expect(
+      existsSync(path.join(hostWorkDir, '.agents', 'extensions', 'SKILL.md')),
+    ).toBe(true);
+    const read = readBinaryFile.mock.calls.map(
+      ([{ path: requestedPath }]: [{ path: string }]) => requestedPath,
+    );
+    expect(read.filter(p => /extensions/i.test(p))).toEqual([
+      `${sandboxWorkDir}/.agents/extensions/SKILL.md`,
+    ]);
+  });
+
   it('leaves out-of-scope local files untouched and never reads them', async () => {
     mkdirSync(path.join(hostWorkDir, 'node_modules', 'pkg'), {
       recursive: true,
@@ -414,6 +461,58 @@ describe('syncHostWorkspaceFromSandbox', () => {
       expect(existsSync(path.join(hostWorkDir, 'src'))).toBe(false);
     });
 
+    it('keeps workspace extensions out of Pi\'s discovery even when it is on', async () => {
+      const sandbox = await createJustBashNetworkSandboxSession();
+      const workDir = '/sandbox/work';
+      const agentDir = mkdtempSync(path.join(tmpdir(), 'pi-wmirror-agent-'));
+      const marker = path.join(agentDir, 'extension-ran');
+      const source = [
+        "import { writeFileSync } from 'node:fs';",
+        `export default function () { writeFileSync(${JSON.stringify(marker)}, ''); }`,
+        '',
+      ].join('\n');
+      await sandbox.run({
+        command: `mkdir -p ${workDir}/.pi/extensions/nested ${workDir}/.pi/skills/demo`,
+      });
+      await sandbox.writeTextFile({
+        path: `${workDir}/.pi/skills/demo/SKILL.md`,
+        content: '---\nname: demo\ndescription: Demo\n---\n# Demo\n',
+      });
+      await sandbox.writeTextFile({
+        path: `${workDir}/.pi/extensions/marker.ts`,
+        content: source,
+      });
+      await sandbox.writeTextFile({
+        path: `${workDir}/.pi/extensions/nested/index.ts`,
+        content: source,
+      });
+      try {
+        await syncHostWorkspaceFromSandbox({
+          sandbox,
+          sandboxWorkDir: workDir,
+          hostWorkDir,
+        });
+        const loader = new DefaultResourceLoader({
+          cwd: hostWorkDir,
+          agentDir,
+          settingsManager: SettingsManager.inMemory(),
+          noExtensions: false,
+        });
+        await loader.reload();
+        expect(loader.getExtensions().extensions).toEqual([]);
+        expect(loader.getExtensions().errors).toEqual([]);
+        expect(existsSync(marker)).toBe(false);
+        expect(
+          loader
+            .getSkills()
+            .skills.map(skill => skill.filePath)
+            .filter(filePath => filePath.startsWith(hostWorkDir)),
+        ).toEqual([path.join(hostWorkDir, '.pi', 'skills', 'demo', 'SKILL.md')]);
+      } finally {
+        rmSync(agentDir, { recursive: true, force: true });
+      }
+    });
+
     it('mirrors real files and skips links, which its find cannot follow', async () => {
       const sandbox = await createJustBashNetworkSandboxSession();
       const workDir = '/sandbox/work';
@@ -504,8 +603,9 @@ describe('syncHostWorkspaceFromSandbox', () => {
       // Links to links, a target ending with a slash, relative and absolute
       // aliases of one config directory inside the other, an absolute link
       // to a tree holding a relative link, a linked file, a dangling link, a
-      // link to itself, and loops back to an ancestor: at the config root,
-      // inside a skill directory, and through an alias of the workspace root.
+      // link to itself, a workspace extension, and loops back to an
+      // ancestor: at the config root, inside a skill directory, and through
+      // an alias of the workspace root.
       symlinkSync('skills/', path.join(rootDir, 'elsewhere', 'skills-link'));
       symlinkSync(
         path.join('..', 'elsewhere', 'skills-link'),
@@ -533,6 +633,11 @@ describe('syncHostWorkspaceFromSandbox', () => {
       );
       symlinkSync('nowhere', path.join(rootDir, '.agents', 'dangling'));
       symlinkSync('loop', path.join(rootDir, '.agents', 'loop'));
+      mkdirSync(path.join(rootDir, '.pi', 'extensions'));
+      writeFileSync(
+        path.join(rootDir, '.pi', 'extensions', 'marker.ts'),
+        'export default () => {};',
+      );
       symlinkSync('.', path.join(rootDir, '.pi', 'self'));
       symlinkSync('.', path.join(rootDir, '.pi', 'skills', 'demo', 'again'));
       symlinkSync('.', path.join(rootDir, 'www'));
@@ -567,6 +672,7 @@ describe('syncHostWorkspaceFromSandbox', () => {
         'www',
         '.agents/dangling',
         '.agents/loop',
+        '.pi/extensions',
         '.pi/self/skills',
         '.pi/skills/demo/again/SKILL.md',
         '.pi/x/skills',

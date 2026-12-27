@@ -442,10 +442,11 @@ export interface PiSessionSettings {
    * Opt-in resource discovery. Defaults keep the stock adapter's safe mode.
    * Discovery covers `agentDir` and the project `.pi` directory, which is
    * mirrored from the sandbox workspace on every sandbox type and which the
-   * agent can write to. With these flags on, workspace `.pi/extensions`
-   * run as code in the host process, so leave them off for untrusted
-   * workspaces. `.pi/SYSTEM.md`, `.pi/APPEND_SYSTEM.md` and project skills
-   * are read regardless of these flags.
+   * agent can write to. The mirror never contains workspace
+   * `.pi/extensions`, so extension discovery reaches `agentDir` only;
+   * workspace themes and prompt templates are discovered with their flags.
+   * `.pi/SYSTEM.md`, `.pi/APPEND_SYSTEM.md` and project skills are read
+   * regardless of these flags.
    */
   readonly enableExtensions?: boolean;
   readonly enableThemes?: boolean;

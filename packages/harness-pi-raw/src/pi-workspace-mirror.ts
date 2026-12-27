@@ -26,6 +26,11 @@ import { shellQuote } from './pi-utils';
  * no `-L` and does not descend into links at all: there, only regular files
  * and directories are mirrored and links are skipped.
  *
+ * `.pi/extensions` is code that Pi imports into the host process when
+ * extension discovery is on. The agent can write it, so it never enters the
+ * mirror on any sandbox type; trusted extensions come from the host
+ * `agentDir`, `extensionFactories` and `additionalExtensionPaths`.
+ *
  * The context file names are the candidates of Pi's `loadContextFileFromDir`;
  * every one present is mirrored and Pi applies its own precedence.
  */
@@ -48,6 +53,12 @@ const PI_CONTEXT_FILENAMES = [
  */
 const FIND_LOOP_DIAGNOSTIC =
   /^find: (File system loop detected|Symbolic link .* is part of a loop in the directory hierarchy|'.*': Too many levels of symbolic links$)/;
+
+/** The host filesystem may be case-insensitive, hence the comparison. */
+function isWorkspaceExtensionPath(relativePath: string): boolean {
+  const [configDir, child] = relativePath.split(path.sep);
+  return configDir === '.pi' && child?.toLowerCase() === 'extensions';
+}
 
 function normalizeRelativePath(inputPath: string): string {
   const normalized = inputPath.split(path.posix.sep).join(path.sep);
@@ -130,7 +141,8 @@ async function listRemoteWorkspaceEntries(
           `Sandbox workspace listing is malformed: ${JSON.stringify(record)}`,
         );
       }
-      section.push(normalizeRelativePath(record));
+      const relativePath = normalizeRelativePath(record);
+      if (!isWorkspaceExtensionPath(relativePath)) section.push(relativePath);
     }
   }
 
