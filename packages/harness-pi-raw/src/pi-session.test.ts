@@ -1912,6 +1912,97 @@ describe('createPiSession', () => {
     });
   });
 
+  it('returns images from the built-in read tool as image parts the bytes identify', async () => {
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('rest'),
+    ]);
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00]);
+    const gif = Buffer.from('GIF89a\x00\x01', 'latin1');
+    const webp = Buffer.concat([
+      Buffer.from('RIFF'),
+      Buffer.from([0x10, 0x00, 0x00, 0x00]),
+      Buffer.from('WEBPVP8 '),
+    ]);
+    const files: Record<string, Buffer> = {
+      'pic.png': png,
+      'photo.jpeg': jpeg,
+      'anim.gif': gif,
+      'pic.webp': webp,
+      'notes.png': Buffer.from('plain text named like an image'),
+      'huge.png': Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024)]),
+    };
+    const sandboxSession = createSandboxSession();
+    vi.mocked(sandboxSession.readBinaryFile).mockImplementation(
+      async ({ path: filePath }) => files[path.posix.basename(filePath)],
+    );
+    const results: Record<string, unknown> = {};
+    const prompt = vi.fn(async () => {
+      const tool = piMock.customTools.find(tool => tool.name === 'read');
+      if (!tool) throw new Error('Expected read tool.');
+      for (const [index, name] of Object.keys(files).entries()) {
+        results[name] = await tool.execute(
+          `tool-${index}`,
+          { file_path: name },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+      }
+    });
+    piMock.session = createPiAgentSession({ prompt });
+
+    const session = await openPiSession({
+      sessionId: 'session-read-image',
+      sandboxSession,
+      sessionWorkDir: '/sandbox/work-read-image',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      emit: vi.fn(),
+    });
+    await control.done;
+
+    for (const [name, mimeType] of [
+      ['pic.png', 'image/png'],
+      ['photo.jpeg', 'image/jpeg'],
+      ['anim.gif', 'image/gif'],
+      ['pic.webp', 'image/webp'],
+    ] as const) {
+      const bytes = files[name] ?? Buffer.alloc(0);
+      expect(results[name], name).toEqual({
+        content: [
+          {
+            type: 'text',
+            text: `Read image file [${mimeType}] (${bytes.byteLength} bytes)`,
+          },
+          { type: 'image', data: bytes.toString('base64'), mimeType },
+        ],
+        details: undefined,
+      });
+    }
+    expect(results['notes.png']).toEqual({
+      content: [{ type: 'text', text: 'plain text named like an image' }],
+      details: undefined,
+    });
+    expect(results['huge.png']).toEqual({
+      content: [
+        {
+          type: 'text',
+          text: `Image file [image/png] is ${5 * 1024 * 1024 + png.byteLength} bytes; images over 5242880 bytes (5 MB) cannot be read.`,
+        },
+      ],
+      details: undefined,
+    });
+    expect(
+      piMock.customTools.find(tool => tool.name === 'read')?.description,
+    ).toContain('image');
+  });
+
   it('waits for the previous mirror removal before reusing a session id', async () => {
     const hostRoot = path.join(
       tmpdir(),

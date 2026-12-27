@@ -34,9 +34,10 @@ export type ToolContentImageMediaType = (typeof IMAGE_MEDIA_TYPES)[number];
 /**
  * Per-image decoded size limit. Matches Anthropic's ~5 MB per-image API
  * limit so oversized images fail loudly at the tool's return site instead of
- * as an opaque provider 400 mid-turn.
+ * as an opaque provider 400 mid-turn. The built-in `read` tool applies the
+ * same limit to image files.
  */
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
 /** A text part; passed to the model verbatim (never stringified). */
 export interface ToolContentTextPart {

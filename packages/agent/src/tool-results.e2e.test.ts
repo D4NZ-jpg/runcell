@@ -188,6 +188,52 @@ describe('host tool results (end to end)', { timeout: 30_000 }, () => {
     ]);
   });
 
+  it('shows the model an image the built-in read tool reads, and only its summary to callbacks', async () => {
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('rest-of-the-image'),
+    ]);
+    const base64 = png.toString('base64');
+    const provider = fakeProvider([
+      { id: 'call-0', name: 'read', arguments: { file_path: 'pic.png' } },
+    ]);
+    const results: { name: string; output: unknown }[] = [];
+    const agent = createAgent({
+      model: 'fake/model',
+      credentials,
+      pi: { extensions: [provider] },
+      events: {
+        onToolResult: ({ name, output }) => results.push({ name, output }),
+      },
+    });
+
+    const run = agent.stream({
+      prompt: 'go',
+      files: [{ path: 'pic.png', bytes: png }],
+      timeoutMs: 10_000,
+    });
+    const chunks: unknown[] = [];
+    for await (const chunk of run.toUIMessageStream()) {
+      chunks.push(chunk);
+    }
+    await run.result;
+
+    const summary = `Read image file [image/png] (${png.byteLength} bytes)`;
+    expect(provider.transcripts[1]).toEqual([
+      expect.objectContaining({
+        toolName: 'read',
+        content: [
+          { type: 'text', text: summary },
+          { type: 'image', data: base64, mimeType: 'image/png' },
+        ],
+        isError: false,
+      }),
+    ]);
+    expect(results).toEqual([{ name: 'read', output: summary }]);
+    expect(JSON.stringify(chunks)).toContain(summary);
+    expect(JSON.stringify([results, chunks])).not.toContain(base64);
+  });
+
   it('fails a hidden host call whose id another running call shares', async () => {
     const provider = fakeProvider([
       { id: 'call-0', name: 'hidden', arguments: {} },
