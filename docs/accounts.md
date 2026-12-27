@@ -155,9 +155,37 @@ createAgent({
   `ConcurrencyTimeoutError`. The run does not move to another account.
 - If the agent has its own `concurrency`, each request needs a slot from both.
 - An agent that a tool starts gets its own account and uses the workload of its
-  own `credentials()` call. It does not take over the workload of its parent.
+  own `credentials()` call, unless [`subagents`](#subagents) says otherwise.
 - Every account gets the same limits. To change them, deploy the new values.
   While old and new processes run together, each applies its own.
+
+## Subagents
+
+A run that a tool starts selects its own account by default, with the workload
+of its own `credentials()` call. Set `subagents` to keep it with its parent:
+
+```ts
+const accounts = createAccounts({
+  pool,
+  encryptionKey,
+  limits: { maxConcurrent: 1 },
+  subagents: { account: 'inherit', workload: 'inherit' },
+});
+```
+
+| Option     | `select` (default)                            | `inherit`                                     |
+| ---------- | --------------------------------------------- | --------------------------------------------- |
+| `account`  | The child run gets its own account.           | The child run uses the account of its parent. |
+| `workload` | The workload of its own `credentials()` call. | The workload of the parent run.               |
+
+The child inherits the account while that account can serve a run: it is not
+disabled, exhausted, or without a login, and the child has not tried it yet.
+Otherwise the child selects an account as usual. An inherited account serves
+the child even when it has `maxConcurrent` runs: waiting for a slot of the
+same account is the point. That cannot deadlock, because a run holds no slot
+while its tool runs, so with `maxConcurrent: 1` the parent's slot is free for
+the child's requests. The parent and the child must use the same `accounts`
+object; the `credentials()` calls can differ.
 
 ## Know the account of a run
 
@@ -342,6 +370,7 @@ with a class, set `color-scheme` there too. Copied files do not change when you 
 | `providers`              | `[codexAccounts()]`   | Implement `AccountProvider` to add another provider.             |
 | `strategy`               | `balanced`            | How a run [gets its account](#choose-the-account).               |
 | `limits`                 | none                  | Caps the requests of [each account](#limits-for-each-account).   |
+| `subagents`              | `select` for both     | What a run that a tool starts [takes over](#subagents).          |
 | `concurrencyTablePrefix` | `runcell_concurrency` | Prefix of the tables that `limits` uses.                         |
 | `table`                  | `runcell_accounts`    | Table of the accounts. `<table>_state` is created too.           |
 | `credentialsTable`       | `runcell_credentials` | Table of the encrypted logins.                                   |
