@@ -230,6 +230,63 @@ describe('thread continuation lifecycle', () => {
     expect(second?.sandbox.files.get(JOURNAL_PATH)).toEqual(JOURNAL_BYTES);
   });
 
+  it('replays messages and captures a fresh journal when the saved one is corrupt', async () => {
+    installMocks();
+    const { defaultRuntime } = await import('./runtime.js');
+    const { createThread, threadFromJSON } = await import('./thread.js');
+
+    const thread = createThread({ id: 'chat' });
+    state.scripts = [okScript('one'), okScript('two')];
+    await defaultRuntime.run(makeInput('first', { thread }));
+    const saved = thread.toJSON();
+    if (!saved.continuation) throw new Error('expected a continuation');
+
+    // Damaged compressed bytes in storage; messages and resume are intact.
+    const damaged = threadFromJSON({
+      ...saved,
+      continuation: { ...saved.continuation, journalGz: 'AAAA' },
+    });
+    await defaultRuntime.run(makeInput('second', { thread: damaged }));
+
+    const second = state.instances[1];
+    expect(second?.createSessionCalls[0]?.resumeFrom).toBeUndefined();
+    expect(second?.streamCalls[0]?.prompt).toContain('Conversation so far:');
+    expect(second?.streamCalls[0]?.prompt).toContain('User: first');
+    expect(second?.sandbox.files.has(JOURNAL_PATH)).toBe(true);
+    expect(damaged.messages.map(message => message.content)).toEqual([
+      'first',
+      'one',
+      'second',
+      'two',
+    ]);
+    const refreshed = damaged.toJSON().continuation;
+    expect(refreshed?.journalGz).not.toBe('AAAA');
+    expect(
+      gunzipSync(Buffer.from(refreshed?.journalGz ?? '', 'base64')),
+    ).toEqual(Buffer.from(JOURNAL_BYTES));
+  });
+
+  it('still fails the run when the journal cannot be written to the sandbox', async () => {
+    installMocks();
+    const { defaultRuntime } = await import('./runtime.js');
+    const { createThread } = await import('./thread.js');
+
+    const thread = createThread({ id: 'chat' });
+    state.scripts = [okScript('one'), okScript('two')];
+    await defaultRuntime.run(makeInput('first', { thread }));
+
+    const write = vi
+      .spyOn(FakeSandbox.prototype, 'writeBinaryFile')
+      .mockRejectedValue(new Error('disk full'));
+    try {
+      await expect(
+        defaultRuntime.run(makeInput('second', { thread })),
+      ).rejects.toThrow('disk full');
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it('keeps a caller-owned sandbox pinned to one workspace across thread resumes', async () => {
     installMocks();
     const { defaultRuntime } = await import('./runtime.js');
