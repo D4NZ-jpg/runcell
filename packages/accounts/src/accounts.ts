@@ -55,6 +55,8 @@ import {
 const LOW_QUOTA_PERCENT = 90;
 const DEFAULT_PAUSE_MS = 30_000;
 const QUOTA_WRITE_INTERVAL_MS = 30_000;
+/** Providers round the reset that a failed run reports. */
+const SAME_RESET_MS = 5 * 60_000;
 /** How long this process skips an account it could not use or update. */
 const EXCLUSION_MS = 5 * 60_000;
 /** Refresh now, whatever the last refresh time says. */
@@ -866,12 +868,15 @@ function isKnown(window: StoredWindow): boolean {
 /**
  * The windows whose reset has not passed, shortest first. A process on 0.1.0
  * writes only the columns of the window that `quota` reports, so when they
- * differ from the stored windows, they are newer and the only reading.
+ * match no stored window, they are newer and the only reading.
  */
 function knownWindowsOf(row: AccountRow): StoredWindow[] {
   const stored = row.quotaWindows;
   const windows =
-    stored && matchesColumns(quotaOf(stored), row)
+    stored &&
+    (stored.length
+      ? stored.some(window => matchesColumns(window, row))
+      : matchesColumns(undefined, row))
       ? stored
       : row.quotaUsedPercent === null
         ? []
@@ -903,13 +908,17 @@ function usedPercentOf(row: AccountRow): number | null {
 
 /**
  * The windows after a run ran out of quota. The run does not say which one:
- * it is the shortest window that can end at the reported reset, or else the
- * fullest one. It is full until the reported reset, or its own.
+ * it is the window that resets at the reported time, else the shortest one
+ * that can end then, else the fullest one. It is full until the reported
+ * reset, or its own.
  */
 function exhaustedWindows(
   windows: StoredWindow[],
   resetsAt: Date | null,
 ): StoredWindow[] {
+  const endsAt = (window: StoredWindow, reported: Date) =>
+    window.resetsAt !== null &&
+    Math.abs(reported.getTime() - window.resetsAt.getTime()) <= SAME_RESET_MS;
   const canEndAt = (window: StoredWindow, reported: Date) => {
     const from = window.resetsAt?.getTime() ?? Date.now();
     const length = (window.windowSeconds ?? Infinity) * 1000;
@@ -917,7 +926,10 @@ function exhaustedWindows(
   };
   const [fullest] = [...windows].sort((a, b) => b.usedPercent - a.usedPercent);
   const ranOut =
-    (resetsAt && windows.find(window => canEndAt(window, resetsAt))) ?? fullest;
+    (resetsAt &&
+      (windows.find(window => endsAt(window, resetsAt)) ??
+        windows.find(window => canEndAt(window, resetsAt)))) ??
+    fullest;
   if (!ranOut) {
     return [
       { windowSeconds: null, usedPercent: 100, startsAt: null, resetsAt },

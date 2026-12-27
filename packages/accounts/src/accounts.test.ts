@@ -685,6 +685,74 @@ describe('quota windows', () => {
     });
   });
 
+  it.each([
+    { name: 'far away', weeklyIn: 5 * 24 * HOUR },
+    { name: 'before the short one', weeklyIn: 1 * HOUR },
+  ])(
+    'counts an exhaustion against the weekly window when its reset is reported, $name',
+    async ({ weeklyIn }) => {
+      const { accounts, add, fake } = setup();
+      const shortReset = new Date(Date.now() + 4 * HOUR);
+      const weeklyReset = new Date(Date.now() + weeklyIn);
+      fake.quota.set(
+        'a',
+        twoWindows(
+          { usedPercent: 70, resetsAt: shortReset },
+          { usedPercent: 90, resetsAt: weeklyReset },
+        ),
+      );
+      await add('a');
+      fake.provider.classifyFailure = () => ({
+        kind: 'exhausted',
+        resetsAt: weeklyReset,
+      });
+      const lease = await poolOf(accounts).acquire(request());
+      await lease.release({ error: new Error('usage limit') });
+
+      await expect(accounts.list()).resolves.toMatchObject({
+        accounts: [
+          {
+            status: 'exhausted',
+            statusUntil: weeklyReset.toISOString(),
+            quotas: [
+              {
+                windowSeconds: SHORT,
+                usedPercent: 70,
+                resetsAt: shortReset.toISOString(),
+                isBlocking: false,
+              },
+              { windowSeconds: WEEK, usedPercent: 100, isBlocking: true },
+            ],
+          },
+        ],
+      });
+    },
+  );
+
+  it('keeps every window while time passes over a full one without a reset', async () => {
+    const { accounts, add, fake } = setup();
+    await add('a');
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 100, resetsAt: new Date(Date.now() + 2 * HOUR) },
+        { usedPercent: 100, resetsAt: null },
+      ),
+    );
+    await accounts.check();
+
+    vi.useFakeTimers({ now: Date.now() + 1.5 * HOUR, toFake: ['Date'] });
+    try {
+      await expect(accounts.list()).resolves.toMatchObject({
+        accounts: [
+          { quotas: [{ windowSeconds: SHORT }, { windowSeconds: WEEK }] },
+        ],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('counts an exhaustion against the short window when only the weekly reset is known', async () => {
     const { accounts, add, fake } = setup();
     const weeklyReset = new Date(Date.now() + 5 * 24 * HOUR);
