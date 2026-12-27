@@ -62,7 +62,6 @@ interface RunShellInput {
 
 interface RunShellResult {
   exitCode: number | null;
-  output: Buffer;
   stdout: string;
   stderr: string;
 }
@@ -92,7 +91,6 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
 
     return {
       exitCode: result.exitCode,
-      output,
       stdout: result.stdout,
       stderr: result.stderr,
     };
@@ -224,33 +222,74 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     const targetPath =
       relativeTarget.startsWith('../') || path.posix.isAbsolute(relativeTarget)
         ? remotePath
-        : relativeTarget;
+        : relativeTarget.startsWith('-')
+          ? `./${relativeTarget}`
+          : relativeTarget;
+    let targets = [targetPath];
+    if (input.glob) {
+      const files = await runShell(
+        [
+          `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_GREP_NOT_FOUND__"; exit 2; fi`,
+          `if [ -d ${shellQuote(remotePath)} ]; then find ${shellQuote(remotePath)} -type f -print0; else printf '%s\\0' ${shellQuote(remotePath)}; fi`,
+        ].join('; '),
+      );
+      if (files.exitCode === 2 && files.stdout === '__PI_GREP_NOT_FOUND__\n') {
+        throw new Error(`Path not found: ${input.path ?? '.'}`);
+      }
+      if (files.exitCode !== 0 || files.stderr) {
+        throw new Error(`File search failed: ${files.stderr || files.stdout}`);
+      }
+      const glob = input.glob;
+      targets = files.stdout
+        .split('\0')
+        .filter(Boolean)
+        .filter(file => {
+          const relative =
+            path.posix.relative(remotePath, file) || path.posix.basename(file);
+          return path.matchesGlob(
+            glob.includes('/') ? relative : path.posix.basename(file),
+            glob,
+          );
+        })
+        .map(file => {
+          const relative = options.paths.toRelativePath(file);
+          return relative.startsWith('../') || path.posix.isAbsolute(relative)
+            ? file
+            : `./${relative}`;
+        });
+      if (targets.length === 0) {
+        return 'No matches found';
+      }
+    }
     const flags = [
       '-R',
       '-n',
-      '--binary-files=without-match',
       ...(input.ignoreCase ? ['-i'] : []),
-      ...(input.literal ? ['-F'] : []),
+      input.literal ? '-F' : '-E',
       ...(typeof input.context === 'number' && input.context > 0
         ? ['-C', String(input.context)]
         : []),
-      ...(input.glob ? ['--include', input.glob] : []),
     ];
     const limit = Math.max(1, input.limit ?? 100);
     const result = await runShell(
       [
         `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_GREP_NOT_FOUND__"; exit 2; fi`,
         `cd ${shellQuote(options.paths.sandboxWorkDir)}`,
-        `grep ${flags.map(shellQuote).join(' ')} -- ${shellQuote(pattern)} ${shellQuote(targetPath)} 2>/dev/null | head -n ${limit}`,
+        `grep ${flags.map(shellQuote).join(' ')} -e ${shellQuote(pattern)} ${targets.map(shellQuote).join(' ')}`,
       ].join('; '),
     );
 
-    const output = result.output.toString('utf8').trim();
-    if (output.includes('__PI_GREP_NOT_FOUND__')) {
+    if (result.exitCode === 2 && result.stdout === '__PI_GREP_NOT_FOUND__\n') {
       throw new Error(`Path not found: ${input.path ?? '.'}`);
     }
+    if ((result.exitCode !== 0 && result.exitCode !== 1) || result.stderr) {
+      throw new Error(`Text search failed: ${result.stderr || result.stdout}`);
+    }
 
-    return output || 'No matches found';
+    return (
+      result.stdout.trim().split('\n').slice(0, limit).join('\n') ||
+      'No matches found'
+    );
   };
 
   return {
