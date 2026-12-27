@@ -172,7 +172,7 @@ for (const type of ['virtual', 'host'] as const) {
       30000,
     );
 
-    it.runIf(type === 'host')(
+    it.runIf(type === 'host' && process.getuid?.() !== 0)(
       'returns readable search results when a subdirectory is unreadable',
       async () => {
         await ops.writeFile('readable.ts', 'hit');
