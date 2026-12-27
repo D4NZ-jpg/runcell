@@ -20,6 +20,7 @@ import {
   type AccountLimits,
 } from './limits.js';
 import { createHandler, type AccountsHandlerOptions } from './handler.js';
+import { validateSubagentPolicy, type SubagentPolicy } from './policy.js';
 import {
   LoginRejectedError,
   type AccountFailure,
@@ -81,6 +82,11 @@ export interface AccountsOptions<W extends string = string> {
   providers?: readonly AccountProvider[];
   /** How to pick the account of a run. Defaults to `balanced`. */
   strategy?: AccountStrategy;
+  /**
+   * What a run that a tool starts takes over from the run of that tool. By
+   * default nothing: it selects its own account, with its own workload.
+   */
+  subagents?: SubagentPolicy;
   /**
    * Limits for the requests of each account, across all processes. Without
    * them, any number of runs can use an account at once.
@@ -216,6 +222,7 @@ export function createAccounts<W extends string = string>(
     throw new Error('createAccounts requires a non-empty "encryptionKey".');
   }
   validateStrategy(strategy);
+  const subagents = validateSubagentPolicy(options.subagents);
   const validateWorkload = limits && validateLimits(limits);
   const db = openDatabase({ ...options, ensureSchema });
   const store = createPostgresCredentialStore({
@@ -226,6 +233,11 @@ export function createAccounts<W extends string = string>(
     ...(options.credentialsTable ? { table: options.credentialsTable } : {}),
   });
   const inFlight = new Map<string, number>();
+  /** The account and workload of each run that holds a lease now. */
+  const leaseOfRun = new Map<
+    string,
+    { accountId: string; workload: W | undefined }
+  >();
   const excludedUntil = new Map<string, number>();
   const quotaWrittenAt = new Map<string, number>();
 
@@ -366,10 +378,17 @@ export function createAccounts<W extends string = string>(
   };
 
   const acquire = async (
-    { provider: providerId, triedKeys }: CredentialLeaseRequest,
+    request: CredentialLeaseRequest,
     workload: W | undefined,
   ): Promise<CredentialLease> => {
+    const { provider: providerId, triedKeys } = request;
     const provider = providerOf(providerId);
+    const parent =
+      request.parentRunId === undefined
+        ? undefined
+        : leaseOfRun.get(request.parentRunId);
+    const lent =
+      subagents.workload === 'inherit' && parent ? parent.workload : workload;
     const now = Date.now();
     const rows = (await db.accounts()).filter(
       row => row.provider === providerId,
@@ -384,6 +403,13 @@ export function createAccounts<W extends string = string>(
           statusOf({ ...row, unreadableAt: null }).status,
         ),
     );
+    // Waiting for a slot of the parent's account is the purpose, so it
+    // serves the child even when it is full.
+    const inherited =
+      subagents.account === 'inherit' && parent
+        ? candidates.find(({ id }) => id === parent.accountId)
+        : undefined;
+    if (inherited) return lend(inherited, provider, lent, request);
     const unpaused = candidates.filter(row => !isFuture(row.pausedUntil));
     const pickedId = await pickCandidate(
       await Promise.all(
@@ -405,13 +431,14 @@ export function createAccounts<W extends string = string>(
       await announcePool(providerId).catch(() => undefined);
       throw new NoAccountAvailableError(providerId, nextResetOf(rows));
     }
-    return lend(row, provider, workload);
+    return lend(row, provider, lent, request);
   };
 
   const lend = (
     row: AccountRow,
     provider: AccountProvider,
     workload: W | undefined,
+    request: CredentialLeaseRequest,
   ) => {
     const key = keyOf(row.id);
     let accessToken: string | undefined;
@@ -448,6 +475,7 @@ export function createAccounts<W extends string = string>(
     };
 
     inFlight.set(row.id, (inFlight.get(row.id) ?? 0) + 1);
+    leaseOfRun.set(request.runId, { accountId: row.id, workload });
     const limit = limiterOf(row.id);
     const lease: CredentialLease = {
       key,
@@ -488,6 +516,7 @@ export function createAccounts<W extends string = string>(
         const running = (inFlight.get(row.id) ?? 1) - 1;
         if (running > 0) inFlight.set(row.id, running);
         else inFlight.delete(row.id);
+        leaseOfRun.delete(request.runId);
         await writes;
 
         const causes = causesOf(error);
