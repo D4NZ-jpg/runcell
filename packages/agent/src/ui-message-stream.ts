@@ -322,6 +322,13 @@ export function createUIMessageChunkConverter(
   // Mirrors the AI SDK default: never leak server error details unless the
   // caller explicitly opts in.
   const onError = options.onError ?? (() => 'An error occurred.');
+  const mapErrorText = (error: unknown): string => {
+    try {
+      return onError(error);
+    } catch {
+      return 'An error occurred.';
+    }
+  };
 
   let messageStarted = false;
   let stepOpen = false;
@@ -463,6 +470,26 @@ export function createUIMessageChunkConverter(
           });
           return chunks;
         }
+        case 'tool-error': {
+          const toolName = readToolName(part);
+          if (!toolName || INTERNAL_TOOL_NAMES.has(toolName)) {
+            return chunks;
+          }
+          const policy = resolveToolPolicy(options.sendTools, toolName);
+          if (policy === 'hidden') {
+            return chunks;
+          }
+          openMessageAndStep(chunks);
+          chunks.push({
+            type: 'tool-output-error',
+            toolCallId: readToolCallId(part),
+            errorText:
+              policy === 'names-only'
+                ? 'An error occurred.'
+                : mapErrorText(part['error']),
+          });
+          return chunks;
+        }
         case 'finish': {
           // A turn ended. A repair turn may follow; the next part reopens a
           // step. The run-level `finish` chunk is emitted from finish().
@@ -517,13 +544,7 @@ export function createUIMessageChunkConverter(
       if (usage) {
         chunks.push({ type: 'message-metadata', messageMetadata: { usage } });
       }
-      let errorText: string;
-      try {
-        errorText = onError(error);
-      } catch {
-        errorText = 'An error occurred.';
-      }
-      chunks.push({ type: 'error', errorText });
+      chunks.push({ type: 'error', errorText: mapErrorText(error) });
       return chunks;
     },
   };

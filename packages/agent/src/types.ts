@@ -384,13 +384,14 @@ export interface UIMessageStreamOptions {
   /**
    * What tool activity crosses the wire. `true` (default) sends names,
    * inputs, and outputs; `'names-only'` sends the chunks with `null`
-   * payloads, so the UI shows which tool ran but not its data; `false`
-   * hides tool activity entirely. A record applies a policy per tool name
+   * payloads and generic error text, so the UI shows which tool ran but
+   * not its data; `false` hides tool activity entirely. A record applies a policy per tool name
    * (`true`, `'names-only'`, or `false`); unlisted tools default to `true`.
    */
   sendTools?: boolean | 'names-only' | Record<string, boolean | 'names-only'>;
   /**
-   * Map a failed run to the `error` chunk's text. Defaults to a constant
+   * Map a failed run or visible tool failure to its error chunk's text.
+   * Names-only tool failures always use generic text. Defaults to a constant
    * `"An error occurred."` so server error details never reach the client
    * unless explicitly opted into — the same default as the AI SDK.
    */
@@ -419,6 +420,7 @@ export type UIMessageChunk =
       input: unknown;
     }
   | { type: 'tool-output-available'; toolCallId: string; output: unknown }
+  | { type: 'tool-output-error'; toolCallId: string; errorText: string }
   | {
       type: 'finish';
       messageMetadata?: { usage: RunUsage; sessionId: string };
