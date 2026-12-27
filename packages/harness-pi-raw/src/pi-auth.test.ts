@@ -2,8 +2,9 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolvePiAuth } from './pi-auth';
+import { createPiModelResolver } from './pi-model-resolver';
 
 function makeRuntime(providers: readonly string[] = []) {
   const setRuntimeApiKey = vi.fn().mockResolvedValue(undefined);
@@ -108,6 +109,58 @@ describe('resolvePiAuth', () => {
     });
   });
 
+  it('registers the gateway from a customEnv VERCEL_OIDC_TOKEN', async () => {
+    const r = makeRuntime();
+    const env = await resolvePiAuth(
+      { customEnv: { VERCEL_OIDC_TOKEN: 'oidc' } },
+      {},
+      r.modelRuntime,
+    );
+    expect(env).toEqual({
+      VERCEL_OIDC_TOKEN: 'oidc',
+      AI_GATEWAY_BASE_URL: 'https://ai-gateway.vercel.sh',
+    });
+    expect(r.registerProvider).toHaveBeenCalledWith('vercel-ai-gateway', {
+      apiKey: 'oidc',
+      baseUrl: 'https://ai-gateway.vercel.sh',
+      authHeader: true,
+    });
+  });
+
+  it('passes a customEnv VERCEL_OIDC_TOKEN on under its own name', async () => {
+    const r = makeRuntime();
+    const env = await resolvePiAuth(
+      { customEnv: { ANTHROPIC_API_KEY: 'ant', VERCEL_OIDC_TOKEN: 'oidc' } },
+      {},
+      r.modelRuntime,
+    );
+    expect(env).toEqual({
+      VERCEL_OIDC_TOKEN: 'oidc',
+      AI_GATEWAY_BASE_URL: 'https://ai-gateway.vercel.sh',
+    });
+    expect(r.registerProvider.mock.calls.map(call => call[0])).toEqual([
+      'vercel-ai-gateway',
+      'anthropic',
+    ]);
+
+    const explicit = makeRuntime();
+    const explicitEnv = await resolvePiAuth(
+      {
+        customEnv: {
+          ANTHROPIC_API_KEY: 'ant',
+          AI_GATEWAY_API_KEY: 'gw',
+          VERCEL_OIDC_TOKEN: 'oidc',
+        },
+      },
+      {},
+      explicit.modelRuntime,
+    );
+    expect(explicitEnv).toEqual({
+      AI_GATEWAY_API_KEY: 'gw',
+      AI_GATEWAY_BASE_URL: 'https://ai-gateway.vercel.sh',
+    });
+  });
+
   it('binds a customEnv <PREFIX>_API_KEY without a base URL as a runtime key', async () => {
     const r = makeRuntime(['google', 'groq']);
     const env = await resolvePiAuth(
@@ -192,16 +245,29 @@ describe('resolvePiAuth', () => {
   });
 
   describe('with a real ModelRuntime', () => {
+    // Pi discovers credentials from process.env, so the host's own keys must
+    // not leak into these tests.
+    beforeEach(() => {
+      for (const name of Object.keys(process.env)) {
+        if (/(_API_KEY|_TOKEN)$|^(AWS|GOOGLE|GCLOUD|COPILOT)_/.test(name)) {
+          vi.stubEnv(name, undefined);
+        }
+      }
+    });
+
     afterEach(() => {
       vi.unstubAllEnvs();
     });
 
-    async function createModelRuntime(): Promise<ModelRuntime> {
+    async function createModelRuntime(
+      options: { refreshOnCreate?: boolean } = {},
+    ): Promise<ModelRuntime> {
       const agentDir = await mkdtemp(path.join(tmpdir(), 'runcell-pi-auth-'));
       return ModelRuntime.create({
         authPath: path.join(agentDir, 'auth.json'),
         modelsPath: path.join(agentDir, 'models.json'),
         allowModelNetwork: false,
+        ...options,
       });
     }
 
@@ -220,7 +286,9 @@ describe('resolvePiAuth', () => {
 
         await resolvePiAuth(options, {}, modelRuntime);
 
-        expect(modelRuntime.getModel('google', 'gemini-2.5-flash')).toBeDefined();
+        expect(
+          modelRuntime.getModel('google', 'gemini-2.5-flash'),
+        ).toBeDefined();
         expect(await modelRuntime.getAuth('google')).toMatchObject({
           auth: { apiKey: 'explicit' },
         });
@@ -246,5 +314,65 @@ describe('resolvePiAuth', () => {
       });
       expect(await modelRuntime.listCredentials()).toEqual([]);
     });
+
+    it.each([
+      [
+        'Pi reads the key from the env',
+        { GEMINI_API_KEY: 'ambient' },
+        {},
+        'google/gemini-2.5-flash',
+        'google',
+      ],
+      [
+        'the key is bound as a runtime key',
+        { OPENAI_API_KEY: 'bound' },
+        {},
+        'openai/gpt-5.2',
+        'openai',
+      ],
+      [
+        'the availability snapshot is empty',
+        { GEMINI_API_KEY: 'ambient' },
+        { refreshOnCreate: false },
+        'google/gemini-2.5-flash',
+        'google',
+      ],
+      [
+        'only another provider has a key',
+        { OPENAI_API_KEY: 'embeddings' },
+        {},
+        'google/gemini-2.5-flash',
+        'vercel-ai-gateway',
+      ],
+      [
+        'no provider has a key',
+        {},
+        {},
+        'google/gemini-2.5-flash',
+        'vercel-ai-gateway',
+      ],
+    ])(
+      'uses a customEnv VERCEL_OIDC_TOKEN only for a provider without its own key: %s',
+      async (_case, keys, runtimeOptions, modelId, provider) => {
+        for (const [name, value] of Object.entries(keys)) {
+          vi.stubEnv(name, value);
+        }
+        const modelRuntime = await createModelRuntime(runtimeOptions);
+
+        const env = await resolvePiAuth(
+          { customEnv: { ...keys, VERCEL_OIDC_TOKEN: 'oidc' } },
+          {},
+          modelRuntime,
+        );
+
+        expect(env).toEqual({
+          VERCEL_OIDC_TOKEN: 'oidc',
+          AI_GATEWAY_BASE_URL: 'https://ai-gateway.vercel.sh',
+        });
+        expect(
+          await createPiModelResolver(modelRuntime, env)(modelId),
+        ).toMatchObject({ provider });
+      },
+    );
   });
 });

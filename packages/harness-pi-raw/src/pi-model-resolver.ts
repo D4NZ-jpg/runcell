@@ -29,7 +29,7 @@ export function createPiModelResolver(
     return cachedModels;
   };
 
-  return (modelId: string | undefined): PiModel | undefined => {
+  return async (modelId: string | undefined): Promise<PiModel | undefined> => {
     const useGateway = Boolean(getAiGatewayAuthFromEnv({ env }).apiKey);
     const effectiveId =
       modelId ?? (useGateway ? DEFAULT_PI_GATEWAY_MODEL_ID : undefined);
@@ -47,6 +47,18 @@ export function createPiModelResolver(
       `${m.provider}/${m.id}` === effectiveId ||
       `${m.provider}/${m.name}` === effectiveId;
 
+    const direct = models.find(matchesQualified) ?? models.find(matches);
+    // VERCEL_OIDC_TOKEN alone is the token Vercel injects into every
+    // deployment, not a choice of the caller: it must not take a model away
+    // from a provider that has credentials of its own.
+    if (
+      useGateway &&
+      !env.AI_GATEWAY_API_KEY &&
+      direct &&
+      (await modelRuntime.checkAuth(direct.provider))
+    ) {
+      return direct;
+    }
     // When gateway creds are present, prefer the gateway-routed entry for the
     // given id. Pi's catalog lists the same model id under multiple providers
     // (e.g. `anthropic/claude-sonnet-4.6` exists under both `openrouter` and
@@ -55,8 +67,7 @@ export function createPiModelResolver(
     return (
       (useGateway &&
         models.find(m => m.provider === 'vercel-ai-gateway' && matches(m))) ||
-      models.find(matchesQualified) ||
-      models.find(matches)
+      direct
     );
   };
 }

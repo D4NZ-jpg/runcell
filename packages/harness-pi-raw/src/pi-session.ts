@@ -827,7 +827,7 @@ export async function createPiSession(
     const resolveModel = createPiModelResolver(modelRuntime, resolverEnv);
     // Resolve once: deterministic given the configured model. This is the Pi
     // `Model` object handed to `createAgentSession`.
-    const resolvedModel = resolveModel(input.settings.model);
+    const resolvedModel = await resolveModel(input.settings.model);
     /*
      * A configured model id that fails to resolve must be a hard error.
      * Passing no `model` to `createAgentSession` silently falls back to the

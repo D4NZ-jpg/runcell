@@ -25,7 +25,10 @@ export type PiAuthOptions = {
   /**
    * Resolved environment-variable pairs of the form `<PREFIX>_API_KEY` and
    * (optionally) `<PREFIX>_BASE_URL`. Special-cased prefixes:
-   *  - `AI_GATEWAY` → registers `vercel-ai-gateway`
+   *  - `AI_GATEWAY` → registers `vercel-ai-gateway` (`VERCEL_OIDC_TOKEN` is
+   *                   the fallback key, but it routes a `vendor/model` id
+   *                   through the gateway only when `vendor` has no
+   *                   credentials of its own)
    *  - `OPENAI`     → registers `openai`
    *  - `ANTHROPIC`  → registers `anthropic` (`ANTHROPIC_AUTH_TOKEN` adds a
    *                   bearer auth header)
@@ -40,7 +43,8 @@ export type PiAuthOptions = {
 /**
  * Env subset returned by `resolvePiAuth` for use by the Pi model resolver
  * (it reads `AI_GATEWAY_API_KEY` / `VERCEL_OIDC_TOKEN` to decide whether
- * to fall back to the default gateway model).
+ * to fall back to the default gateway model, and whether a model may be
+ * routed through the gateway).
  */
 export type PiResolverEnv = Record<string, string>;
 
@@ -99,11 +103,16 @@ export async function resolvePiAuth(
 
   // Ambient gateway fallback.
   if (gatewayAuthFromEnv.apiKey) {
-    await register(modelRuntime, 'vercel-ai-gateway', gatewayAuthFromEnv.apiKey, {
-      apiKey: gatewayAuthFromEnv.apiKey,
-      baseUrl: gatewayAuthFromEnv.baseUrl,
-      authHeader: true,
-    });
+    await register(
+      modelRuntime,
+      'vercel-ai-gateway',
+      gatewayAuthFromEnv.apiKey,
+      {
+        apiKey: gatewayAuthFromEnv.apiKey,
+        baseUrl: gatewayAuthFromEnv.baseUrl,
+        authHeader: true,
+      },
+    );
     return {
       AI_GATEWAY_API_KEY: gatewayAuthFromEnv.apiKey,
       AI_GATEWAY_BASE_URL: gatewayAuthFromEnv.baseUrl,
@@ -145,16 +154,13 @@ async function applyCustomEnv(
 ): Promise<PiResolverEnv> {
   const out: PiResolverEnv = {};
 
-  const gatewayKey = customEnv.AI_GATEWAY_API_KEY;
-  if (gatewayKey) {
-    const baseUrl = customEnv.AI_GATEWAY_BASE_URL ?? DEFAULT_GATEWAY_BASE_URL;
-    await register(modelRuntime, 'vercel-ai-gateway', gatewayKey, {
-      apiKey: gatewayKey,
-      baseUrl,
+  const gateway = getAiGatewayAuthFromEnv({ env: customEnv });
+  if (gateway.apiKey) {
+    await register(modelRuntime, 'vercel-ai-gateway', gateway.apiKey, {
+      apiKey: gateway.apiKey,
+      baseUrl: gateway.baseUrl,
       authHeader: true,
     });
-    out.AI_GATEWAY_API_KEY = gatewayKey;
-    out.AI_GATEWAY_BASE_URL = baseUrl;
   }
 
   if (customEnv.OPENAI_API_KEY) {
@@ -206,6 +212,17 @@ async function applyCustomEnv(
       baseUrl,
       authHeader: true,
     });
+  }
+
+  // Vercel injects VERCEL_OIDC_TOKEN into every deployment. The resolver
+  // treats it as the gateway key only for a model whose provider has no
+  // credentials of its own, so it is passed on under its own name.
+  if (customEnv.AI_GATEWAY_API_KEY) {
+    out.AI_GATEWAY_API_KEY = customEnv.AI_GATEWAY_API_KEY;
+    out.AI_GATEWAY_BASE_URL = gateway.baseUrl;
+  } else if (gateway.apiKey) {
+    out.VERCEL_OIDC_TOKEN = gateway.apiKey;
+    out.AI_GATEWAY_BASE_URL = gateway.baseUrl;
   }
 
   return out;
