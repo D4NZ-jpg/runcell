@@ -30,6 +30,7 @@ import type {
   RunOptions,
   ToolCallEvent,
   ToolDefinition,
+  ToolExecuteContext,
   ToolResultEvent,
 } from './types.js';
 
@@ -3646,11 +3647,13 @@ describe('defaultRuntime', () => {
   it('wraps host tools', async () => {
     const lookupSchema = z.object({ query: z.string() });
     const lookupInputs: z.infer<typeof lookupSchema>[] = [];
+    const lookupContexts: (ToolExecuteContext | undefined)[] = [];
     const lookup = {
       description: 'Lookup a value',
       schema: lookupSchema,
-      execute(input) {
+      execute(input, context) {
         lookupInputs.push(input);
+        lookupContexts.push(context);
         return { value: input.query.toUpperCase() };
       },
     } satisfies ToolDefinition<typeof lookupSchema>;
@@ -3669,8 +3672,61 @@ describe('defaultRuntime', () => {
     );
 
     const tool = state.instances[0]?.settings.tools['lookup'];
-    expect(tool?.execute({ query: 'abc' })).toEqual({ value: 'ABC' });
+    const turn = new AbortController();
+    expect(
+      tool?.execute(
+        { query: 'abc' },
+        { toolCallId: 'call-1', abortSignal: turn.signal },
+      ),
+    ).toEqual({ value: 'ABC' });
     expect(lookupInputs).toEqual([{ query: 'abc' }]);
+    expect(lookupContexts[0]?.toolCallId).toBe('call-1');
+    expect(lookupContexts[0]?.abortSignal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('gives a running host tool its own signal that follows the turn signal', async () => {
+    const contexts: (ToolExecuteContext | undefined)[] = [];
+    let finish!: () => void;
+    const waitSchema = z.object({});
+    const wait = {
+      description: 'Wait',
+      schema: waitSchema,
+      execute(_input, context) {
+        contexts.push(context);
+        return new Promise<string>(resolve => {
+          finish = () => {
+            resolve('done');
+          };
+        });
+      },
+    } satisfies ToolDefinition<typeof waitSchema>;
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [];
+      },
+    ]);
+    const runtime = await loadRuntime();
+
+    await runtime.run(
+      createRuntimeInput(z.object({ ok: z.boolean() }), {
+        agentOptions: { tools: { wait } },
+      }),
+    );
+
+    const tool = state.instances[0]?.settings.tools['wait'];
+    const turn = new AbortController();
+    const running = tool?.execute(
+      {},
+      { toolCallId: 'call-1', abortSignal: turn.signal },
+    );
+    const signal = contexts[0]?.abortSignal;
+    expect(signal?.aborted).toBe(false);
+    const stop = new Error('stop');
+    turn.abort(stop);
+    expect(signal?.reason).toBe(stop);
+    finish();
+    await expect(running).resolves.toBe('done');
   });
 
   it('streams text deltas and resolves the final result', async () => {
@@ -4346,7 +4402,7 @@ function installRuntimeMocks(scripts: StreamScript[] = []): TestState {
         const submitResult = this.settings.tools['submitResult'];
         expect(submitResult).toBeDefined();
         try {
-          await submitResult?.execute(input);
+          await submitResult?.execute(input, { toolCallId: 'submit' });
         } catch {
           // Harness turns tool execution failures into tool-error results so
           // the model can correct the call in the same turn.
@@ -4466,7 +4522,10 @@ interface HarnessSettings {
 interface ToolLike {
   description?: string;
   inputSchema: FlexibleSchema;
-  execute(input: unknown): unknown;
+  execute(
+    input: unknown,
+    options: { toolCallId: string; abortSignal?: AbortSignal },
+  ): unknown;
 }
 
 interface CreateSessionOptions {

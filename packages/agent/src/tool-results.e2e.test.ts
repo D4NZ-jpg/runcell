@@ -9,6 +9,7 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createAgent } from './create-agent.js';
 import { createThread } from './thread.js';
+import type { ToolExecuteContext } from './types.js';
 
 interface ToolCall {
   id: string;
@@ -358,5 +359,207 @@ describe('host tool results (end to end)', { timeout: 30_000 }, () => {
     expect(
       JSON.stringify([results, chunks, provider.transcripts]),
     ).not.toContain('SECRET');
+  });
+});
+
+/** Resolve with the signal's reason once it aborts. */
+function abortReason(signal: AbortSignal): Promise<unknown> {
+  return new Promise(resolve => {
+    if (signal.aborted) {
+      resolve(signal.reason);
+      return;
+    }
+    signal.addEventListener(
+      'abort',
+      () => {
+        resolve(signal.reason);
+      },
+      { once: true },
+    );
+  });
+}
+
+describe('host tool execute context (end to end)', { timeout: 30_000 }, () => {
+  it('passes the reported tool call id and a live abort signal to execute', async () => {
+    const provider = fakeProvider([
+      { id: 'call-0', name: 'ping', arguments: {} },
+    ]);
+    const ids: string[] = [];
+    let context: ToolExecuteContext | undefined;
+    const agent = createAgent({
+      model: 'fake/model',
+      credentials,
+      tools: {
+        ping: {
+          description: 'Ping.',
+          schema: z.object({}),
+          execute: (_input, executeContext) => {
+            context = executeContext;
+            return 'pong';
+          },
+        },
+      },
+      pi: { extensions: [provider] },
+      events: {
+        onToolCall: ({ id }) => ids.push(id),
+        onToolResult: ({ id }) => ids.push(id),
+      },
+    });
+
+    const result = await agent.run({ prompt: 'go', timeoutMs: 10_000 });
+
+    expect(result.text).toBe('done');
+    expect(context?.toolCallId).toBe('call-0');
+    expect(ids).toEqual(['call-0', 'call-0']);
+    expect(context?.abortSignal).toBeInstanceOf(AbortSignal);
+    expect(context?.abortSignal.aborted).toBe(false);
+  });
+
+  it('aborts the tool signal when the caller aborts', async () => {
+    const provider = fakeProvider([
+      { id: 'call-0', name: 'wait', arguments: {} },
+    ]);
+    const controller = new AbortController();
+    const reason = new Error('caller stopped');
+    let toolReason: unknown;
+    const agent = createAgent({
+      model: 'fake/model',
+      credentials,
+      tools: {
+        wait: {
+          description: 'Wait.',
+          schema: z.object({}),
+          execute: async (_input, { abortSignal }: ToolExecuteContext) => {
+            toolReason = await abortReason(abortSignal);
+            return 'stopped';
+          },
+        },
+      },
+      pi: { extensions: [provider] },
+      events: {
+        onToolCall: () => {
+          controller.abort(reason);
+        },
+      },
+    });
+
+    await expect(
+      agent.run({ prompt: 'go', timeoutMs: 10_000, signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'TurnError', cause: reason });
+    expect(toolReason).toBe(reason);
+  });
+
+  it('aborts the tool signal when the run exceeds its time budget', async () => {
+    const provider = fakeProvider([
+      { id: 'call-0', name: 'wait', arguments: {} },
+    ]);
+    let toolReason: unknown;
+    const agent = createAgent({
+      model: 'fake/model',
+      credentials,
+      tools: {
+        wait: {
+          description: 'Wait.',
+          schema: z.object({}),
+          execute: async (_input, { abortSignal }: ToolExecuteContext) => {
+            toolReason = await abortReason(abortSignal);
+            return 'stopped';
+          },
+        },
+      },
+      pi: { extensions: [provider] },
+    });
+
+    await expect(agent.run({ prompt: 'go', timeoutMs: 500 })).rejects.toThrow(
+      'time budget',
+    );
+    expect(toolReason).toBeInstanceOf(DOMException);
+    expect((toolReason as DOMException).name).toBe('TimeoutError');
+  });
+
+  it('aborts a child run tool signal when the parent run aborts', async () => {
+    const childProvider = fakeProvider([
+      { id: 'call-0', name: 'wait', arguments: {} },
+    ]);
+    const controller = new AbortController();
+    const reason = new Error('parent stopped');
+    let toolReason: unknown;
+    const child = createAgent({
+      model: 'fake/model',
+      credentials,
+      tools: {
+        wait: {
+          description: 'Wait.',
+          schema: z.object({}),
+          execute: async (_input, { abortSignal }: ToolExecuteContext) => {
+            toolReason = await abortReason(abortSignal);
+            return 'stopped';
+          },
+        },
+      },
+      pi: { extensions: [childProvider] },
+      events: {
+        onToolCall: () => {
+          controller.abort(reason);
+        },
+      },
+    });
+    const parentProvider = fakeProvider([
+      { id: 'call-0', name: 'delegate', arguments: {} },
+    ]);
+    const parent = createAgent({
+      model: 'fake/model',
+      credentials,
+      tools: {
+        delegate: {
+          description: 'Run the child.',
+          schema: z.object({}),
+          execute: () => child.run({ prompt: 'go', timeoutMs: 10_000 }),
+        },
+      },
+      pi: { extensions: [parentProvider] },
+    });
+
+    await expect(
+      parent.run({
+        prompt: 'go',
+        timeoutMs: 10_000,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'TurnError', cause: reason });
+    expect(toolReason).toBe(reason);
+  });
+
+  it('aborts the tool signal with an AbortError when submitResult ends the turn', async () => {
+    const provider = fakeProvider([
+      { id: 'call-0', name: 'submitResult', arguments: { answer: 42 } },
+      { id: 'call-1', name: 'wait', arguments: {} },
+    ]);
+    let toolReason: unknown;
+    const agent = createAgent({
+      model: 'fake/model',
+      credentials,
+      tools: {
+        wait: {
+          description: 'Wait.',
+          schema: z.object({}),
+          execute: async (_input, { abortSignal }: ToolExecuteContext) => {
+            toolReason = await abortReason(abortSignal);
+            return 'stopped';
+          },
+        },
+      },
+      pi: { extensions: [provider] },
+    });
+
+    const result = await agent.run({
+      prompt: 'go',
+      schema: z.object({ answer: z.number() }),
+      timeoutMs: 10_000,
+    });
+
+    expect(result.data).toEqual({ answer: 42 });
+    expect(toolReason).toBeInstanceOf(DOMException);
+    expect((toolReason as DOMException).name).toBe('AbortError');
   });
 });

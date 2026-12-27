@@ -61,6 +61,13 @@ const agent = createAgent({
 - `schema` accepts any [Standard Schema](https://standardschema.dev)
   validator. Runcell validates the input before `execute` runs, and the schema
   sets the input type.
+- `execute` receives a second argument `{ toolCallId, abortSignal }`.
+  `toolCallId` is the id that `onToolCall` and `onToolResult` report for the
+  call. `abortSignal` aborts with the caller's reason when the caller aborts,
+  a parent run aborts, or the run exceeds `timeoutMs`, and with an
+  `AbortError` `DOMException` when the turn ends while the tool still runs;
+  pass it to `fetch` and other cancellable work. One-argument tools keep
+  working.
 - Runcell serializes the return value back to the model. A tool that throws
   reaches the model as a failed call whose text is the error message.
 - If the model reuses a tool call id while the earlier call with that id is

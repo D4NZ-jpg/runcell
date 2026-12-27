@@ -21,6 +21,21 @@ export type InferSchemaOutput<TSchema extends AgentSchema> =
   StandardSchemaV1.InferOutput<TSchema>;
 
 /**
+ * The second argument of {@link ToolDefinition.execute}. The runtime always
+ * passes it; it is optional so a tool can still be called directly in tests.
+ */
+export interface ToolExecuteContext {
+  /** The id that `onToolCall` and `onToolResult` report for this call. */
+  toolCallId: string;
+  /**
+   * Aborts with the caller's reason when the caller aborts, a parent run
+   * aborts, or the run exceeds its time budget, and with an `AbortError`
+   * `DOMException` when the turn ends while the tool still runs.
+   */
+  abortSignal: AbortSignal;
+}
+
+/**
  * A host-side tool the agent can call. The result is returned to the model.
  */
 export interface ToolDefinition<TSchema extends AgentSchema = AgentSchema> {
@@ -33,7 +48,10 @@ export interface ToolDefinition<TSchema extends AgentSchema = AgentSchema> {
    * model does not support vision, the provider error is reported via
    * `onError`.
    */
-  execute(input: InferSchemaOutput<TSchema>): unknown;
+  execute(
+    input: InferSchemaOutput<TSchema>,
+    context?: ToolExecuteContext,
+  ): unknown;
 }
 
 /**
