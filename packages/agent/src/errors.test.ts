@@ -69,8 +69,7 @@ describe('getRunUsage', () => {
         enumerable: true,
         get() {
           reads.push(field);
-          // The cost is valid during the three former validation reads and
-          // invalid afterwards.
+          // The cost is valid for three reads and invalid afterwards.
           return field === 'costUsd' &&
             reads.filter(f => f === 'costUsd').length > 3
             ? -1

@@ -145,7 +145,7 @@ export function appendThreadMessages(
     } catch (error) {
       throw new Error(
         `Thread messages must be structured-cloneable, but the ${message.role} ` +
-          `turn is not: ${error instanceof Error ? error.message : String(error)}`,
+          `turn is not: ${String(error)}`,
         { cause: error },
       );
     }
