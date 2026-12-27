@@ -2080,45 +2080,70 @@ describe('defaultRuntime', () => {
     expect(
       streamParts.filter(part => part['toolName'] === 'compaction'),
     ).toHaveLength(2);
+    // The run's usage covers the attempt that was retried as well.
+    expect(result.usage).toEqual({
+      inputTokens: 8,
+      outputTokens: 3,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 11,
+      costUsd: 0.35,
+      costMeasured: true,
+    });
   });
 
-  it('observes rejected cross-realm promises from merged and single listeners', async () => {
-    const unhandled: unknown[] = [];
-    const onUnhandled = (reason: unknown) => unhandled.push(reason);
-    const rejectInOtherRealm = () =>
-      runInNewContext(`Promise.reject(new Error('listener failed'))`) as never;
-    installRuntimeMocks([
-      agent => {
-        agent.submit({ ok: true });
-        return [
-          { type: 'text-delta', text: 'hello' },
-          { type: 'finish', finishReason: 'stop' },
-        ];
-      },
-    ]);
-    const runtime = await loadRuntime();
+  it.each([
+    { listeners: 'agent-level only', merged: false },
+    { listeners: 'agent-level and per-run', merged: true },
+  ])(
+    'observes rejected cross-realm promises from $listeners listeners',
+    async ({ merged }) => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      const rejectInOtherRealm = () =>
+        runInNewContext(
+          `Promise.reject(new Error('listener failed'))`,
+        ) as never;
+      const state = installRuntimeMocks([
+        agent => {
+          // Engine observations reach the listener through the adapter.
+          (
+            state.piSettings[0] as { onEngineEvent(event: unknown): void }
+          ).onEngineEvent({ type: 'compaction', phase: 'start' });
+          agent.submit({ ok: true });
+          return [
+            { type: 'text-delta', text: 'hello' },
+            { type: 'finish', finishReason: 'stop' },
+          ];
+        },
+      ]);
+      const runtime = await loadRuntime();
 
-    process.on('unhandledRejection', onUnhandled);
-    try {
-      const result = await runtime.run(
-        createRuntimeInput(z.object({ ok: z.boolean() }), {
-          agentOptions: {
-            events: {
-              onText: rejectInOtherRealm,
-              onFinish: rejectInOtherRealm,
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const result = await runtime.run(
+          createRuntimeInput(z.object({ ok: z.boolean() }), {
+            agentOptions: {
+              events: {
+                onText: rejectInOtherRealm,
+                onFinish: rejectInOtherRealm,
+                onEngineEvent: rejectInOtherRealm,
+              },
             },
-          },
-          runOptions: { events: { onText: rejectInOtherRealm } },
-        }),
-      );
-      await new Promise(resolve => setImmediate(resolve));
-      expect(result.data).toEqual({ ok: true });
-    } finally {
-      process.off('unhandledRejection', onUnhandled);
-    }
+            ...(merged
+              ? { runOptions: { events: { onText: rejectInOtherRealm } } }
+              : {}),
+          }),
+        );
+        await new Promise(resolve => setImmediate(resolve));
+        expect(result.data).toEqual({ ok: true });
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
 
-    expect(unhandled).toEqual([]);
-  });
+      expect(unhandled).toEqual([]);
+    },
+  );
 
   it('never lets throwing event callbacks break the run', async () => {
     installRuntimeMocks([
