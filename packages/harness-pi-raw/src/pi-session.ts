@@ -255,14 +255,22 @@ async function emitPiSessionShutdown(
 /*
  * Runs sharing a pinned session id also share one host mirror tree
  * (`hostRoot`). Lease-count it so the first run to finish cannot delete it out
- * from under the others; the last release removes it from disk.
+ * from under the others; the last release removes it from disk. A lease taken
+ * while that removal is still running must wait for it before it populates
+ * the tree again, or the removal deletes the new run's mirror.
  */
 const hostRootLeases = new Map<string, number>();
+const hostRootRemovals = new Map<string, Promise<void>>();
 
-function acquireHostRootLease(hostRoot: string): () => Promise<void> {
+function acquireHostRootLease(hostRoot: string): {
+  ready: Promise<void>;
+  release: () => Promise<void>;
+} {
   hostRootLeases.set(hostRoot, (hostRootLeases.get(hostRoot) ?? 0) + 1);
+  const ready =
+    hostRootRemovals.get(hostRoot)?.catch(() => {}) ?? Promise.resolve();
   let released = false;
-  return async () => {
+  const release = async () => {
     if (released) return;
     released = true;
     const refs = hostRootLeases.get(hostRoot)! - 1;
@@ -271,8 +279,17 @@ function acquireHostRootLease(hostRoot: string): () => Promise<void> {
       return;
     }
     hostRootLeases.delete(hostRoot);
-    await rm(hostRoot, { recursive: true, force: true });
+    const removal = rm(hostRoot, { recursive: true, force: true });
+    hostRootRemovals.set(hostRoot, removal);
+    try {
+      await removal;
+    } finally {
+      if (hostRootRemovals.get(hostRoot) === removal) {
+        hostRootRemovals.delete(hostRoot);
+      }
+    }
   };
+  return { ready, release };
 }
 
 /**
@@ -644,7 +661,8 @@ export async function createPiSession(
     ? path.resolve(input.settings.agentDir)
     : path.join(hostRoot, 'agent');
   const hostSessionDir = path.join(hostRoot, 'sessions');
-  const releaseHostRoot = acquireHostRootLease(hostRoot);
+  const { ready: hostRootReady, release: releaseHostRoot } =
+    acquireHostRootLease(hostRoot);
   // Read per request: a parked session can be handed a new run's gate.
   const gateHolder = {
     current: input.settings.providerRequestGate,
@@ -675,6 +693,7 @@ export async function createPiSession(
   const workspaceVfs = new PiWorkspaceVfs();
 
   const acquireSessionResources = async () => {
+    await hostRootReady;
     await mkdir(hostWorkDir, { recursive: true });
     await mkdir(hostAgentDir, { recursive: true });
     await mkdir(hostSessionDir, { recursive: true });
