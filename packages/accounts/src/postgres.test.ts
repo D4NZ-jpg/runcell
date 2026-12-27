@@ -1,3 +1,4 @@
+import { createPostgresCredentialStore } from '@runcell/postgres-credentials';
 import { describe, expect, it } from 'vitest';
 import { createAccounts } from './accounts.js';
 import { createProvider, poolOf } from './testing.fixture.js';
@@ -28,6 +29,42 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
         );
         await pool.query(
           `DROP TABLE "${table}", "${table}_c", "${table}_state"`,
+        );
+      }
+    } finally {
+      await pool.end();
+    }
+  }, 30_000);
+
+  it('creates the logins table once alongside a credential store', async () => {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString, max: 40 });
+    const prefix = `accounts_store_race_${Date.now()}`;
+    try {
+      for (let round = 0; round < 10; round += 1) {
+        const table = `${prefix}_${round}`;
+        const credentialsTable = `${table}_c`;
+        const results = await Promise.allSettled([
+          ...Array.from({ length: 6 }, () =>
+            createAccounts({
+              pool,
+              encryptionKey: 'secret',
+              table,
+              credentialsTable,
+            }).list(),
+          ),
+          ...Array.from({ length: 6 }, () =>
+            createPostgresCredentialStore({
+              pool,
+              table: credentialsTable,
+            }).withLock('k', () => Promise.resolve({ result: 0 })),
+          ),
+        ]);
+        expect(results.filter(({ status }) => status === 'rejected')).toEqual(
+          [],
+        );
+        await pool.query(
+          `DROP TABLE "${table}", "${credentialsTable}", "${table}_state"`,
         );
       }
     } finally {

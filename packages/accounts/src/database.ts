@@ -132,6 +132,10 @@ export function openDatabase({
       // `IF NOT EXISTS` is not safe when several processes create the same
       // table at once.
       await oneAtATime('schema', async client => {
+        // The credential store creates its table under this lock as well.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          `runcell-credentials-schema:${credentialsTable ?? 'runcell_credentials'}`,
+        ]);
         for (const statement of statements(tables)) {
           await client.query(statement);
         }
