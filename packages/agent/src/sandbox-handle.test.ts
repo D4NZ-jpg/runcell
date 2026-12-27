@@ -399,6 +399,48 @@ describe('createVirtualSandbox', () => {
     });
   });
 
+  it('rejects when rm fails', async () => {
+    const base = createSandboxProvider({ type: 'virtual' });
+    const session = await base.createSession();
+    const run = session.run.bind(session);
+    const provider: SandboxProvider = {
+      specificationVersion: 'harness-sandbox-v1',
+      providerId: 'readonly-custom',
+      createSession: () =>
+        Promise.resolve(
+          new Proxy(session, {
+            get(target, property, receiver) {
+              if (property === 'run') {
+                return (options: Parameters<typeof run>[0]) =>
+                  options.command.startsWith('rm ')
+                    ? Promise.resolve({
+                        exitCode: 1,
+                        stdout: '',
+                        stderr: 'rm: cannot remove: Permission denied',
+                      })
+                    : run(options);
+              }
+              const value = Reflect.get(target, property, receiver) as unknown;
+              return typeof value === 'function'
+                ? (value as (...args: unknown[]) => unknown).bind(target)
+                : value;
+            },
+          }),
+        ),
+    };
+
+    const sandbox = await createSandbox({ type: 'custom', provider });
+    try {
+      await sandbox.writeFile('locked.txt', 'keep');
+      await expect(sandbox.remove('locked.txt')).rejects.toThrow(
+        /exit code 1.*Permission denied/,
+      );
+      expect(await sandbox.readTextFile('locked.txt')).toBe('keep');
+    } finally {
+      await sandbox.destroy();
+    }
+  });
+
   it('exposes lock as an opt-in mutex that serializes by key', async () => {
     await withSandbox(async sandbox => {
       const order: string[] = [];

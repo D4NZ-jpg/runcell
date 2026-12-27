@@ -42,7 +42,10 @@ export interface Sandbox {
   readTextFile(path: string): Promise<string | null>;
   /** Write a file, creating parent directories as needed. */
   writeFile(path: string, content: Uint8Array | string): Promise<void>;
-  /** Remove a file or directory. No-op when it does not exist. */
+  /**
+   * Remove a file or directory. No-op when it does not exist; rejects when
+   * the path exists but cannot be removed.
+   */
   remove(path: string): Promise<void>;
 
   /**
@@ -208,10 +211,7 @@ async function createHandleFromProvider(
       command: `mkdir -p ${shellQuote(workDir)}`,
     });
     if (setup.exitCode !== 0) {
-      const stderr = setup.stderr.trim();
-      throw new Error(
-        `Failed to create sandbox workspace (exit code ${setup.exitCode})${stderr ? `: ${stderr}` : '.'}`,
-      );
+      throw commandError('Failed to create sandbox workspace', setup);
     }
 
     const sandbox = new SessionSandbox(session, capabilities, workDir);
@@ -419,9 +419,12 @@ class SessionSandbox implements Sandbox {
 
   async remove(filePath: string): Promise<void> {
     this.assertActive();
-    await this.session.run({
+    const result = await this.session.run({
       command: `rm -rf -- ${shellQuote(this.resolve(filePath))}`,
     });
+    if (result.exitCode !== 0) {
+      throw commandError(`Failed to remove ${filePath}`, result);
+    }
   }
 
   async snapshot(): Promise<SandboxSnapshot> {
@@ -486,6 +489,16 @@ class SessionSandbox implements Sandbox {
   private resolve(filePath: string): string {
     return path.posix.join(this.workDir, assertSafeWorkspacePath(filePath));
   }
+}
+
+function commandError(
+  message: string,
+  result: { exitCode: number; stderr: string },
+): Error {
+  const stderr = result.stderr.trim();
+  return new Error(
+    `${message} (exit code ${result.exitCode})${stderr ? `: ${stderr}` : '.'}`,
+  );
 }
 
 function isAgentStatePath(relativePath: string): boolean {

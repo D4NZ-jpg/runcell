@@ -229,7 +229,7 @@ duplicate paths, and malformed base64 throw `InvalidOptionError`.
 | `readFile(path)`        | `Uint8Array \| null`.                                                                 |
 | `readTextFile(path)`    | `string \| null`.                                                                     |
 | `writeFile(path, data)` | Writes text or bytes, creating parent directories.                                    |
-| `remove(path)`          | Removes a file or directory. Does nothing if the path does not exist.                 |
+| `remove(path)`          | Removes a file or directory. No-op if missing; rejects if it cannot be removed.       |
 | `snapshot()`            | Portable, JSON-serializable capture of workspace **files** (`SandboxSnapshot`).       |
 | `exposeUrl?(port)`      | Public URL for a port. Present only when `capabilities.ports` is `true`.              |
 | `lock(key, fn)`         | Opt-in mutex, serialized per key on this handle.                                      |
