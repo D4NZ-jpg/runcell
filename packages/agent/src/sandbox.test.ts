@@ -1,9 +1,11 @@
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
+  realpath,
   rm,
   stat,
   writeFile,
@@ -13,11 +15,13 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { InvalidOptionError } from './errors.js';
+import { createSandbox } from './sandbox-handle.js';
 import {
   createSandboxProvider,
   readProcParents,
   resolveSandboxConfig,
 } from './sandbox.js';
+import { shellQuote } from './shell.js';
 
 afterEach(() => {
   vi.doUnmock('@ai-sdk/sandbox-vercel');
@@ -25,9 +29,24 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function createHostRoot(): Promise<string> {
-  const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
-  onTestFinished(() => rm(rootDir, { recursive: true, force: true }));
+// With a name, the root is created below a fresh temp dir that must hold
+// nothing else at the end: a host path split at a space or a quote, or
+// rewritten in the middle, lands next to the root.
+async function createHostRoot(name?: string): Promise<string> {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+  if (name === undefined) {
+    onTestFinished(() => rm(tempDir, { recursive: true, force: true }));
+    return tempDir;
+  }
+  const rootDir = path.join(tempDir, name);
+  await mkdir(rootDir, { recursive: true });
+  onTestFinished(async () => {
+    try {
+      await expect(readdir(tempDir)).resolves.toEqual([name.split('/')[0]]);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
   return rootDir;
 }
 
@@ -38,6 +57,36 @@ async function createHostSession(rootDir: string, sessionId = 'test-session') {
     isolation: 'external',
   });
   return provider.createSession({ sessionId });
+}
+
+// Commands print what the shell received into a host file: stdout is
+// rewritten back to virtual paths, so it cannot show the translation.
+function printing(args: string): string {
+  return `printf '%s\\n' ${args} > "$OUT"`;
+}
+
+function printedFile(rootDir: string): string {
+  return path.join(rootDir, 'printed.txt');
+}
+
+async function readPrinted(rootDir: string): Promise<string[]> {
+  return (await readFile(printedFile(rootDir), 'utf-8'))
+    .split('\n')
+    .slice(0, -1);
+}
+
+async function printed(
+  rootDir: string,
+  args: string,
+  env: Record<string, string> = {},
+): Promise<string[]> {
+  const session = await createHostSession(rootDir);
+  const result = await session.run({
+    command: printing(args),
+    env: { ...env, OUT: printedFile(rootDir) },
+  });
+  expect(result).toMatchObject({ exitCode: 0, stderr: '' });
+  return readPrinted(rootDir);
 }
 
 // On Linux a signal still reaches an exited process until its parent reaps
@@ -733,6 +782,194 @@ describe('host sandbox provider', () => {
         'escapes rootDir',
       );
     }
+  });
+});
+
+describe.each([
+  { root: 'job-/workspace' },
+  { root: 'root dir' },
+  { root: '$5 "w" `t`' },
+  { root: "it's" },
+])('host sandbox command paths in root $root', ({ root }) => {
+  it('translates bare and single-quoted paths and keeps host paths', async () => {
+    const rootDir = await createHostRoot(root);
+    const hostRoot = await realpath(rootDir);
+
+    await expect(
+      printed(
+        rootDir,
+        `/workspace '/workspace' /workspace/a.txt '/workspace/a b' '/workspace/pi-test-session/c' ${shellQuote(`${hostRoot}/d.txt`)} "$HOST_PATH"`,
+        { HOST_PATH: `${hostRoot}/e.txt` },
+      ),
+    ).resolves.toEqual([
+      hostRoot,
+      hostRoot,
+      `${hostRoot}/a.txt`,
+      `${hostRoot}/a b`,
+      `${hostRoot}/c`,
+      `${hostRoot}/d.txt`,
+      `${hostRoot}/e.txt`,
+    ]);
+  });
+
+  it.runIf(root.includes('/workspace'))(
+    'keeps bare absolute host paths under a root that contains /workspace',
+    async () => {
+      const rootDir = await createHostRoot(root);
+      const hostRoot = await realpath(rootDir);
+
+      await expect(
+        printed(
+          rootDir,
+          `${hostRoot} ${hostRoot}/a.txt ${hostRoot}/sub/b '${hostRoot}/x y' "${hostRoot}/c" ${hostRoot}/d/workspace/e`,
+        ),
+      ).resolves.toEqual([
+        hostRoot,
+        `${hostRoot}/a.txt`,
+        `${hostRoot}/sub/b`,
+        `${hostRoot}/x y`,
+        `${hostRoot}/c`,
+        `${hostRoot}/d/workspace/e`,
+      ]);
+    },
+  );
+
+  it('rejects a path that leaves the root before running anything', async () => {
+    const rootDir = await createHostRoot(root);
+    const session = await createHostSession(rootDir);
+
+    for (const command of [
+      'cat /workspace/../outside.txt',
+      "cat '/workspace/pi-test-session/../../outside.txt'",
+    ]) {
+      await expect(session.run({ command })).rejects.toThrow('escapes rootDir');
+    }
+  });
+
+  it('creates, removes and snapshots through the sandbox handle', async () => {
+    const rootDir = await createHostRoot(root);
+    // Setup runs `mkdir -p '/workspace/pi-<id>'` and remove() runs
+    // `rm -rf -- '/workspace/pi-<id>/<file>'`: neither may touch the parent.
+    const sentinel = path.join(path.dirname(rootDir), 'sentinel.txt');
+    await writeFile(sentinel, 'keep');
+    const sandbox = await createSandbox({
+      type: 'host',
+      rootDir,
+      isolation: 'external',
+    });
+    onTestFinished(() => sandbox.destroy());
+
+    await expect(readdir(rootDir)).resolves.toEqual([]);
+    await sandbox.writeFile('marker.txt', 'handle');
+    await sandbox.writeFile('dir/keep.txt', 'keep');
+    await sandbox.writeFile('dir/gone.txt', 'gone');
+    await expect(
+      sandbox.exec('cat marker.txt && cat /workspace/marker.txt'),
+    ).resolves.toMatchObject({ exitCode: 0, stdout: 'handlehandle' });
+    await sandbox.remove('dir/gone.txt');
+    await expect(readdir(path.join(rootDir, 'dir'))).resolves.toEqual([
+      'keep.txt',
+    ]);
+    await expect(sandbox.snapshot()).resolves.toMatchObject({
+      files: [
+        { path: 'dir/keep.txt', data: Buffer.from('keep').toString('base64') },
+        {
+          path: 'marker.txt',
+          data: Buffer.from('handle').toString('base64'),
+        },
+      ],
+    });
+    await expect(readFile(sentinel, 'utf-8')).resolves.toBe('keep');
+    await rm(sentinel);
+  });
+});
+
+// The translation of 1.16.0, which the single pass must match wherever
+// rootDir holds no /workspace.
+function translateAs1160(command: string, rootDir: string): string {
+  const toHostPath = (virtualPath: string) => {
+    const normalized = path.posix.normalize(virtualPath);
+    if (normalized === '/workspace') {
+      return rootDir;
+    }
+    const relative = normalized.slice('/workspace/'.length);
+    const [first, ...rest] = relative.split('/');
+    return path.resolve(
+      rootDir,
+      first?.endsWith('-test-session') ? rest.join('/') : relative,
+    );
+  };
+  return command
+    .replace(/'\/workspace([^']*)?'/g, match =>
+      shellQuote(toHostPath(match.slice(1, -1))),
+    )
+    .replace(/\/workspace(?:\/[^\s'";|&<>)]*)?/g, match =>
+      shellQuote(toHostPath(match)),
+    );
+}
+
+describe('host sandbox command paths in a root without /workspace', () => {
+  it.each([
+    `/workspace/a.txt`,
+    `'/workspace/a.txt'`,
+    `"/workspace/a.txt"`,
+    `/workspace`,
+    `'/workspace'`,
+    `"/workspace"`,
+    `/workspace/`,
+    `'/workspace/'`,
+    `/workspace/my\\ file.txt`,
+    `/workspace/*.md`,
+    `'/workspace/'*.md`,
+    `/workspace/.[!.]*`,
+    `/workspace/$NAME`,
+    `"/workspace/$NAME"`,
+    `/workspace$SUB`,
+    `/workspace/a:/workspace/b`,
+    `--out=/workspace/a`,
+    `-I/workspace/inc`,
+    `@/workspace/body`,
+    `/workspace/pi-test-session/a.txt`,
+    `'/workspace/pi-test-session'`,
+    `/workspace/pi-test-sessionx/a`,
+    `'/workspace/pi-test-session/../n.txt'`,
+    `/workspace2/x`,
+    `/workspace.bak`,
+    `packages/workspace/x`,
+    `$DIR/workspace`,
+    `file:///workspace/x`,
+    `"$(printf '%s' /workspace/a.txt)"`,
+    `"see /workspace/a.txt"`,
+    `x'/workspace/a'`,
+    `"$DIR"'/workspace/b'`,
+    `wc -c "/workspace/a.md"`,
+    `sh -c 'cat /workspace/a'`,
+    `"$HOST_PATH" $HOST_PATH`,
+  ])('translates %s as 1.16.0 did', async form => {
+    const rootDir = await createHostRoot('plain');
+    const hostRoot = await realpath(rootDir);
+    await writeFile(path.join(rootDir, 'a.md'), '');
+    await writeFile(path.join(rootDir, '.env'), '');
+    const env = {
+      NAME: 'a.txt',
+      SUB: '/sub',
+      DIR: '/tmp',
+      HOST_PATH: `${hostRoot}/h.txt`,
+    };
+
+    const reference = spawnSync(
+      '/bin/sh',
+      ['-c', translateAs1160(printing(form), hostRoot)],
+      {
+        cwd: hostRoot,
+        env: { ...process.env, ...env, OUT: printedFile(rootDir) },
+      },
+    );
+    expect(reference).toMatchObject({ status: 0, stderr: Buffer.from('') });
+    const expected = await readPrinted(rootDir);
+    expect(expected.length).toBeGreaterThan(0);
+
+    await expect(printed(rootDir, form, env)).resolves.toEqual(expected);
   });
 });
 

@@ -857,21 +857,28 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
     }
   }
 
+  // One pass over the original command, so inserted host text is never read
+  // again as a virtual path. When rootDir itself contains /workspace, an
+  // absolute host path under it is matched first and kept as it is.
   private toHostCommand(command: string): string {
-    const quotedVirtualPath = new RegExp(
-      `'${escapeRegExp(HOST_VIRTUAL_ROOT)}([^']*)?'`,
-      'g',
-    );
-    const bareVirtualPath = new RegExp(
-      `${escapeRegExp(HOST_VIRTUAL_ROOT)}(?:/[^\\s'";|&<>)]*)?`,
+    const stop = `\\s'";|&<>)`;
+    const hostRoot = escapeRegExp(this.settings.rootDir);
+    const hostPath = this.settings.rootDir.includes(HOST_VIRTUAL_ROOT)
+      ? `'${hostRoot}(?:/[^']*)?'|${hostRoot}(?![^${stop}/])[^${stop}]*`
+      : '(?!)';
+    const virtualRoot = escapeRegExp(HOST_VIRTUAL_ROOT);
+    const commandPath = new RegExp(
+      `(${hostPath})|'(${virtualRoot}[^']*)'|${virtualRoot}(?:/[^${stop}]*)?`,
       'g',
     );
 
-    return command
-      .replace(quotedVirtualPath, match =>
-        shellQuote(this.toHostPath(match.slice(1, -1))),
-      )
-      .replace(bareVirtualPath, match => shellQuote(this.toHostPath(match)));
+    return command.replace(
+      commandPath,
+      (match, host?: string, quoted?: string) =>
+        host !== undefined
+          ? match
+          : shellQuote(this.toHostPath(quoted ?? match)),
+    );
   }
 
   private toHostPath(inputPath: string): string {
