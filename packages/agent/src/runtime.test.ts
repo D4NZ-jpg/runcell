@@ -552,6 +552,76 @@ describe('defaultRuntime', () => {
     expect(errors).toEqual([failure]);
   });
 
+  it.each([
+    { name: 'a TurnError with stale usage', withUsage: true },
+    { name: 'an IncompleteResultError without usage', withUsage: false },
+  ])(
+    'wraps a caller abort reason that is $name instead of adopting it',
+    async ({ withUsage }) => {
+      const { IncompleteResultError, TurnError } = await import('./errors.js');
+      const staleUsage = {
+        inputTokens: 1,
+        outputTokens: 1,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 2,
+        costUsd: 0.5,
+        costMeasured: true,
+      };
+      const callerReason = withUsage
+        ? new TurnError('previous run failed', { usage: staleUsage })
+        : new IncompleteResultError('previous run failed');
+      const callerAbort = new AbortController();
+      const errors: unknown[] = [];
+      const state = installRuntimeMocks([
+        (agent, input) => ({
+          async *[Symbol.asyncIterator]() {
+            await Promise.resolve();
+            yield { type: 'text-delta', text: 'partial' };
+            state.sessionUsageTotals.set(getTestSession(agent), {
+              inputTokens: 7,
+              outputTokens: 2,
+              cacheReadTokens: 1,
+              cacheWriteTokens: 0,
+              costUsd: 0.01,
+            });
+            callerAbort.abort(callerReason);
+            expect(input.abortSignal?.reason).toBe(callerReason);
+            throw new Error('harness abort failed');
+          },
+        }),
+      ]);
+      const runtime = await loadRuntime();
+
+      const failure = await runtime
+        .run(
+          createRuntimeInput(z.object({ ok: z.boolean() }), {
+            agentOptions: { events: { onError: error => errors.push(error) } },
+            config: { maxRepairs: 0 },
+            runOptions: { signal: callerAbort.signal },
+          }),
+        )
+        .catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(TurnError);
+      expect(failure).not.toBe(callerReason);
+      expect((failure as Error).cause).toBe(callerReason);
+      expect((failure as InstanceType<typeof TurnError>).usage).toEqual({
+        inputTokens: 7,
+        outputTokens: 2,
+        cacheReadTokens: 1,
+        cacheWriteTokens: 0,
+        totalTokens: 10,
+        costUsd: 0.01,
+        costMeasured: true,
+      });
+      expect(errors).toEqual([failure]);
+      // The caller's own error is never mutated.
+      expect(callerReason.usage).toBe(withUsage ? staleUsage : undefined);
+      expect(Object.hasOwn(callerReason, 'usage')).toBe(withUsage);
+    },
+  );
+
   it('returns the submission when caller cancellation happens afterward', async () => {
     const callerAbort = new AbortController();
     const callerError = new Error('late caller cancellation');
