@@ -10,6 +10,20 @@ type PiModel = Parameters<PiStreamSimple>[0];
 type PiEventStream = ReturnType<PiStreamSimple>;
 type PiStreamEvent = PiEventStream extends AsyncIterable<infer E> ? E : never;
 type PiAssistantMessage = Awaited<ReturnType<PiEventStream['result']>>;
+type PiUsage = PiAssistantMessage['usage'];
+
+/*
+ * `classify` and `generateImages` resolve with a result that carries the
+ * outcome; Pi turns thrown errors into error results instead of rejecting.
+ */
+type PiResultMethod = 'classify' | 'generateImages';
+type PiRequestResult = Awaited<ReturnType<ModelRuntime[PiResultMethod]>>;
+type PiRequestModel = Pick<PiModel, 'api' | 'provider' | 'id'>;
+type PiResultRequest = (
+  model: PiRequestModel,
+  context: unknown,
+  options?: { signal?: AbortSignal },
+) => Promise<PiRequestResult>;
 
 /** How a gated provider request ended. */
 export type PiProviderRequestOutcome = 'completed' | 'failed' | 'cancelled';
@@ -95,8 +109,10 @@ const PI_VIRTUAL_MODEL_API = 'pi-virtual';
  * runtime's `streamSimple` and `stream` (and with them `completeSimple` and
  * `complete`, which call them), so the agent's own stream function keeps its
  * identity: Pi decides how compaction and summary requests authenticate by
- * that identity (pi #11520). `getGate` is read per request, so a parked
- * session can be handed a new run's gate.
+ * that identity (pi #11520). `classify` and `generateImages`, which
+ * extensions reach through `ctx.modelRegistry`, are wrapped the same way.
+ * `getGate` is read per request, so a parked session can be handed a new
+ * run's gate.
  *
  * The runtime must belong to one session; a shared runtime would gate other
  * sessions with this session's gate.
@@ -107,29 +123,122 @@ export function installProviderRequestGate(
   getObserver: () =>
     ((event: PiProviderRequestEvent) => void) | undefined = () => undefined,
 ): void {
-  for (const method of ['streamSimple', 'stream'] as const) {
-    const inner = (runtime[method] as PiStreamSimple | undefined)?.bind(
-      runtime,
-    );
+  const bound = <Fn extends (...args: never[]) => unknown>(
+    method: keyof ModelRuntime,
+  ): Fn => {
+    const inner = (runtime[method] as Fn | undefined)?.bind(runtime);
     if (typeof inner !== 'function') {
       throw new Error(
         `Pi model runtime has no ${method} method; the concurrency limit cannot be installed.`,
       );
     }
-    const gated: PiStreamSimple = (model, context, options) => {
-      const gate = getGate();
-      const observer = getObserver();
-      if ((!gate && !observer) || model.api === PI_VIRTUAL_MODEL_API) {
-        return inner(model, context, options);
-      }
-      return gatedRequest(gate, inner, model, context, options, observer);
-    };
+    return inner as Fn;
+  };
+  const install = (method: keyof ModelRuntime, value: unknown) => {
     Object.defineProperty(runtime, method, {
-      value: gated,
+      value,
       configurable: true,
       writable: true,
     });
+  };
+  const passThrough = (model: PiRequestModel) =>
+    (!getGate() && !getObserver()) || model.api === PI_VIRTUAL_MODEL_API;
+
+  for (const method of ['streamSimple', 'stream'] as const) {
+    const inner = bound<PiStreamSimple>(method);
+    const gated: PiStreamSimple = (model, context, options) =>
+      passThrough(model)
+        ? inner(model, context, options)
+        : gatedRequest(
+            getGate(),
+            inner,
+            model,
+            context,
+            options,
+            getObserver(),
+          );
+    install(method, gated);
   }
+  for (const method of ['classify', 'generateImages'] as const) {
+    const inner = bound<PiResultRequest>(method);
+    const gated: PiResultRequest = (model, context, options) =>
+      passThrough(model)
+        ? inner(model, context, options)
+        : gatedResultRequest(
+            getGate(),
+            inner,
+            method,
+            model,
+            context,
+            options,
+            getObserver(),
+          );
+    install(method, gated);
+  }
+}
+
+interface AdmittedRequest {
+  /** Caller signal joined with permit revocation. */
+  signal: AbortSignal | undefined;
+  /** Release the permit, then observe. Awaited before the result is handed on. */
+  settle(outcome: PiProviderRequestOutcome, usage?: PiUsage): Promise<void>;
+  close(): void;
+}
+
+/**
+ * Admit one request. Rejects with the gate's error when admission is
+ * denied; the caller decides how to report that in its own result shape.
+ */
+async function admitRequest(
+  gate: PiProviderRequestGate | undefined,
+  model: PiRequestModel,
+  callerSignal: AbortSignal | undefined,
+  observer: ((event: PiProviderRequestEvent) => void) | undefined,
+): Promise<AdmittedRequest> {
+  const permit = await gate?.admit({
+    model: { provider: model.provider, id: model.id },
+    signal: callerSignal,
+  });
+  const signal = permit
+    ? callerSignal
+      ? AbortSignal.any([callerSignal, permit.signal])
+      : permit.signal
+    : callerSignal;
+  const startedAt = performance.now();
+  const requestId = randomUUID();
+  // Cancellation must free capacity even if the provider never settles.
+  const onCallerAbort = () => {
+    void permit?.release('cancelled');
+  };
+  callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+  return {
+    signal,
+    async settle(outcome, usage) {
+      await permit?.release(outcome);
+      emitObservation(observer, {
+        requestId,
+        model: { provider: model.provider, id: model.id },
+        outcome,
+        durationMs: Math.max(0, performance.now() - startedAt),
+        ...(usage ? { usage: { ...usage, cost: { ...usage.cost } } } : {}),
+      });
+    },
+    close() {
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    },
+  };
+}
+
+/**
+ * A denied request is never sent. The fixed message keeps Pi's auto-retry
+ * from treating the denial as transient; a caller abort stays an abort.
+ */
+function denialError(error: unknown, callerSignal: AbortSignal | undefined) {
+  const aborted = callerSignal?.aborted === true;
+  return {
+    error: aborted ? error : new PiProviderRequestDeniedError({ cause: error }),
+    aborted,
+  };
 }
 
 /**
@@ -159,49 +268,16 @@ function gatedRequest(
   };
 
   void (async () => {
-    let permit: PiProviderRequestPermit | undefined;
+    let request: AdmittedRequest;
     try {
-      permit = await gate?.admit({
-        model: { provider: model.provider, id: model.id },
-        signal: callerSignal,
-      });
+      request = await admitRequest(gate, model, callerSignal, observer);
     } catch (error) {
-      const aborted = callerSignal?.aborted === true;
-      // A denied request is never sent. The fixed message keeps Pi's
-      // auto-retry from treating the denial as transient.
-      fail(
-        aborted ? error : new PiProviderRequestDeniedError({ cause: error }),
-        aborted,
-      );
+      const denial = denialError(error, callerSignal);
+      fail(denial.error, denial.aborted);
       return;
     }
 
-    const signal = permit
-      ? callerSignal
-        ? AbortSignal.any([callerSignal, permit.signal])
-        : permit.signal
-      : callerSignal;
-    const startedAt = performance.now();
-    const requestId = randomUUID();
-    const observe = (
-      outcome: PiProviderRequestOutcome,
-      message?: PiAssistantMessage,
-    ) => {
-      emitObservation(observer, {
-        requestId,
-        model: { provider: model.provider, id: model.id },
-        outcome,
-        durationMs: Math.max(0, performance.now() - startedAt),
-        ...(message
-          ? { usage: { ...message.usage, cost: { ...message.usage.cost } } }
-          : {}),
-      });
-    };
-    // Cancellation must free capacity even if the provider never settles.
-    const onCallerAbort = () => {
-      void permit?.release('cancelled');
-    };
-    callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+    const { signal } = request;
     try {
       const source = inner(model, context, { ...options, signal });
       for await (const event of source) {
@@ -212,9 +288,8 @@ function gatedRequest(
               : event.reason === 'aborted'
                 ? 'cancelled'
                 : 'failed';
-          await permit?.release(outcome);
           const message = event.type === 'done' ? event.message : event.error;
-          observe(outcome, message);
+          await request.settle(outcome, message.usage);
           forward.finish(event, message);
           return;
         }
@@ -228,19 +303,77 @@ function gatedRequest(
           : message.stopReason === 'error'
             ? 'failed'
             : 'completed';
-      await permit?.release(outcome);
-      observe(outcome, message);
+      await request.settle(outcome, message.usage);
       forward.finish(undefined, message);
     } catch (error) {
       const aborted = signal?.aborted === true;
-      await permit?.release(aborted ? 'cancelled' : 'failed');
-      observe(aborted ? 'cancelled' : 'failed');
+      await request.settle(aborted ? 'cancelled' : 'failed');
       fail(error, aborted);
     } finally {
-      callerSignal?.removeEventListener('abort', onCallerAbort);
+      request.close();
     }
   })();
   return forward as unknown as PiEventStream;
+}
+
+/**
+ * Gate a `classify`/`generateImages` call. Keeps Pi's non-rejecting
+ * contract: a denied or thrown call resolves with an error result.
+ */
+async function gatedResultRequest(
+  gate: PiProviderRequestGate | undefined,
+  inner: PiResultRequest,
+  method: PiResultMethod,
+  model: PiRequestModel,
+  context: unknown,
+  options: { signal?: AbortSignal } | undefined,
+  observer: ((event: PiProviderRequestEvent) => void) | undefined,
+): Promise<PiRequestResult> {
+  const callerSignal = options?.signal;
+  let request: AdmittedRequest;
+  try {
+    request = await admitRequest(gate, model, callerSignal, observer);
+  } catch (error) {
+    const denial = denialError(error, callerSignal);
+    return failureResult(method, model, denial.error, denial.aborted);
+  }
+
+  const { signal } = request;
+  try {
+    const result = await inner(model, context, { ...options, signal });
+    const outcome =
+      result.stopReason === 'aborted'
+        ? 'cancelled'
+        : result.stopReason === 'error'
+          ? 'failed'
+          : 'completed';
+    await request.settle(outcome, result.usage);
+    return result;
+  } catch (error) {
+    const aborted = signal?.aborted === true;
+    await request.settle(aborted ? 'cancelled' : 'failed');
+    return failureResult(method, model, error, aborted);
+  } finally {
+    request.close();
+  }
+}
+
+/** Pi's `classifierErrorResult`/`imageErrorResult` shape. */
+function failureResult(
+  method: PiResultMethod,
+  model: PiRequestModel,
+  error: unknown,
+  aborted: boolean,
+): PiRequestResult {
+  return {
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    ...(method === 'classify' ? { answers: {} } : { output: [] }),
+    stopReason: aborted ? 'aborted' : 'error',
+    errorMessage: error instanceof Error ? error.message : String(error),
+    timestamp: Date.now(),
+  } as PiRequestResult;
 }
 
 function failureMessage(

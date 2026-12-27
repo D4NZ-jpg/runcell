@@ -25,24 +25,27 @@ process-global VFS collision risk for concurrent isolated sandboxes.
 ## Pi upgrade review
 
 Concurrency limits and request observations depend on Pi internals. `pi-provider-gate.ts` wraps the
-`streamSimple` and `stream` methods of each session's `ModelRuntime`. A Pi
-release can add a request path that skips these methods. Such requests are
-not limited, and no test fails. Do this review for every
-`@earendil-works/pi-coding-agent` upgrade, including Dependabot PRs:
+`streamSimple`, `stream`, `classify` and `generateImages` methods of each
+session's `ModelRuntime`; the last two are the `ctx.modelRegistry` calls
+available to extensions. A Pi release can add a request path that skips these
+methods. Such requests are not limited, and no test fails. Do this review for
+every `@earendil-works/pi-coding-agent` upgrade, including Dependabot PRs:
 
 1. List the request call sites in the old and the new version, and compare
    them:
 
    ```sh
-   grep -rnoE "\.streamSimple\(|\.completeSimple\(|\bstreamSimple\(|\bcompleteSimple\(|streamFunction|streamFn\b|\.stream\(|\.complete\(" \
+   grep -rnoE "\.streamSimple\(|\.completeSimple\(|\bstreamSimple\(|\bcompleteSimple\(|streamFunction|streamFn\b|\.stream\(|\.complete\(|\.classify\(|\.generateImages\(" \
      node_modules/@earendil-works/pi-coding-agent/dist \
      node_modules/@earendil-works/pi-agent-core/dist --include=*.js \
      | grep -v /bundle/ | sed -E 's/:[0-9]+:/:/' | sort | uniq -c
    ```
 
 2. Make sure that every new call site sends its request through the
-   session's `ModelRuntime`. A direct provider call or a new HTTP client
-   skips the gate.
+   session's `ModelRuntime`, and that `ModelRuntime` gained no new
+   provider-calling method (for example a deferred-response fetch) that
+   extensions can reach. A direct provider call or a new HTTP client skips
+   the gate.
 3. Make sure that `createAgentSession` still passes its `modelRuntime` to
    the agent's stream function, and that the cache warmer still uses it.
 4. Make sure that the virtual-model `api` id is still `"pi-virtual"`
@@ -59,6 +62,8 @@ not limited, and no test fails. Do this review for every
    PostgreSQL tests (`RUNCELL_PG_TEST_URL`).
 
 Last review: Pi 1.11.0. The request call sites did not change since 1.6.0.
+`ModelRegistry` exposes `classify` and `generateImages` to extensions; the
+runtime's deferred-response methods are not exposed.
 Since 1.6.1, `after_provider_response` also fires for error responses and
 retries of more providers. Pi 1.8.0 changed the default folder of
 `SessionManager.open`, which does not apply because the adapter passes it.
