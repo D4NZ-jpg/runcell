@@ -83,8 +83,9 @@ then loses access to the row.
 
 With `ensureTable: true`, processes that start together create the table one
 at a time under the advisory lock
-`pg_advisory_xact_lock(hashtext('runcell-credentials-schema:<table>'))`. With
-`ensureTable: false`, run the migration yourself:
+`pg_advisory_xact_lock(hashtext('runcell-credentials-schema:<schema>.<table>'))`,
+where an unqualified name takes `current_schema()`. With `ensureTable: false`,
+run the migration yourself:
 
 ```ts
 import { postgresCredentialStoreSql } from '@runcell/postgres-credentials';

@@ -186,9 +186,8 @@ export function createPostgresCredentialStore(
         // them and ends at commit, so it also works behind transaction-mode
         // poolers.
         await client.query('BEGIN');
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
-          `runcell-credentials-schema:${table}`,
-        ]);
+        const [name, schema = null] = table.split('.').reverse();
+        await client.query(SCHEMA_LOCK_SQL, [schema, name]);
         await client.query(postgresCredentialStoreSql(table));
         await client.query('COMMIT');
       } catch (err) {
@@ -423,6 +422,16 @@ export function createPostgresCredentialStore(
     },
   };
 }
+
+/**
+ * Takes the lock under which this table is created, keyed by the schema
+ * and name of the relation rather than by the spelling of the option, so
+ * `t` and `public.t` lock the same key. `@runcell/accounts` takes the same
+ * lock before it creates the table.
+ */
+const SCHEMA_LOCK_SQL = `SELECT pg_advisory_xact_lock(hashtext(
+  'runcell-credentials-schema:' || coalesce($1::text, current_schema()) || '.' || $2
+))`;
 
 /** Waits before each attempt to save a rotated blob again. */
 const SAVE_RETRY_DELAYS_MS = [0, 250, 1000];
