@@ -31,6 +31,15 @@ async function createHostRoot(): Promise<string> {
   return rootDir;
 }
 
+async function createHostSession(rootDir: string, sessionId = 'test-session') {
+  const provider = createSandboxProvider({
+    type: 'host',
+    rootDir,
+    isolation: 'external',
+  });
+  return provider.createSession({ sessionId });
+}
+
 // On Linux a signal still reaches an exited process until its parent reaps
 // it, so the state is read from /proc where that exists.
 function processIsGone(pid: number, procDir = '/proc'): boolean {
@@ -639,6 +648,29 @@ describe('host sandbox provider', () => {
     const closed = await session.spawn({ command: 'cat' });
     expect('stdin' in closed).toBe(false);
     await expect(closed.wait()).resolves.toEqual({ exitCode: 0 });
+  });
+
+  it('accepts names that start with dots and rejects parent traversal', async () => {
+    const rootDir = await createHostRoot();
+    const session = await createHostSession(rootDir);
+
+    await session.writeTextFile({
+      path: '/workspace/..data/config.json',
+      content: '{}',
+    });
+    await session.writeTextFile({ path: '/workspace/...notes', content: 'n' });
+
+    await expect(
+      readFile(path.join(rootDir, '..data', 'config.json'), 'utf-8'),
+    ).resolves.toBe('{}');
+    await expect(
+      session.readTextFile({ path: '/workspace/...notes' }),
+    ).resolves.toBe('n');
+    for (const escaping of ['/workspace/..', '/workspace/../x', '../x']) {
+      await expect(session.stat({ path: escaping })).rejects.toThrow(
+        'escapes rootDir',
+      );
+    }
   });
 });
 
