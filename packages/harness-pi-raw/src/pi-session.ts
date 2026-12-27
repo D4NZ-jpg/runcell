@@ -1038,6 +1038,26 @@ export async function createPiSession(
     });
   }
 
+  /*
+   * Releases what this process holds for the session: the Pi session and its
+   * subscription, the VFS mount and the host mirror lease. Runs once, so a
+   * destroy that arrives while stop still waits on the sandbox releases them
+   * and stop's late completion does not release them again.
+   */
+  let localTeardown: Promise<void> | undefined;
+  function releaseLocalResources(): Promise<void> {
+    localTeardown ??= (async () => {
+      unsubscribe?.();
+      unsubscribe = undefined;
+      await emitPiSessionShutdown(piSession, 'quit');
+      piSession?.dispose();
+      piSession = undefined;
+      workspaceVfs.unmount();
+      await releaseHostRoot();
+    })();
+    return localTeardown;
+  }
+
   function createPromptControl(input: {
     done: Promise<void>;
     abortSignal?: AbortSignal;
@@ -1568,13 +1588,7 @@ export async function createPiSession(
       }
     }
 
-    unsubscribe?.();
-    unsubscribe = undefined;
-    await emitPiSessionShutdown(piSession, 'quit');
-    piSession?.dispose();
-    piSession = undefined;
-    workspaceVfs.unmount();
-    await releaseHostRoot();
+    await releaseLocalResources();
 
     return {
       type: 'resume-session',
@@ -1667,18 +1681,15 @@ export async function createPiSession(
     },
 
     doDestroy: async () => {
-      if (stopped) return;
-      stopped = true;
-      parkedPiSessions.delete(parkKey(input.sessionId, sessionFileName));
-      settlePendingToolResults('Pi session stopped');
-      settlePendingToolApprovals('Pi session stopped');
-      unsubscribe?.();
-      unsubscribe = undefined;
-      await emitPiSessionShutdown(piSession, 'quit');
-      piSession?.dispose();
-      piSession = undefined;
-      workspaceVfs.unmount();
-      await releaseHostRoot();
+      if (!stopped) {
+        stopped = true;
+        parkedPiSessions.delete(parkKey(input.sessionId, sessionFileName));
+        settlePendingToolResults('Pi session stopped');
+        settlePendingToolApprovals('Pi session stopped');
+      }
+      // Stop sets `stopped` before it persists the journal; a sandbox write
+      // that never resolves must not keep the host resources until exit.
+      await releaseLocalResources();
     },
 
     doStop,
@@ -1761,13 +1772,7 @@ export async function createPiSession(
       parkedPiSessions.delete(parkKey(input.sessionId, sessionFileName));
       settlePendingToolResults('Pi session suspended');
       settlePendingToolApprovals('Pi session suspended');
-      unsubscribe?.();
-      unsubscribe = undefined;
-      await emitPiSessionShutdown(piSession, 'quit');
-      piSession?.dispose();
-      piSession = undefined;
-      workspaceVfs.unmount();
-      await releaseHostRoot();
+      await releaseLocalResources();
 
       return {
         type: 'continue-turn',
