@@ -65,9 +65,9 @@ and `'websocket'` hide the status, quota headers and `Retry-After` of Codex
 responses from the pool.
 
 `httpIdleTimeoutMs` is the number of milliseconds a provider HTTP request may
-stay idle before Pi aborts it, a positive integer. When unset, Pi's own idle
-timeout applies. Invalid values of either option make `createAgent()` throw
-`InvalidOptionError`.
+stay idle before Pi aborts it, an integer from 1 to 2147483647 (the longest
+delay a Node timer accepts). When unset, Pi's own idle timeout applies. Invalid
+values of either option make `createAgent()` throw `InvalidOptionError`.
 
 `runcell` exports `PiThinkingLevel` and `PiTransport`. See
 [Pi options](./pi-extensions.md) for examples and extension semantics.

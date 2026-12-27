@@ -154,7 +154,7 @@ export interface PiOptions {
   transport?: PiTransport;
   /**
    * Milliseconds a provider HTTP request may stay idle before Pi aborts it.
-   * A positive integer. Defaults to Pi's own idle timeout.
+   * An integer from 1 to 2147483647. Defaults to Pi's own idle timeout.
    */
   httpIdleTimeoutMs?: number;
 }

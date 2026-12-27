@@ -184,13 +184,15 @@ describe('resolveAgentConfig', () => {
     }
   });
 
-  it('accepts a positive integer pi HTTP idle timeout and rejects the rest', () => {
-    expect(
-      resolveAgentConfig(
-        { model: 'm', pi: { httpIdleTimeoutMs: 120_000 } },
-        { nodeEnv: 'development' },
-      ).httpIdleTimeoutMs,
-    ).toBe(120_000);
+  it('accepts a pi HTTP idle timeout within the timer range and rejects the rest', () => {
+    for (const timeout of [1, 120_000, 2_147_483_647]) {
+      expect(
+        resolveAgentConfig(
+          { model: 'm', pi: { httpIdleTimeoutMs: timeout } },
+          { nodeEnv: 'development' },
+        ).httpIdleTimeoutMs,
+      ).toBe(timeout);
+    }
 
     expect(
       resolveAgentConfig({ model: 'm' }, { nodeEnv: 'development' })
@@ -201,6 +203,8 @@ describe('resolveAgentConfig', () => {
       0,
       -1,
       1.5,
+      2_147_483_648,
+      Number.MAX_SAFE_INTEGER,
       Number.NaN,
       Number.POSITIVE_INFINITY,
       '1000',
