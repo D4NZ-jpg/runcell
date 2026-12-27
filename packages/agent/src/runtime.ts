@@ -80,7 +80,7 @@ import {
   getSandboxInternals,
 } from './sandbox-handle.js';
 import {
-  appendThreadMessage,
+  appendThreadMessages,
   getThreadInternals,
   renderThreadContext,
   type ThreadContinuation,
@@ -1181,8 +1181,10 @@ function recordThreadTurn(
   if (!threadInternals) {
     return;
   }
-  appendThreadMessage(threadInternals, { role: 'user', content: prompt });
-  appendThreadMessage(threadInternals, { role: 'agent', content: text, data });
+  appendThreadMessages(threadInternals, [
+    { role: 'user', content: prompt },
+    { role: 'agent', content: text, data },
+  ]);
 }
 
 function createTools({

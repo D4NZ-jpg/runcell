@@ -9,7 +9,10 @@ export interface ThreadMessage {
   role: 'user' | 'agent';
   /** The prompt text, or the agent's free-form response text. */
   content: string;
-  /** The validated structured result, on `agent` turns. */
+  /**
+   * The validated structured result, on `agent` turns. Must be
+   * structured-cloneable: a thread deep-copies every turn it records.
+   */
   data?: unknown;
   /** ISO timestamp for when the turn was recorded. */
   createdAt: string;
@@ -123,19 +126,31 @@ export function getThreadInternals(
     : undefined;
 }
 
-/** Append a turn to a thread's internal state. Internal. */
-export function appendThreadMessage(
+/**
+ * Append turns to a thread's internal state, all or none: a payload that
+ * cannot be copied is rejected before the thread changes. Internal.
+ */
+export function appendThreadMessages(
   internals: ThreadInternalState,
-  message: Omit<ThreadMessage, 'createdAt'> & { createdAt?: string },
+  messages: readonly (Omit<ThreadMessage, 'createdAt'> & {
+    createdAt?: string;
+  })[],
 ): void {
   // Deep-copied so callers mutating the recorded payload (e.g. result.data)
   // afterwards cannot rewrite conversation history.
-  internals.messages.push(
-    structuredClone({
-      ...message,
-      createdAt: message.createdAt ?? new Date().toISOString(),
-    }),
-  );
+  const recorded = messages.map(message => {
+    const createdAt = message.createdAt ?? new Date().toISOString();
+    try {
+      return structuredClone({ ...message, createdAt });
+    } catch (error) {
+      throw new Error(
+        `Thread messages must be structured-cloneable, but the ${message.role} ` +
+          `turn is not: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
+  });
+  internals.messages.push(...recorded);
 }
 
 /**
