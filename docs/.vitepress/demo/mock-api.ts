@@ -1,5 +1,6 @@
 import type {
   Account,
+  AccountQuotaWindow,
   AccountsAction,
   AccountsSnapshot,
   LoginFailure,
@@ -15,23 +16,56 @@ const base: Omit<Account, 'id' | 'name'> = {
   status: 'ready',
   plan: 'pro',
   quota: null,
+  quotas: [],
   statusSince: null,
   statusUntil: null,
   disabledReason: null,
   lastCheckedAt: null,
 };
 
-/** A weekly quota with `left` percent that resets in `hours`. */
-export const quota = (left: number, hours: number) => ({
+/** A window of `hoursLong` with `left` percent that resets in `hours`. */
+const window = (
+  hoursLong: number,
+  left: number,
+  hours: number,
+): AccountQuotaWindow => ({
+  windowSeconds: hoursLong * 3600,
   usedPercent: 100 - left,
-  startsAt: inHours(hours - 168),
+  startsAt: inHours(hours - hoursLong),
   resetsAt: inHours(hours),
+  isBlocking: left === 0,
+});
+
+/** A weekly quota with `left` percent that resets in `hours`. */
+export const quota = (left: number, hours: number) => window(168, left, hours);
+
+/** The short quota of Codex with `left` percent that resets in `hours`. */
+export const shortQuota = (left: number, hours: number) =>
+  window(5, left, hours);
+
+/** Both windows of Codex. `quota` is the one that blocks, else the weekly. */
+const quotas = (
+  short: AccountQuotaWindow,
+  weekly: AccountQuotaWindow,
+): Pick<Account, 'quota' | 'quotas'> => ({
+  quota: short.isBlocking ? short : weekly,
+  quotas: [short, weekly],
 });
 
 export function sampleAccounts(): Account[] {
   return [
-    { ...base, id: '1', name: 'prod-1', quota: quota(22, 67) },
-    { ...base, id: '2', name: 'prod-2', quota: quota(69, 119) },
+    {
+      ...base,
+      id: '1',
+      name: 'prod-1',
+      ...quotas(shortQuota(78, 3), quota(22, 67)),
+    },
+    {
+      ...base,
+      id: '2',
+      name: 'prod-2',
+      ...quotas(shortQuota(100, 4), quota(69, 119)),
+    },
     {
       ...base,
       id: '3',
@@ -39,15 +73,15 @@ export function sampleAccounts(): Account[] {
       plan: 'team',
       status: 'paused',
       statusUntil: inHours(0.03),
-      quota: quota(54, 64),
+      ...quotas(shortQuota(35, 1), quota(54, 64)),
     },
     {
       ...base,
       id: '4',
       name: 'prod-4',
       status: 'exhausted',
-      statusUntil: inHours(45),
-      quota: quota(0, 45),
+      statusUntil: inHours(2),
+      ...quotas(shortQuota(0, 2), quota(41, 45)),
     },
     {
       ...base,
@@ -106,7 +140,7 @@ export class MockApi {
           status: 'ready',
           statusSince: null,
           disabledReason: null,
-          quota: quota(81, 130),
+          ...quotas(shortQuota(100, 5), quota(81, 130)),
         });
       case 'start_login':
         this.#target = action.target;
@@ -132,7 +166,7 @@ export class MockApi {
     const connected = {
       status: 'ready',
       statusSince: null,
-      quota: quota(100, 168),
+      ...quotas(shortQuota(100, 5), quota(100, 168)),
     } as const;
     if (accountId !== undefined) {
       return {

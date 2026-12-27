@@ -364,7 +364,12 @@
   margin-block-start: 0.875rem;
 }
 
-/* Quota left, and a mark where even use would be */
+/* Quota left, and a mark where even use would be. One meter per window. */
+
+.rc-quotas {
+  display: grid;
+  gap: 0.625rem;
+}
 
 .rc-quota {
   display: grid;
@@ -376,11 +381,11 @@
 .rc-quota > div:last-child {
   display: flex;
   flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 0 1rem;
+  gap: 0 0.5rem;
 }
 
 .rc-quota strong {
+  margin-inline-end: auto;
   font-weight: 600;
 }
 
@@ -390,6 +395,10 @@
 
 .rc-quota > div:last-child > :not(strong) {
   color: var(--rc-muted);
+}
+
+.rc-quota[data-blocking] > div:last-child > :last-child {
+  color: var(--rc-warn);
 }
 
 .rc-bar {

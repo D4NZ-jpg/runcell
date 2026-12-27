@@ -9,7 +9,13 @@ import { DisableAccountDialog } from '../../../packages/accounts/components/Disa
 import { QuotaMeter } from '../../../packages/accounts/components/QuotaMeter';
 import componentStyles from '../../../packages/accounts/components/accounts.css?inline';
 import demoStyles from './demos.css?inline';
-import { MockApi, quota, sampleAccounts, type Outcome } from './mock-api';
+import {
+  MockApi,
+  quota,
+  sampleAccounts,
+  shortQuota,
+  type Outcome,
+} from './mock-api';
 
 /*
  * The components run unchanged, so they call `fetch`. Requests to the
@@ -248,8 +254,8 @@ function QuotaDemo() {
     <div className="demo-stack">
       <QuotaMeter quota={quota(69, 119)} />
       <QuotaMeter quota={quota(54, 64)} note="Resumes in 2 minutes" />
-      <QuotaMeter quota={quota(22, 67)} />
-      <QuotaMeter quota={quota(0, 45)} />
+      <QuotaMeter quota={quota(22, 67)} name="Weekly" />
+      <QuotaMeter quota={shortQuota(0, 2)} name="5 hours" isBlocking />
     </div>
   );
 }

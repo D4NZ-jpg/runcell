@@ -3,7 +3,7 @@
 import type { Account, AccountStatus } from '@runcell/accounts/react';
 import { AccountStatusBadge } from './AccountStatusBadge';
 import { AccountSwitch } from './AccountSwitch';
-import { formatDate, formatIn } from './format';
+import { formatDate, formatIn, formatWindow } from './format';
 import { QuotaMeter } from './QuotaMeter';
 
 export interface AccountRowProps {
@@ -63,7 +63,7 @@ const NEXT_STEPS: Partial<Record<AccountStatus, string>> = {
 };
 
 function AccountDetail({ account }: { account: Account }) {
-  const { disabledReason, quota, status, statusSince, statusUntil } = account;
+  const { disabledReason, quotas, status, statusSince, statusUntil } = account;
   if (statusSince) {
     return (
       <div className="rc-detail">
@@ -72,12 +72,30 @@ function AccountDetail({ account }: { account: Account }) {
       </div>
     );
   }
-  if (!quota) return <div className="rc-detail">No quota data yet</div>;
+  if (quotas.length === 0) {
+    return <div className="rc-detail">No quota data yet</div>;
+  }
   const isPaused = status === 'paused' && statusUntil !== null;
   return (
-    <QuotaMeter
-      quota={quota}
-      note={isPaused ? `Resumes ${formatIn(statusUntil)}` : undefined}
-    />
+    <div className="rc-quotas">
+      {quotas.map((window, index) => (
+        <QuotaMeter
+          key={index}
+          quota={window}
+          name={
+            window.windowSeconds === null
+              ? undefined
+              : formatWindow(window.windowSeconds)
+          }
+          isBlocking={window.isBlocking}
+          // A pause is short, so it goes with the shortest window.
+          note={
+            isPaused && index === 0
+              ? `Resumes ${formatIn(statusUntil)}`
+              : undefined
+          }
+        />
+      ))}
+    </div>
   );
 }
