@@ -233,11 +233,7 @@ describe('createPiRemoteOps.listDirectory', () => {
 describe('createPiRemoteOps.grepFiles', () => {
   it('builds the grep command with the requested flags', async () => {
     const env = makeOps({
-      run: command => ({
-        stdout: command.includes('find ')
-          ? `${sandboxWorkDir}/foo.ts\0`
-          : 'foo.ts:1:hit\n',
-      }),
+      run: () => ({ stdout: 'foo.ts:1:hit\n' }),
     });
     const out = await env.ops.grepFiles('TODO', {
       ignoreCase: true,
@@ -249,29 +245,99 @@ describe('createPiRemoteOps.grepFiles', () => {
     expect(out).toContain('foo.ts:1:hit');
     const cmd = env.runCalls.at(-1)?.command ?? '';
     expect(cmd).toContain('grep');
-    expect(cmd).toContain('-R');
+    expect(cmd).toContain('-r');
     expect(cmd).toContain('-i');
     expect(cmd).toContain('-F');
     expect(cmd).toContain('-C');
     expect(cmd).toContain('-e');
-    expect(cmd).toContain('./foo.ts');
-    expect(cmd).not.toContain('--include');
-    expect(cmd).not.toContain('head');
+    expect(cmd).toContain('--include=*.ts');
+    expect(cmd).not.toContain('find ');
+    expect(cmd).toContain('head -n 50');
+    expect(cmd).toContain("'-m' '50'");
   });
 
-  it('preserves diagnostics even when grep exits with the no-match status', async () => {
+  it('reports grep failures when there are no matches', async () => {
     const env = makeOps({
-      run: () => ({ exitCode: 1, stderr: 'grep: invalid pattern\n' }),
+      run: () => ({ exitCode: 2, stderr: 'grep: invalid pattern\n' }),
     });
     await expect(env.ops.grepFiles('[', { limit: 1 })).rejects.toThrow(
       'grep: invalid pattern',
     );
   });
 
+  it.each([0, 1, 2])(
+    'preserves matches with diagnostics and status %s',
+    async exitCode => {
+      const env = makeOps({
+        run: () => ({
+          exitCode,
+          stdout: 'a.ts:1:hit\n',
+          stderr: 'grep: warning: stray backslash\n',
+        }),
+      });
+      expect(await env.ops.grepFiles('hit', {})).toBe('a.ts:1:hit');
+    },
+  );
+
+  it.each([0, 1])(
+    'treats a warning with no matches and status %s as a clean miss',
+    async exitCode => {
+      const env = makeOps({
+        run: () => ({ exitCode, stderr: 'grep: warning: stray backslash\n' }),
+      });
+      expect(await env.ops.grepFiles('hit', {})).toBe('No matches found');
+    },
+  );
+
+  it('preserves the grep status through the output limit', async () => {
+    const env = makeOps({
+      run: () => ({
+        exitCode: 0,
+        stderr: 'grep: invalid pattern\n\n__PI_GREP_EXIT__2\n',
+      }),
+    });
+    await expect(env.ops.grepFiles('[', { limit: 1 })).rejects.toThrow(
+      'invalid pattern',
+    );
+  });
+
+  it('rejects slash globs before running a command', async () => {
+    const env = makeOps({});
+    await expect(
+      env.ops.grepFiles('hit', { glob: 'src/**/*.ts' }),
+    ).rejects.toThrow(/path.*basename/i);
+    expect(env.runCalls).toEqual([]);
+  });
+
   it('returns "No matches found" on empty output', async () => {
     const env = makeOps({ run: () => ({ stdout: '', exitCode: 1 }) });
     const out = await env.ops.grepFiles('x', {});
     expect(out).toBe('No matches found');
+  });
+});
+
+describe('createPiRemoteOps.findFiles', () => {
+  it('preserves readable results from a partially failed find', async () => {
+    const env = makeOps({
+      run: () => ({
+        exitCode: 1,
+        stdout: `${sandboxWorkDir}/a.ts\n`,
+        stderr: 'find: private: Permission denied\n',
+      }),
+    });
+    expect(await env.ops.findFiles('*.ts')).toEqual(['a.ts']);
+  });
+
+  it('reports find failures without readable results', async () => {
+    const env = makeOps({
+      run: () => ({
+        exitCode: 1,
+        stderr: 'find: private: Permission denied\n',
+      }),
+    });
+    await expect(env.ops.findFiles('*.ts')).rejects.toThrow(
+      'Permission denied',
+    );
   });
 });
 

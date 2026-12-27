@@ -182,7 +182,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       throw new Error(`Path not found: ${inputPath}`);
     }
 
-    if (result.exitCode !== 0) {
+    if (result.exitCode !== 0 && !result.stdout) {
       throw new Error(`File search failed: ${result.stderr || result.stdout}`);
     }
 
@@ -225,65 +225,48 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
         : relativeTarget.startsWith('-')
           ? `./${relativeTarget}`
           : relativeTarget;
-    let targets = [targetPath];
-    if (input.glob) {
-      const files = await runShell(
-        [
-          `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_GREP_NOT_FOUND__"; exit 2; fi`,
-          `if [ -d ${shellQuote(remotePath)} ]; then find ${shellQuote(remotePath)} -type f -print0; else printf '%s\\0' ${shellQuote(remotePath)}; fi`,
-        ].join('; '),
+    if (input.glob?.includes('/')) {
+      throw new Error(
+        'grep glob must be a basename pattern; use path to select a directory and a basename glob such as *.ts.',
       );
-      if (files.exitCode === 2 && files.stdout === '__PI_GREP_NOT_FOUND__\n') {
-        throw new Error(`Path not found: ${input.path ?? '.'}`);
-      }
-      if (files.exitCode !== 0 || files.stderr) {
-        throw new Error(`File search failed: ${files.stderr || files.stdout}`);
-      }
-      const glob = input.glob;
-      targets = files.stdout
-        .split('\0')
-        .filter(Boolean)
-        .filter(file => {
-          const relative =
-            path.posix.relative(remotePath, file) || path.posix.basename(file);
-          return path.matchesGlob(
-            glob.includes('/') ? relative : path.posix.basename(file),
-            glob,
-          );
-        })
-        .map(file => {
-          const relative = options.paths.toRelativePath(file);
-          return relative.startsWith('../') || path.posix.isAbsolute(relative)
-            ? file
-            : `./${relative}`;
-        });
-      if (targets.length === 0) {
-        return 'No matches found';
-      }
     }
+    const limit = Math.max(1, Math.floor(input.limit ?? 100));
     const flags = [
-      '-R',
+      '-r',
       '-n',
+      '-m',
+      String(limit),
+      ...(input.glob ? [`--include=${input.glob}`] : []),
       ...(input.ignoreCase ? ['-i'] : []),
       input.literal ? '-F' : '-E',
       ...(typeof input.context === 'number' && input.context > 0
         ? ['-C', String(input.context)]
         : []),
     ];
-    const limit = Math.max(1, input.limit ?? 100);
     const result = await runShell(
       [
         `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_GREP_NOT_FOUND__"; exit 2; fi`,
         `cd ${shellQuote(options.paths.sandboxWorkDir)}`,
-        `grep ${flags.map(shellQuote).join(' ')} -e ${shellQuote(pattern)} ${targets.map(shellQuote).join(' ')}`,
+        `{ grep ${flags.map(shellQuote).join(' ')} -e ${shellQuote(pattern)} ${shellQuote(targetPath)}; grep_status=$?; printf '\\n__PI_GREP_EXIT__%s\\n' "$grep_status" >&2; } | head -n ${limit}`,
       ].join('; '),
     );
 
     if (result.exitCode === 2 && result.stdout === '__PI_GREP_NOT_FOUND__\n') {
       throw new Error(`Path not found: ${input.path ?? '.'}`);
     }
-    if ((result.exitCode !== 0 && result.exitCode !== 1) || result.stderr) {
-      throw new Error(`Text search failed: ${result.stderr || result.stdout}`);
+    // The pipeline returns head's status; grep reports its own on stderr.
+    const status = /\n__PI_GREP_EXIT__(\d+)\n$/.exec(result.stderr);
+    const exitCode = status ? Number(status[1]) : result.exitCode;
+    const stderr = status
+      ? result.stderr.slice(0, -status[0].length)
+      : result.stderr;
+    if (
+      !result.stdout &&
+      exitCode !== 0 &&
+      exitCode !== 1 &&
+      exitCode !== 141
+    ) {
+      throw new Error(`Text search failed: ${stderr}`);
     }
 
     return (

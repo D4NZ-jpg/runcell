@@ -70,12 +70,17 @@ const agent = createAgent({
 ### Built-in file tools
 
 The `grep` tool uses extended regular expressions by default; `literal: true`
-searches for fixed text. A `glob` without `/` filters filenames at any depth.
-A glob containing `/`, such as `src/**/*.ts`, matches paths relative to the
-search `path` (the workspace root by default). Glob-filtered searches enumerate
-regular files, without following directory symlinks. Search diagnostics are
-reported as errors, not as empty results. The result limit is applied after
-searching. Binary-file handling follows the sandbox's `grep` implementation.
+searches for fixed text. Its `glob` filters basenames at any depth, such as
+`*.ts`. Globs containing `/` are rejected: use `path: 'src'` and `glob: '*.ts'`
+to search TypeScript files beneath `src`.
+
+Recursive searches do not follow directory symlinks below the search root.
+The virtual sandbox's recursive `grep` currently skips hidden entries; select a hidden file explicitly with
+`path` to search it. Binary-file handling follows the sandbox's `grep`
+implementation. Warnings do not discard matches, and partially readable searches
+return the results they found. Failures with no results are reported as errors.
+The result limit bounds returned lines inside the sandbox, with an additional
+per-file match limit.
 
 The `ls` tool preserves filename suffixes and spaces, adds `/` to directory
 names, and displays embedded line breaks as `\n` or `\r` escape sequences.

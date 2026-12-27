@@ -1753,7 +1753,8 @@ function buildBuiltinToolDefinition(input: {
       return defineTool({
         name: 'grep',
         label: 'grep',
-        description: 'Search file contents with regex.',
+        description:
+          'Search file contents with regex. glob filters basenames only; use path to select a directory.',
         parameters: Type.Object({
           pattern: Type.String(),
           path: Type.Optional(Type.String()),

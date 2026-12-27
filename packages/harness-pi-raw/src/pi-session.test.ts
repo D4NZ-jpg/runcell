@@ -24,7 +24,7 @@ import { toolContent } from './tool-content';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 
-type FakePiTool = Pick<ToolDefinition, 'name' | 'execute'>;
+type FakePiTool = Pick<ToolDefinition, 'name' | 'execute' | 'description'>;
 
 const piMock = vi.hoisted(() => {
   return {
@@ -145,6 +145,31 @@ describe('createPiSession', () => {
       expect(filtered?.skills.map(skill => skill.filePath)).toEqual([
         skills[0].filePath,
       ]);
+    } finally {
+      await session.doDestroy();
+    }
+  });
+
+  it('describes grep globs as basename patterns', async () => {
+    piMock.session = createPiAgentSession();
+    const session = await createPiSession({
+      sessionId: 'grep-description',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/grep-description',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    try {
+      const control = await session.doPromptTurn({
+        prompt: 'go',
+        tools: [],
+        emit: vi.fn(),
+      });
+      await control.done;
+      expect(
+        piMock.customTools.find(tool => tool.name === 'grep')?.description,
+      ).toContain('basename');
     } finally {
       await session.doDestroy();
     }
