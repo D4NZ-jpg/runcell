@@ -1506,9 +1506,14 @@ export async function createPiSession(
 
     // Persist the Pi session file into the sandbox so a future process
     // can pick it up after `provider.resumeSession({ sessionId })` reattaches.
+    // A journal is named only once the sandbox holds this session's bytes:
+    // on a resumed session the sandbox still has the journal from before
+    // this run, and naming it would hand that stale history to the next run.
+    let persistedSessionFileName: string | undefined;
     if (sessionFileName) {
       try {
         await persistSessionFile();
+        persistedSessionFileName = sessionFileName;
       } catch {
         // Best-effort: a missing session file means resume returns to a
         // fresh conversation rather than failing stop.
@@ -1527,7 +1532,9 @@ export async function createPiSession(
       type: 'resume-session',
       harnessId: HARNESS_ID,
       specificationVersion: 'harness-v1',
-      data: sessionFileName ? { sessionFileName } : {},
+      data: persistedSessionFileName
+        ? { sessionFileName: persistedSessionFileName }
+        : {},
     };
   };
 

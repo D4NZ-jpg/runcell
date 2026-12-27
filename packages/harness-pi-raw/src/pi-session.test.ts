@@ -231,6 +231,47 @@ describe('createPiSession', () => {
     await session.doDestroy();
   });
 
+  it('returns no journal name when stop cannot overwrite the sandbox copy', async () => {
+    piMock.session = createPiAgentSession();
+    vi.mocked(SessionManager.open).mockReturnValueOnce({
+      getSessionFile: () => '/host/sessions/resumed.jsonl',
+    } as never);
+    const sandbox = createSandboxSession();
+    vi.mocked(sandbox.readBinaryFile).mockResolvedValue(Buffer.from('{}\n'));
+    vi.mocked(sandbox.writeBinaryFile).mockRejectedValue(
+      new Error('sandbox write failed'),
+    );
+    const session = await createPiSession({
+      sessionId: 'resumed-stale-journal',
+      sandboxSession: sandbox,
+      sessionWorkDir: '/sandbox/work',
+      skills: [],
+      settings: {},
+      isResume: true,
+      resumeSessionFileName: 'resumed.jsonl',
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'next',
+      tools: [],
+      emit: vi.fn(),
+    });
+    await control.done;
+
+    // The sandbox still holds the journal from before this turn; naming it
+    // would hand that stale history to the next run.
+    await expect(session.doStop()).resolves.toEqual({
+      type: 'resume-session',
+      harnessId: 'pi',
+      specificationVersion: 'harness-v1',
+      data: {},
+    });
+    expect(sandbox.writeBinaryFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: '/sandbox/work/.pi-sessions/resumed.jsonl',
+      }),
+    );
+  });
+
   it('wires engine telemetry without altering cache warming or the stream function', async () => {
     piMock.modelRuntimeCreate.mockResolvedValue({
       getModels: () => [],
