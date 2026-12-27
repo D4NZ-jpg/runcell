@@ -28,6 +28,11 @@ export const piSessionEventSchema = z
     // distinguishes manual vs automatic (threshold/overflow) compaction.
     reason: z.string().optional(),
     aborted: z.boolean().optional(),
+    // Auto-retry events (`auto_retry_start` / `auto_retry_end`). `success`
+    // says whether the retried attempt recovered; `finalError` carries the
+    // last attempt's error when it did not.
+    success: z.boolean().optional(),
+    finalError: z.string().optional(),
     error: z
       .union([
         z.string(),

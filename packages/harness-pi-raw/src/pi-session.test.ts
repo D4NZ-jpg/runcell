@@ -573,6 +573,92 @@ describe('createPiSession', () => {
     await session.doDestroy();
   });
 
+  it('finishes a turn whose transient error Pi auto-retried successfully', async () => {
+    const parts = await runTurnWithPiEvents([
+      {
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          content: [],
+          stopReason: 'error',
+          errorMessage: '500 {"type":"error","error":{"type":"api_error"}}',
+        },
+      },
+      {
+        type: 'auto_retry_start',
+        attempt: 1,
+        maxAttempts: 3,
+        delayMs: 2000,
+        errorMessage: '500 {"type":"error","error":{"type":"api_error"}}',
+      },
+      {
+        type: 'message_end',
+        message: { role: 'assistant', content: [], stopReason: 'stop' },
+      },
+      { type: 'auto_retry_end', success: true, attempt: 1 },
+      {
+        type: 'turn_end',
+        message: { role: 'assistant', content: [], stopReason: 'stop' },
+      },
+    ]);
+
+    expect(parts.some(part => part.type === 'error')).toBe(false);
+    expect(parts.some(part => part.type === 'finish')).toBe(true);
+  });
+
+  it('fails a turn whose auto-retry was cancelled during backoff', async () => {
+    const parts = await runTurnWithPiEvents([
+      {
+        type: 'auto_retry_start',
+        attempt: 1,
+        maxAttempts: 3,
+        delayMs: 2000,
+        errorMessage: '503 overloaded',
+      },
+      {
+        type: 'auto_retry_end',
+        success: false,
+        attempt: 1,
+        finalError: 'Retry cancelled',
+      },
+    ]);
+
+    const error = parts.find(part => part.type === 'error');
+    expect((error?.['error'] as Error | undefined)?.message).toBe(
+      'Retry cancelled',
+    );
+    expect(parts.some(part => part.type === 'finish')).toBe(false);
+  });
+
+  it('fails a turn whose error Pi did not retry', async () => {
+    const parts = await runTurnWithPiEvents([
+      {
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          content: [],
+          stopReason: 'error',
+          errorMessage: '400 invalid_request_error',
+        },
+      },
+      {
+        type: 'turn_end',
+        message: {
+          role: 'assistant',
+          content: [],
+          stopReason: 'error',
+          errorMessage: '400 invalid_request_error',
+        },
+      },
+    ]);
+
+    const error = parts.find(part => part.type === 'error');
+    expect((error?.['error'] as Error | undefined)?.message).toBe(
+      '400 invalid_request_error',
+    );
+    expect(parts.some(part => part.type === 'finish')).toBe(false);
+  });
+
   it('parks a pending tool turn on suspend and resumes it in-process', async () => {
     const toolStarted = createDeferred<void>();
     let resolvedToolResult: unknown;
@@ -1090,6 +1176,45 @@ function createPiAgentSession(
     subscribe: vi.fn(() => () => {}),
     ...overrides,
   } as unknown as AgentSession;
+}
+
+/**
+ * Drive one prompt turn whose Pi session publishes `events` to every
+ * subscriber (in order) before `prompt()` resolves, and return the stream
+ * parts the turn emitted.
+ */
+async function runTurnWithPiEvents(
+  events: ReadonlyArray<Record<string, unknown>>,
+): Promise<Array<{ type: string; [key: string]: unknown }>> {
+  const listeners = new Set<(event: unknown) => void>();
+  piMock.session = createPiAgentSession({
+    subscribe: (callback: (event: unknown) => void) => {
+      listeners.add(callback);
+      return () => {
+        listeners.delete(callback);
+      };
+    },
+    prompt: vi.fn(async () => {
+      for (const event of events) {
+        for (const listener of listeners) listener(event);
+      }
+    }),
+  });
+  const session = await createPiSession({
+    sessionId: 'session-pi-events',
+    sandboxSession: createSandboxSession(),
+    sessionWorkDir: '/sandbox/work',
+    skills: [],
+    settings: {},
+    isResume: false,
+  });
+  const emit = vi.fn();
+  const control = await session.doPromptTurn({ prompt: 'go', tools: [], emit });
+  await control.done;
+  await session.doDestroy();
+  return emit.mock.calls.map(
+    ([part]) => part as { type: string; [key: string]: unknown },
+  );
 }
 
 function createDeferred<T>() {
