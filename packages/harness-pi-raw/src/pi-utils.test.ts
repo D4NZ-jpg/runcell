@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { HarnessCapabilityUnsupportedError } from '@ai-sdk/harness';
+import { parseFrontmatter } from '@earendil-works/pi-coding-agent';
 import {
   extractUserText,
   frameInstructions,
@@ -112,7 +113,22 @@ describe('renderPiSkillFile', () => {
       content: 'Make small changes.',
     });
     expect(rendered).toBe(
-      `---\nname: refactor\ndescription: Refactor carefully.\n---\n\nMake small changes.`,
+      `---\nname: "refactor"\ndescription: "Refactor carefully."\n---\n\nMake small changes.`,
     );
+  });
+
+  it.each([
+    ['Review: check types'],
+    ['Help #1'],
+    ['Line one\nLine two'],
+    ['Quotes "double" and \'single\' and \\backslash'],
+    ['- not a list'],
+    [' padded '],
+  ])("round-trips the description %j through Pi's parser", description => {
+    const { frontmatter, body } = parseFrontmatter(
+      renderPiSkillFile({ name: '1.5', description, content: 'Body.' }),
+    );
+    expect(frontmatter).toEqual({ name: '1.5', description });
+    expect(body).toBe('Body.');
   });
 });
