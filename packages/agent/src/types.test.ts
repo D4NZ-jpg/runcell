@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import type { StreamRun, UIMessageStreamOptions } from './index.js';
 
 const source = ts.createSourceFile(
   'types.ts',
@@ -16,6 +17,17 @@ function documentation(node: ts.Node): string {
     .map(doc => ts.getTextOfJSDocComment(doc.comment))
     .join('\n');
 }
+
+describe('public type exports', () => {
+  it('exports the options accepted by the UI message stream methods', () => {
+    expectTypeOf<
+      Parameters<StreamRun<unknown>['toUIMessageStream']>[0]
+    >().toEqualTypeOf<UIMessageStreamOptions | undefined>();
+    expectTypeOf<
+      Parameters<StreamRun<unknown>['toUIMessageStreamResponse']>[0]
+    >().toEqualTypeOf<(UIMessageStreamOptions & ResponseInit) | undefined>();
+  });
+});
 
 describe('public type documentation', () => {
   it('attaches the host-side tool documentation to ToolDefinition', () => {
@@ -45,7 +57,7 @@ describe('public type documentation', () => {
         statement.name.text === 'RunOptionsBase',
     );
     const concurrency = run?.members.find(
-      member => member.name && member.name.getText(source) === 'concurrency',
+      member => member.name?.getText(source) === 'concurrency',
     );
     expect(concurrency).toBeDefined();
     const docs = concurrency && documentation(concurrency);

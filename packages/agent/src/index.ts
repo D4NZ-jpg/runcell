@@ -130,6 +130,7 @@ export type {
   StreamRun,
   UIChatMessage,
   UIMessageChunk,
+  UIMessageStreamOptions,
   ToolDefinition,
   ChangedFile,
   ToolCallEvent,
