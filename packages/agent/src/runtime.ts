@@ -503,6 +503,7 @@ async function runAttemptWithHarness({
     hasValue: false,
     data: undefined,
   };
+  let rejectedSubmissionIssues: string | undefined;
   let activeTurnAbortController: AbortController | undefined;
 
   const schema = runOptions.schema;
@@ -574,6 +575,9 @@ async function runAttemptWithHarness({
       submission.data = data;
       submission.hasValue = true;
       activeTurnAbortController?.abort(PI_SILENT_TURN_ABORT_REASON);
+    },
+    onReject: issues => {
+      rejectedSubmissionIssues = issues;
     },
   });
 
@@ -722,7 +726,7 @@ async function runAttemptWithHarness({
           prompt:
             attempt === 0
               ? joinSections(threadContext, runOptions.prompt)
-              : 'Call submitResult now with a valid structured result for the previous task.',
+              : repairPrompt(rejectedSubmissionIssues),
           abortSignal: turnAbortSignal,
         });
 
@@ -1329,18 +1333,40 @@ function recordThreadTurn(
   ]);
 }
 
+const REPAIR_ISSUES_MAX_LENGTH = 4000;
+
+/**
+ * The repair turn names the fields of the last rejected submission so the
+ * model corrects them instead of guessing; a long issue list is cut to keep
+ * the prompt bounded.
+ */
+function repairPrompt(rejectedIssues: string | undefined): string {
+  const base =
+    'Call submitResult now with a valid structured result for the previous task.';
+  if (rejectedIssues === undefined) {
+    return base;
+  }
+  const issues =
+    rejectedIssues.length > REPAIR_ISSUES_MAX_LENGTH
+      ? `${rejectedIssues.slice(0, REPAIR_ISSUES_MAX_LENGTH)} […]`
+      : rejectedIssues;
+  return `${base} The previous submitResult call was rejected by schema validation: ${issues}`;
+}
+
 function createTools({
   tools,
   runContext,
   schema,
   builtinTools,
   onSubmit,
+  onReject,
 }: {
   tools: AgentOptions['tools'];
   runContext: RunContext;
   schema: AgentSchema | undefined;
   builtinTools?: AgentOptions['tools'];
   onSubmit: (value: unknown) => void;
+  onReject: (issues: string) => void;
 }): ToolSet {
   const out: ToolSet = {};
 
@@ -1365,7 +1391,9 @@ function createTools({
         const validation = schema['~standard'].validate(input);
         const accept = (result: StandardSchemaV1.Result<unknown>) => {
           if (result.issues !== undefined) {
-            throw new Error(formatStandardSchemaIssues(result.issues));
+            const issues = formatStandardSchemaIssues(result.issues);
+            onReject(issues);
+            throw new Error(issues);
           }
           onSubmit(result.value);
           return { ok: true };

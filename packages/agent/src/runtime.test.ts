@@ -3250,13 +3250,66 @@ describe('defaultRuntime', () => {
 
     expect(result.data).toEqual({ ok: true });
     expect(result.text).toBe('first second');
+    // The repair turn names the fields the model got wrong.
     expect(state.instances[0]?.streamCalls.map(call => call.prompt)).toEqual([
       'do it',
-      'Call submitResult now with a valid structured result for the previous task.',
+      'Call submitResult now with a valid structured result for the previous task. ' +
+        'The previous submitResult call was rejected by schema validation: ' +
+        'ok: Invalid input: expected boolean, received string',
     ]);
     expect(repairs).toEqual([
       { attempt: 1, reason: 'missing or invalid structured result' },
     ]);
+  });
+
+  it('asks for a submission without naming issues when no result was submitted', async () => {
+    const state = installRuntimeMocks([
+      () => [{ type: 'text-delta', text: 'first ' }],
+      agent => {
+        agent.submit({ ok: true });
+        return [{ type: 'text-delta', text: 'second' }];
+      },
+    ]);
+    const runtime = await loadRuntime();
+
+    await runtime.run(
+      createRuntimeInput(z.object({ ok: z.boolean() }), {
+        config: { maxRepairs: 1 },
+      }),
+    );
+
+    expect(state.instances[0]?.streamCalls[1]?.prompt).toBe(
+      'Call submitResult now with a valid structured result for the previous task.',
+    );
+  });
+
+  it('bounds the validation issues quoted in the repair prompt', async () => {
+    const schema = z.object({
+      rows: z.array(z.object({ id: z.number() })),
+    });
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({
+          rows: Array.from({ length: 500 }, () => ({ id: 'x' })),
+        });
+        return [];
+      },
+      agent => {
+        agent.submit({ rows: [] });
+        return [];
+      },
+    ]);
+    const runtime = await loadRuntime();
+
+    await runtime.run(
+      createRuntimeInput(schema, { config: { maxRepairs: 1 } }),
+    );
+
+    const prompt = state.instances[0]?.streamCalls[1]?.prompt ?? '';
+    expect(prompt).toContain('rows.0.id: Invalid input');
+    expect(prompt).toContain('rows.1.id: Invalid input');
+    expect(prompt.endsWith(' […]')).toBe(true);
+    expect(prompt.length).toBeLessThan(4200);
   });
 
   it('accumulates per-turn usage and cost across repair turns', async () => {
