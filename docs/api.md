@@ -325,7 +325,7 @@ interface ToolDefinition<TSchema extends AgentSchema = AgentSchema> {
 }
 ```
 
-Reserved tool names: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`,
+Reserved tool names: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `find`, `ls`,
 `submitResult`, `fileChange`, `readPdfPages`.
 
 ### `toolContent(parts): ToolContent`

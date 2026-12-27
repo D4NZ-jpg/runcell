@@ -33,6 +33,7 @@ const RESERVED_TOOL_NAMES = new Set([
   'bash',
   'grep',
   'glob',
+  'find',
   'ls',
   'submitResult',
   'fileChange',
