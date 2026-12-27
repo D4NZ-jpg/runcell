@@ -532,10 +532,20 @@ const UNAVAILABLE_CODES = new Set([
   '53300',
 ]);
 
+/** Connection failures that node-postgres reports without a code. */
+const UNAVAILABLE_MESSAGES = new Set([
+  'timeout exceeded when trying to connect',
+  'Connection terminated due to connection timeout',
+  'Connection terminated unexpectedly',
+  'Client has encountered a connection error and is not queryable',
+]);
+
 function isUnavailableError(err: unknown): boolean {
   if (err == null || typeof err !== 'object') return false;
-  const code = (err as { code?: unknown }).code;
-  if (typeof code !== 'string') return false;
+  const { code, message } = err as { code?: unknown; message?: unknown };
+  if (typeof code !== 'string') {
+    return typeof message === 'string' && UNAVAILABLE_MESSAGES.has(message);
+  }
   return UNAVAILABLE_CODES.has(code) || code.startsWith('08');
 }
 
