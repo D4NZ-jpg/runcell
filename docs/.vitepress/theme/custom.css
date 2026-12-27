@@ -132,6 +132,15 @@
   .VPHome .VPFeatures .item:nth-child(6) {
     animation-delay: 385ms;
   }
+  .VPHome .VPFeatures .item:nth-child(7) {
+    animation-delay: 430ms;
+  }
+  .VPHome .VPFeatures .item:nth-child(8) {
+    animation-delay: 475ms;
+  }
+  .VPHome .VPFeatures .item:nth-child(9) {
+    animation-delay: 520ms;
+  }
 }
 
 @keyframes rc-enter {
@@ -172,6 +181,13 @@
 .account-components .vp-doc div[class*='language-'] > button.copy:hover {
   border-color: var(--vp-code-copy-code-hover-border-color);
   background-color: var(--vp-code-copy-code-hover-bg);
+}
+
+.account-components
+  .vp-doc
+  div[class*='language-']
+  > button.copy.copied::before {
+  height: 28px;
 }
 
 .account-components .vp-doc div[class*='language-'] > span.lang {
