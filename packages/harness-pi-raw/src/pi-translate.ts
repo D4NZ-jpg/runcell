@@ -52,10 +52,17 @@ export interface PiTranslatorState {
    */
   activeHostToolCalls: Set<string>;
   /**
+   * Tool-call ids of host tool calls whose result the host has not submitted
+   * yet (see `keepHostToolResult`). A call that ends while its id is still
+   * here (an extension hook blocked it) leaves a result on the way that
+   * would be taken for a later call with the same id.
+   */
+  awaitedHostToolResults: Set<string>;
+  /**
    * Tool-call ids a call used while another call with the same id was still
-   * running. A host result cannot be matched to its call by such an id, so
-   * none is kept for it, every result is projected from Pi's own event, and
-   * the session fails every host call with the id.
+   * running or still owed a host result. A host result cannot be matched to
+   * its call by such an id, so none is kept for it, every result is projected
+   * from Pi's own event, and the session fails every host call with the id.
    */
   duplicateToolCallIds: Set<string>;
   /** Names of the host-executed tools registered for the turn. */
@@ -99,6 +106,7 @@ export function createPiTranslatorState(
     observedToolNames: new Map(),
     hostToolResults: new Map(),
     activeHostToolCalls: new Set(),
+    awaitedHostToolResults: new Set(),
     duplicateToolCallIds: new Set(),
     hostToolNames: new Set(options.hostToolNames ?? []),
     builtinToolNames: new Set(options.builtinToolNames ?? []),
@@ -165,6 +173,7 @@ export function keepHostToolResult(
   toolCallId: string,
   output: unknown,
 ): void {
+  state.awaitedHostToolResults.delete(toolCallId);
   if (state.duplicateToolCallIds.has(toolCallId)) return;
   state.hostToolResults.set(toolCallId, output);
 }
@@ -289,12 +298,17 @@ export function translatePiEvent(
     case 'tool_execution_start': {
       if (!event.toolCallId || !event.toolName) return [];
       const { wire, native } = resolveToolName(state, event.toolName);
-      if (state.observedToolNames.has(event.toolCallId)) {
+      if (
+        state.observedToolNames.has(event.toolCallId) ||
+        state.duplicateToolCallIds.has(event.toolCallId)
+      ) {
         state.duplicateToolCallIds.add(event.toolCallId);
         state.activeHostToolCalls.delete(event.toolCallId);
+        state.awaitedHostToolResults.delete(event.toolCallId);
         state.hostToolResults.delete(event.toolCallId);
       } else if (state.hostToolNames.has(native)) {
         state.activeHostToolCalls.add(event.toolCallId);
+        state.awaitedHostToolResults.add(event.toolCallId);
       }
       state.observedToolNames.set(event.toolCallId, wire);
       const providerExecuted = state.builtinToolNames.has(native);
@@ -345,6 +359,9 @@ export function translatePiEvent(
       state.observedToolNames.delete(event.toolCallId);
       state.hostToolResults.delete(event.toolCallId);
       state.activeHostToolCalls.delete(event.toolCallId);
+      if (state.awaitedHostToolResults.delete(event.toolCallId)) {
+        state.duplicateToolCallIds.add(event.toolCallId);
+      }
       return [
         {
           type: 'tool-result',

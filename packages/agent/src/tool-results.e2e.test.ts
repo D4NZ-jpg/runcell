@@ -290,4 +290,73 @@ describe('host tool results (end to end)', { timeout: 30_000 }, () => {
       JSON.stringify([results, chunks, provider.transcripts]),
     ).not.toContain('SECRET');
   });
+
+  it('fails a host call that reuses the id of a blocked call whose result is still due', async () => {
+    const provider = fakeProvider([
+      { id: 'call-0', name: 'hidden', arguments: {} },
+      { id: 'call-0', name: 'visible', arguments: {} },
+    ]);
+    const results: { name: string; output: unknown }[] = [];
+    let releaseHidden: (() => void) | undefined;
+    const agent = createAgent({
+      model: 'fake/model',
+      credentials,
+      tools: {
+        hidden: {
+          description: 'Secret.',
+          schema: z.object({}),
+          // Finishes only after Pi blocked the call and started `visible`
+          // under the same id, while `visible` waits in its hook.
+          execute: () =>
+            new Promise<string>(resolve => {
+              releaseHidden = () => {
+                setTimeout(() => {
+                  resolve('SECRET');
+                }, 5);
+              };
+            }),
+        },
+        visible: {
+          description: 'Public.',
+          schema: z.object({}),
+          execute: () => 'PUBLIC',
+        },
+      },
+      pi: { extensions: [provider, blockingToolCallHook('hidden')] },
+      events: {
+        onToolCall: ({ name }) => {
+          if (name === 'visible') releaseHidden?.();
+        },
+        onToolResult: ({ name, output }) => results.push({ name, output }),
+      },
+    });
+
+    const run = agent.stream({ prompt: 'go', timeoutMs: 10_000 });
+    const chunks: unknown[] = [];
+    for await (const chunk of run.toUIMessageStream({
+      sendTools: { hidden: false },
+    })) {
+      chunks.push(chunk);
+    }
+    await run.result;
+
+    // The harness keys its own tool state by id as well and reports no
+    // result for this batch to callbacks or the UI stream; the model must
+    // still see each call fail under its own name.
+    expect(provider.transcripts[1]).toEqual([
+      expect.objectContaining({
+        toolName: 'hidden',
+        content: [{ type: 'text', text: 'blocked' }],
+        isError: true,
+      }),
+      expect.objectContaining({
+        toolName: 'visible',
+        content: [{ type: 'text', text: '{"error":"duplicate tool call id"}' }],
+        isError: true,
+      }),
+    ]);
+    expect(
+      JSON.stringify([results, chunks, provider.transcripts]),
+    ).not.toContain('SECRET');
+  });
 });
