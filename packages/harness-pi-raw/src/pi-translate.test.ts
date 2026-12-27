@@ -449,12 +449,38 @@ describe('translatePiEvent', () => {
       {
         type: 'tool_result',
         toolCallId: 'c7',
+        toolName: 'bash',
         content: [{ type: 'text', text: '' }],
         details: undefined,
       } as PiSessionEvent,
       state,
     );
     expect(flat[0]).toMatchObject({ type: 'tool-result', result: '' });
+  });
+
+  it('forgets a call once it ends so its id may be used again', () => {
+    const state = createPiTranslatorState({ hostToolNames: ['weather'] });
+    const start = {
+      type: 'tool_execution_start',
+      toolCallId: 'call_0',
+      toolName: 'weather',
+      args: {},
+    } as PiSessionEvent;
+    emit([{ type: 'turn_start' } as PiSessionEvent, start], state);
+    translatePiEvent(
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'call_0',
+        toolName: 'weather',
+        result: 'sunny',
+      } as PiSessionEvent,
+      state,
+    );
+    expect(state.observedToolNames.has('call_0')).toBe(false);
+
+    translatePiEvent(start, state);
+    expect(state.duplicateToolCallIds.size).toBe(0);
+    expect(state.activeHostToolCalls.has('call_0')).toBe(true);
   });
 
   it('tracks active calls for host tools only', () => {

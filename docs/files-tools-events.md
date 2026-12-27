@@ -63,6 +63,9 @@ const agent = createAgent({
   sets the input type.
 - Runcell serializes the return value back to the model. A tool that throws
   reaches the model as a failed call whose text is the error message.
+- If the model issues two calls that share a tool call id while both are
+  running, each one fails with `duplicate tool call id`: results are keyed by
+  that id and cannot be told apart.
 - Reserved names (used by the runtime): `read`, `write`, `edit`, `bash`,
   `grep`, `glob`, `ls`, `submitResult`, `fileChange`, `readPdfPages`.
   Registering one throws

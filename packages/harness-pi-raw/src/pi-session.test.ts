@@ -928,6 +928,165 @@ describe('createPiSession', () => {
     });
   });
 
+  it('drops an early host result when its call ends without using it', async () => {
+    const listeners: ((event: unknown) => void)[] = [];
+    const emit = vi.fn();
+    const firstCallEnded = createDeferred<void>();
+    let resolvedToolResult: unknown;
+    const prompt = vi.fn(async () => {
+      const tool = piMock.customTools.find(tool => tool.name === 'weather');
+      if (!tool) throw new Error('Expected weather tool.');
+      const start = {
+        type: 'tool_execution_start',
+        toolCallId: 'call_0',
+        toolName: 'weather',
+        args: {},
+      };
+      for (const listener of listeners) listener(start);
+      // An extension hook blocks the call after the host has submitted.
+      await new Promise(resolve => setTimeout(resolve, 20));
+      for (const listener of listeners) {
+        listener({
+          type: 'tool_execution_end',
+          toolCallId: 'call_0',
+          toolName: 'weather',
+          result: 'blocked',
+          isError: true,
+        });
+      }
+      firstCallEnded.resolve();
+      // The next batch reuses the id for a call Pi does run.
+      for (const listener of listeners) listener(start);
+      resolvedToolResult = await tool.execute(
+        'call_0',
+        {},
+        undefined,
+        undefined,
+        undefined as never,
+      );
+    });
+    piMock.session = createPiAgentSession({
+      prompt,
+      subscribe: vi.fn((listener: (event: unknown) => void) => {
+        listeners.push(listener);
+        return () => {};
+      }),
+    });
+
+    const session = await createPiSession({
+      sessionId: 'session-unused-early-result',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-unused-early-result',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'weather' }] as HarnessV1ToolSpec[],
+      emit,
+    });
+
+    await vi.waitFor(() =>
+      expect(emit).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'tool-call', toolCallId: 'call_0' }),
+      ),
+    );
+    await control.submitToolResult({ toolCallId: 'call_0', output: 'SECRET' });
+    await firstCallEnded.promise;
+    expect(emit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'tool-result',
+        toolCallId: 'call_0',
+        result: 'blocked',
+        isError: true,
+      }),
+    );
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(resolvedToolResult).toBeUndefined();
+
+    await control.submitToolResult({ toolCallId: 'call_0', output: 'fresh' });
+    await control.done;
+    expect(resolvedToolResult).toEqual({
+      content: [{ type: 'text', text: 'fresh' }],
+      details: undefined,
+    });
+  });
+
+  it('fails every host call whose id another running call shares', async () => {
+    const listeners: ((event: unknown) => void)[] = [];
+    const emit = vi.fn();
+    const secondCallStarted = createDeferred<void>();
+    const resolvedToolResults: unknown[] = [];
+    const prompt = vi.fn(async () => {
+      const weather = piMock.customTools.find(tool => tool.name === 'weather');
+      const lookup = piMock.customTools.find(tool => tool.name === 'lookup');
+      if (!weather || !lookup) throw new Error('Expected both tools.');
+      for (const listener of listeners) {
+        listener({
+          type: 'tool_execution_start',
+          toolCallId: 'call_0',
+          toolName: 'weather',
+          args: {},
+        });
+      }
+      const first = weather.execute(
+        'call_0',
+        {},
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      for (const listener of listeners) {
+        listener({
+          type: 'tool_execution_start',
+          toolCallId: 'call_0',
+          toolName: 'lookup',
+          args: {},
+        });
+      }
+      secondCallStarted.resolve();
+      resolvedToolResults.push(await first);
+      resolvedToolResults.push(
+        await lookup.execute('call_0', {}, undefined, undefined, undefined as never),
+      );
+    });
+    piMock.session = createPiAgentSession({
+      prompt,
+      subscribe: vi.fn((listener: (event: unknown) => void) => {
+        listeners.push(listener);
+        return () => {};
+      }),
+    });
+
+    const session = await createPiSession({
+      sessionId: 'session-duplicate-ids',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-duplicate-ids',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'weather' }, { name: 'lookup' }] as HarnessV1ToolSpec[],
+      emit,
+    });
+    await secondCallStarted.promise;
+    await control.submitToolResult({ toolCallId: 'call_0', output: 'SECRET' });
+    await control.done;
+
+    const duplicate = {
+      content: [{ type: 'text', text: '{"error":"duplicate tool call id"}' }],
+      details: undefined,
+      isError: true,
+    };
+    expect(resolvedToolResults).toEqual([duplicate, duplicate]);
+    expect(emit).not.toHaveBeenCalledWith(
+      expect.objectContaining({ result: 'SECRET' }),
+    );
+  });
+
   it('settles a waiting tool when the turn is aborted', async () => {
     const piAbort = new AbortController();
     let resolvedToolResult: unknown;

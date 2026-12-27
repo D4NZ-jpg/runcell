@@ -113,6 +113,18 @@ const slowToolCallHook: ExtensionFactory = pi => {
   });
 };
 
+/** Block `toolName` after the host had time to submit its result. */
+function blockingToolCallHook(toolName: string): ExtensionFactory {
+  return pi => {
+    pi.on('tool_call', async event => {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      return event.toolName === toolName
+        ? { block: true, reason: 'blocked' }
+        : undefined;
+    });
+  };
+}
+
 const credentials = { type: 'apiKeys', keys: { fake: 'x' } } as const;
 
 describe('host tool results (end to end)', { timeout: 30_000 }, () => {
@@ -175,7 +187,7 @@ describe('host tool results (end to end)', { timeout: 30_000 }, () => {
     ]);
   });
 
-  it('never exposes a hidden host result under another call that shares its id', async () => {
+  it('fails a hidden host call whose id another running call shares', async () => {
     const provider = fakeProvider([
       { id: 'call-0', name: 'hidden', arguments: {} },
       // Built-in `read` without `file_path` fails validation at once, so its
@@ -208,9 +220,74 @@ describe('host tool results (end to end)', { timeout: 30_000 }, () => {
     }
     await run.result;
 
-    expect(results).toContainEqual({ name: 'hidden', output: 'SECRET' });
     const read = results.find(result => result.name === 'read');
     expect(read?.output).toContain('file_path');
-    expect(JSON.stringify(chunks)).not.toContain('SECRET');
+    expect(provider.transcripts[1]).toContainEqual(
+      expect.objectContaining({
+        toolName: 'hidden',
+        content: [{ type: 'text', text: '{"error":"duplicate tool call id"}' }],
+        isError: true,
+      }),
+    );
+    expect(
+      JSON.stringify([results, chunks, provider.transcripts]),
+    ).not.toContain('SECRET');
+  });
+
+  it('never hands a hidden result to another host call that reuses its id', async () => {
+    const provider = fakeProvider([
+      { id: 'call-0', name: 'hidden', arguments: {} },
+      { id: 'call-0', name: 'visible', arguments: {} },
+    ]);
+    const results: { name: string; output: unknown }[] = [];
+    const agent = createAgent({
+      model: 'fake/model',
+      credentials,
+      tools: {
+        hidden: {
+          description: 'Secret.',
+          schema: z.object({}),
+          execute: () => 'SECRET',
+        },
+        visible: {
+          description: 'Public.',
+          schema: z.object({}),
+          execute: () => 'PUBLIC',
+        },
+      },
+      // `hidden` is blocked after the host submitted its result; Pi then
+      // runs `visible` under the same id.
+      pi: { extensions: [provider, blockingToolCallHook('hidden')] },
+      events: {
+        onToolResult: ({ name, output }) => results.push({ name, output }),
+      },
+    });
+
+    const run = agent.stream({ prompt: 'go', timeoutMs: 10_000 });
+    const chunks: unknown[] = [];
+    for await (const chunk of run.toUIMessageStream({
+      sendTools: { hidden: false },
+    })) {
+      chunks.push(chunk);
+    }
+    await run.result;
+
+    expect(results).toContainEqual({ name: 'hidden', output: 'blocked' });
+    expect(results).toContainEqual({ name: 'visible', output: 'PUBLIC' });
+    expect(provider.transcripts[1]).toEqual([
+      expect.objectContaining({
+        toolName: 'hidden',
+        content: [{ type: 'text', text: 'blocked' }],
+        isError: true,
+      }),
+      expect.objectContaining({
+        toolName: 'visible',
+        content: [{ type: 'text', text: 'PUBLIC' }],
+        isError: false,
+      }),
+    ]);
+    expect(
+      JSON.stringify([results, chunks, provider.transcripts]),
+    ).not.toContain('SECRET');
   });
 });
