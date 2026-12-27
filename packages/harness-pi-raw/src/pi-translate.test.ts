@@ -494,6 +494,38 @@ describe('translatePiEvent', () => {
     expect(state.activeHostToolCalls.size).toBe(0);
   });
 
+  it('names each tool-result after its own event when calls share an id', () => {
+    const state = createPiTranslatorState();
+    emit(
+      [
+        { type: 'turn_start' } as PiSessionEvent,
+        {
+          type: 'tool_execution_start',
+          toolCallId: 'call-0',
+          toolName: 'hidden',
+          args: {},
+        } as PiSessionEvent,
+        {
+          type: 'tool_execution_start',
+          toolCallId: 'call-0',
+          toolName: 'visible',
+          args: {},
+        } as PiSessionEvent,
+      ],
+      state,
+    );
+    const out = translatePiEvent(
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'call-0',
+        toolName: 'hidden',
+        result: 'secret',
+      } as PiSessionEvent,
+      state,
+    );
+    expect(out[0]).toMatchObject({ type: 'tool-result', toolName: 'hidden' });
+  });
+
   it('drops unrecognised event types', () => {
     const state = createPiTranslatorState();
     emit([{ type: 'turn_start' } as PiSessionEvent], state);
