@@ -83,7 +83,10 @@ async function acquireOne(): Promise<ConcurrencyLease | undefined> {
     lease = await limiter.acquire(request(controller.signal));
   } catch (error) {
     emit({
-      type: 'rejected',
+      type:
+        controller.signal.aborted && error === controller.signal.reason
+          ? 'cancelled'
+          : 'rejected',
       t: Date.now(),
       waitMs: Date.now() - requestedAt,
       error: error instanceof Error ? error.message : String(error),
