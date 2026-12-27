@@ -31,9 +31,17 @@ import { shellQuote } from './pi-utils';
  * sandbox's `find` has no `-L` and cannot list through links at all, so on the
  * virtual sandbox links inside the config directories are not mirrored.
  *
+ * The context file names are the candidates of Pi's `loadContextFileFromDir`;
+ * every one present is mirrored and Pi applies its own precedence.
  */
 const PI_CONFIG_DIRS = ['.pi', '.agents'] as const;
-const PI_CONTEXT_FILENAMES = ['AGENTS.md', 'AGENTS.MD'] as const;
+const PI_CONTEXT_FILENAMES = [
+  'AGENTS.override.md',
+  'AGENTS.md',
+  'AGENTS.MD',
+  'CLAUDE.md',
+  'CLAUDE.MD',
+] as const;
 
 function normalizeRelativePath(inputPath: string): string {
   const normalized = inputPath.split(path.posix.sep).join(path.sep);
