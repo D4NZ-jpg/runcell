@@ -132,11 +132,17 @@ return agent.stream({ messages }).toUIMessageStreamResponse({
 });
 ```
 
-| Option          | Default                         | Description                                                                                |
-| --------------- | ------------------------------- | ------------------------------------------------------------------------------------------ |
-| `sendReasoning` | `true`                          | Stream reasoning deltas to the client.                                                     |
-| `sendTools`     | `true`                          | `true`, `false`, `'names-only'`, or a per-tool record of those values.                     |
-| `onError`       | masked (`"An error occurred."`) | Maps a failed run to the `error` chunk's text. Server error details never leak by default. |
+| Option          | Default                         | Description                                                                                           |
+| --------------- | ------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `sendReasoning` | `true`                          | Stream reasoning deltas to the client.                                                                |
+| `sendTools`     | `true`                          | `true`, `false`, `'names-only'`, or a per-tool record of those values.                                |
+| `onError`       | masked (`"An error occurred."`) | Maps failed runs and visible tool failures to error text. Server error details never leak by default. |
+
+Failed tools emit `tool-output-error` with their call ID, so the UI can finish
+that tool even if the model recovers and the run succeeds. `onError` formats
+these errors for fully visible tools; `'names-only'` always sends generic
+`"An error occurred."` text without calling `onError`, and hidden tools send
+no error chunk. If `onError` throws, the stream uses the same generic text.
 
 Standard `ResponseInit` fields (`status`, `statusText`, `headers`) are also
 accepted by `toUIMessageStreamResponse`.

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { readUIMessageStream } from 'ai';
 import { InvalidOptionError, TurnError } from './errors.js';
 import type { RunResult, RunUsage } from './types.js';
 import {
@@ -117,6 +118,148 @@ describe('createUIMessageChunkConverter', () => {
         output: { tempC: 18 },
       },
     ]);
+  });
+
+  it('finishes a failed tool in the AI SDK message after the model recovers', async () => {
+    const converter = createUIMessageChunkConverter();
+    const chunks = [
+      ...converter.handlePart({
+        type: 'tool-call',
+        toolCallId: 'call-1',
+        toolName: 'weather',
+        input: { city: 'lima' },
+      }),
+      ...converter.handlePart({
+        type: 'tool-error',
+        toolCallId: 'call-1',
+        toolName: 'weather',
+        error: new Error('secret service details'),
+      }),
+      ...converter.handlePart({
+        type: 'text-delta',
+        id: 't1',
+        text: 'Weather is unavailable.',
+      }),
+      ...converter.handlePart({ type: 'finish' }),
+      ...converter.finish(runResult()),
+    ];
+    let finalMessage;
+    for await (const message of readUIMessageStream({
+      stream: ReadableStream.from(chunks),
+    })) {
+      finalMessage = message;
+    }
+    expect(finalMessage?.parts).toContainEqual({
+      type: 'tool-weather',
+      toolCallId: 'call-1',
+      state: 'output-error',
+      input: { city: 'lima' },
+      errorText: 'An error occurred.',
+    });
+    expect(finalMessage?.parts).toContainEqual({
+      type: 'text',
+      text: 'Weather is unavailable.',
+      state: 'done',
+    });
+  });
+
+  it('uses the guarded onError mapper for visible tool failures', () => {
+    const error = new Error('secret service details');
+    let mappedError: unknown;
+    const converter = createUIMessageChunkConverter({
+      onError: value => {
+        mappedError = value;
+        return 'Weather is unavailable.';
+      },
+    });
+    expect(
+      converter.handlePart({
+        type: 'tool-error',
+        toolCallId: 'call-1',
+        toolName: 'weather',
+        error,
+      }),
+    ).toEqual([
+      { type: 'start' },
+      { type: 'start-step' },
+      {
+        type: 'tool-output-error',
+        toolCallId: 'call-1',
+        errorText: 'Weather is unavailable.',
+      },
+    ]);
+    expect(mappedError).toBe(error);
+
+    const throwingConverter = createUIMessageChunkConverter({
+      onError: () => {
+        throw new Error('mapper failure');
+      },
+    });
+    expect(
+      throwingConverter.handlePart({
+        type: 'tool-error',
+        toolCallId: 'call-1',
+        toolName: 'weather',
+        error,
+      }),
+    ).toContainEqual({
+      type: 'tool-output-error',
+      toolCallId: 'call-1',
+      errorText: 'An error occurred.',
+    });
+  });
+
+  it.each(['names-only', { weather: 'names-only' }] as const)(
+    'masks tool failures without calling onError for names-only policy %j',
+    sendTools => {
+      let called = false;
+      const converter = createUIMessageChunkConverter({
+        sendTools,
+        onError: () => {
+          called = true;
+          return 'secret service details';
+        },
+      });
+      expect(
+        converter.handlePart({
+          type: 'tool-error',
+          toolCallId: 'call-1',
+          toolName: 'weather',
+          error: new Error('secret service details'),
+        }),
+      ).toContainEqual({
+        type: 'tool-output-error',
+        toolCallId: 'call-1',
+        errorText: 'An error occurred.',
+      });
+      expect(called).toBe(false);
+    },
+  );
+
+  it.each([
+    { sendTools: false, toolName: 'weather' },
+    { sendTools: { weather: false }, toolName: 'weather' },
+    { toolName: 'submitResult' },
+    { toolName: 'fileChange' },
+    { toolName: '' },
+  ])('hides tool failures for %j', ({ sendTools, toolName }) => {
+    let called = false;
+    const converter = createUIMessageChunkConverter({
+      ...(sendTools !== undefined ? { sendTools } : {}),
+      onError: () => {
+        called = true;
+        return 'secret service details';
+      },
+    });
+    expect(
+      converter.handlePart({
+        type: 'tool-error',
+        toolCallId: 'call-1',
+        toolName,
+        error: new Error('secret service details'),
+      }),
+    ).toEqual([]);
+    expect(called).toBe(false);
   });
 
   it('hides runcell-internal tools from the stream', () => {
