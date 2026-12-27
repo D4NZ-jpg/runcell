@@ -17,6 +17,8 @@ interface PdfJsModule {
     data: Uint8Array;
     isEvalSupported: boolean;
     standardFontDataUrl: string;
+    cMapUrl: string;
+    wasmUrl: string;
   }): {
     promise: Promise<{
       numPages: number;
@@ -64,6 +66,8 @@ export function loadPdfPageRenderer(): Promise<PdfPageRenderer | undefined> {
   rendererPromise ??= (async (): Promise<PdfPageRenderer | undefined> => {
     let pdfjs: PdfJsModule;
     let standardFontDataUrl: string;
+    let cMapUrl: string;
+    let wasmUrl: string;
     try {
       // pdfjs renders through @napi-rs/canvas internally in Node; importing
       // it here is the presence check that keeps failures at load time.
@@ -71,11 +75,12 @@ export function loadPdfPageRenderer(): Promise<PdfPageRenderer | undefined> {
       pdfjs =
         (await import('pdfjs-dist/legacy/build/pdf.mjs')) as unknown as PdfJsModule;
       const require = createRequire(import.meta.url);
-      standardFontDataUrl =
-        path.join(
-          path.dirname(require.resolve('pdfjs-dist/package.json')),
-          'standard_fonts',
-        ) + path.sep;
+      const pdfjsRoot = path
+        .dirname(require.resolve('pdfjs-dist/package.json'))
+        .replaceAll('\\', '/');
+      standardFontDataUrl = `${pdfjsRoot}/standard_fonts/`;
+      cMapUrl = `${pdfjsRoot}/cmaps/`;
+      wasmUrl = `${pdfjsRoot}/wasm/`;
     } catch {
       return undefined;
     }
@@ -87,6 +92,8 @@ export function loadPdfPageRenderer(): Promise<PdfPageRenderer | undefined> {
           data: Uint8Array.from(bytes),
           isEvalSupported: false,
           standardFontDataUrl,
+          cMapUrl,
+          wasmUrl,
         });
         try {
           const document = await loadingTask.promise;
@@ -117,10 +124,7 @@ export function loadPdfPageRenderer(): Promise<PdfPageRenderer | undefined> {
             const base = page.getViewport({ scale: 1 });
             const scale = Math.min(
               3,
-              Math.max(
-                1,
-                RENDER_TARGET_PIXELS / Math.max(base.width, base.height),
-              ),
+              RENDER_TARGET_PIXELS / Math.max(base.width, base.height),
             );
             const viewport = page.getViewport({ scale });
             const { canvas, context } = document.canvasFactory.create(
