@@ -108,10 +108,12 @@ retain the identity in their journal, even if `conversationId` changes. Pass
 `InvalidOptionError` rather than replaying the same history twice.
 
 Stable keys do not guarantee cache hits or subscription-quota savings. Provider
-policy and exact prompt prefixes still matter. Sandbox paths remain unchanged:
-reusing sandbox ids or adding a shared logical path could collide with another
-run's workspace or Pi's process-global filesystem mapping. A caller-owned
-sandbox already keeps its workspace path across runs.
+policy and exact prompt prefixes still matter. The workspace path is part of the
+prompt, so runs on the built-in virtual sandbox without a `thread` or
+`sessionId` reuse one directory name. With a `conversationId`, the name is based
+on its hash. Live runs in one process never share a name: while a run holds it,
+the next one gets a numbered name. Host, Vercel, and custom sandboxes keep a path
+per session. A caller-owned sandbox already keeps its workspace path across runs.
 
 With a schema, the first schema-valid `submitResult` call is terminal: runcell
 cancels the active model turn and returns that submission. A trailing stream
