@@ -1013,10 +1013,11 @@ function safeEmit<TArgs extends unknown[]>(
 ): void {
   try {
     const result = listener?.(...args) as unknown;
-    if (result instanceof Promise) {
+    if (result !== undefined) {
       // An async listener is still best-effort: observe its rejection so it
-      // cannot surface as an unhandled rejection.
-      void result.catch(() => undefined);
+      // cannot surface as an unhandled rejection. Promise.resolve adopts
+      // promises from other realms, which instanceof would miss.
+      void Promise.resolve(result).catch(() => undefined);
     }
   } catch {
     // Intentionally swallowed.
