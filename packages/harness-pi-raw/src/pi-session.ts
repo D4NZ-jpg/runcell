@@ -88,6 +88,13 @@ const parkedPiSessions = new Map<string, PiHarnessSession>();
 const MAX_PARKED_PI_SESSIONS = 8;
 
 /*
+ * `@ai-sdk/harness` reports `file-change` stream parts as a synthetic tool
+ * under this name and the agent consumes its results as workspace events, so
+ * an extension tool with the same name would have its results swallowed.
+ */
+const FILE_CHANGE_TOOL_NAME = 'fileChange';
+
+/*
  * Concurrent runs sharing a caller-owned sandbox share a pinned session id, so
  * the id alone cannot address a parked session. The per-session journal file
  * name disambiguates; a pre-first-turn park has no journal yet and keys on the
@@ -1099,7 +1106,10 @@ export async function createPiSession(
      * adapter's favor, which would leave the extension's tool mysteriously
      * dead. Checked against what extensions *registered*, not what won.
      */
-    const adapterToolNames = new Set(customTools.map(tool => tool.name));
+    const adapterToolNames = new Set([
+      ...customTools.map(tool => tool.name),
+      FILE_CHANGE_TOOL_NAME,
+    ]);
     for (const extension of resourceLoader.getExtensions().extensions) {
       for (const name of extension.tools.keys()) {
         if (adapterToolNames.has(name)) {
