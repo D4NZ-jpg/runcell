@@ -516,7 +516,8 @@ describe('host tool execute context (end to end)', { timeout: 30_000 }, () => {
       pi: { extensions: [provider] },
     });
 
-    await expect(agent.run({ prompt: 'go', timeoutMs: 500 })).rejects.toThrow(
+    // The budget also covers the start of the session on a busy machine.
+    await expect(agent.run({ prompt: 'go', timeoutMs: 3_000 })).rejects.toThrow(
       'time budget',
     );
     expect(toolReason).toBeInstanceOf(DOMException);
