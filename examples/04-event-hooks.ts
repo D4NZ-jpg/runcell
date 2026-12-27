@@ -17,6 +17,8 @@ export async function runWithEventHooks(): Promise<z.infer<typeof planSchema>> {
       onFileChange: file => process.stderr.write(`changed ${file.path}\n`),
       onRepair: repair =>
         process.stderr.write(`repair #${repair.attempt}: ${repair.reason}\n`),
+      onFinish: event =>
+        process.stderr.write(`\nfinished: ${event.finishReason}\n`),
     },
   });
 
