@@ -67,6 +67,19 @@ const agent = createAgent({
   Registering one throws
   at `createAgent` time.
 
+### Built-in file tools
+
+The `grep` tool uses extended regular expressions by default; `literal: true`
+searches for fixed text. A `glob` without `/` filters filenames at any depth.
+A glob containing `/`, such as `src/**/*.ts`, matches paths relative to the
+search `path` (the workspace root by default). Glob-filtered searches enumerate
+regular files, without following directory symlinks. Search diagnostics are
+reported as errors, not as empty results. The result limit is applied after
+searching. Binary-file handling follows the sandbox's `grep` implementation.
+
+The `ls` tool preserves filename suffixes and spaces, adds `/` to directory
+names, and displays embedded line breaks as `\n` or `\r` escape sequences.
+
 ### Built-in PDF tool
 
 When a run seeds a PDF and the optional peers `pdfjs-dist` and
