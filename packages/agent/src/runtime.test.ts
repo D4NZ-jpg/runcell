@@ -1892,6 +1892,44 @@ describe('defaultRuntime', () => {
     ).toHaveLength(2);
   });
 
+  it('observes rejected cross-realm promises from merged and single listeners', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    const rejectInOtherRealm = () =>
+      runInNewContext(`Promise.reject(new Error('listener failed'))`) as never;
+    installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [
+          { type: 'text-delta', text: 'hello' },
+          { type: 'finish', finishReason: 'stop' },
+        ];
+      },
+    ]);
+    const runtime = await loadRuntime();
+
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const result = await runtime.run(
+        createRuntimeInput(z.object({ ok: z.boolean() }), {
+          agentOptions: {
+            events: {
+              onText: rejectInOtherRealm,
+              onFinish: rejectInOtherRealm,
+            },
+          },
+          runOptions: { events: { onText: rejectInOtherRealm } },
+        }),
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      expect(result.data).toEqual({ ok: true });
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+
+    expect(unhandled).toEqual([]);
+  });
+
   it('never lets throwing event callbacks break the run', async () => {
     installRuntimeMocks([
       agent => {
