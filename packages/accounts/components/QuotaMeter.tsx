@@ -8,17 +8,25 @@ const LOW_PERCENT = 25;
 
 export interface QuotaMeterProps {
   quota: AccountQuota;
+  /** Name of the window, such as "Weekly". */
+  name?: string | undefined;
+  /** The window keeps the account from serving runs. */
+  isBlocking?: boolean | undefined;
   /** Shown instead of the reset time. */
   note?: string | undefined;
 }
 
-export function QuotaMeter({ quota, note }: QuotaMeterProps) {
+export function QuotaMeter({ quota, name, isBlocking, note }: QuotaMeterProps) {
   const left = quotaLeft(quota);
   const isLow = left <= LOW_PERCENT;
   const evenLeft = evenQuotaLeft(quota);
   return (
-    <div className="rc-quota" data-low={isLow || undefined}>
-      <QuotaBar quota={quota}>
+    <div
+      className="rc-quota"
+      data-low={isLow || undefined}
+      data-blocking={isBlocking ? true : undefined}
+    >
+      <QuotaBar quota={quota} name={name}>
         {evenLeft !== undefined && left > 0 && (
           <span
             className="rc-pace"
@@ -28,18 +36,20 @@ export function QuotaMeter({ quota, note }: QuotaMeterProps) {
         )}
       </QuotaBar>
       <div>
+        {name && <span className="rc-window">{name}</span>}
         <strong>
           {isLow && left > 0 && 'Low, '}
           {left}% left
         </strong>
         {note ? (
           <span>{note}</span>
+        ) : quota.resetsAt ? (
+          <time dateTime={quota.resetsAt}>
+            {isBlocking ? 'Blocks runs until' : 'Resets'}{' '}
+            {formatDate(quota.resetsAt)}
+          </time>
         ) : (
-          quota.resetsAt && (
-            <time dateTime={quota.resetsAt}>
-              Resets {formatDate(quota.resetsAt)}
-            </time>
-          )
+          isBlocking && <span>Blocks runs, reset unknown</span>
         )}
       </div>
     </div>
@@ -48,9 +58,11 @@ export function QuotaMeter({ quota, note }: QuotaMeterProps) {
 
 export function QuotaBar({
   quota,
+  name,
   children,
 }: {
   quota: AccountQuota;
+  name?: string | undefined;
   children?: ReactNode;
 }) {
   const left = quotaLeft(quota);
@@ -59,7 +71,7 @@ export function QuotaBar({
       className="rc-bar"
       data-low={left <= LOW_PERCENT || undefined}
       role="meter"
-      aria-label="Quota left"
+      aria-label={name ? `${name} quota left` : 'Quota left'}
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={left}

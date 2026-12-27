@@ -6,7 +6,12 @@ import { AccountsPanel } from '../components/AccountsPanel.js';
 import { AccountsTile } from '../components/AccountsTile.js';
 import { ConnectAccountDialog } from '../components/ConnectAccountDialog.js';
 import { CopyableCode } from '../components/CopyableCode.js';
-import type { AccountsAction, DeviceLogin } from './protocol.js';
+import { formatDate } from '../components/format.js';
+import type {
+  AccountsAction,
+  AccountsSnapshot,
+  DeviceLogin,
+} from './protocol.js';
 import { useAccounts, useConnectAccount } from './react.js';
 import { setup } from './testing.fixture.js';
 
@@ -67,6 +72,8 @@ describe('AccountsPanel', () => {
     action: AccountsAction['action'],
     respond: () => Promise<Response>,
   ) => Promise<Response>;
+  /** Answers a `GET`, with the handler's response on hand. */
+  let onSnapshot: (respond: () => Promise<Response>) => Promise<Response>;
 
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -79,6 +86,7 @@ describe('AccountsPanel', () => {
     };
     isOffline = false;
     onAction = (_, respond) => respond();
+    onSnapshot = respond => respond();
     container = document.body.appendChild(document.createElement('div'));
     root = createRoot(container);
   });
@@ -146,7 +154,9 @@ describe('AccountsPanel', () => {
       const request = new Request(new URL(url, 'https://app.test'), rest);
       const handler = handlers[new URL(request.url).pathname];
       if (!handler) throw new Error(`No handler for ${url}`);
-      if (request.method !== 'POST') return handler.GET(request);
+      if (request.method !== 'POST') {
+        return onSnapshot(() => handler.GET(request));
+      }
       const { action } = (await request.clone().json()) as AccountsAction;
       return onAction(action, () => handler.POST(request));
     });
@@ -341,6 +351,64 @@ describe('AccountsPanel', () => {
     expect(
       container.querySelector('[role=meter] .rc-pace')?.getAttribute('title'),
     ).toBe('Even pace: 40% would be left now');
+  });
+
+  it('shows the quota of a server on 0.1.0 as one window, blocking without a reset', async () => {
+    const context = setup();
+    await context.add('a');
+    context.fake.quota.set('a', { usedPercent: 100, resetsAt: null });
+    await context.accounts.check();
+    onSnapshot = async respond => {
+      const snapshot = (await (await respond()).json()) as AccountsSnapshot;
+      return Response.json({
+        ...snapshot,
+        accounts: snapshot.accounts.map(({ quotas: _, ...account }) => account),
+      });
+    };
+    await render(context);
+    await until(() => text().includes('0% left'));
+
+    const meters = [...container.querySelectorAll('[role=meter]')];
+    expect(meters.map(meter => meter.getAttribute('aria-label'))).toEqual([
+      'Quota left',
+    ]);
+    expect(text()).toContain('Blocks runs, reset unknown');
+  });
+
+  it('shows a meter for each window, and which one blocks', async () => {
+    const context = setup();
+    await context.add('a');
+    const hour = 3_600_000;
+    const shortReset = new Date(Date.now() + 2 * hour);
+    context.fake.quota.set('a', {
+      usedPercent: 100,
+      resetsAt: shortReset,
+      windows: [
+        {
+          windowSeconds: 7 * 24 * 3600,
+          usedPercent: 31,
+          resetsAt: new Date(Date.now() + 100 * hour),
+        },
+        { windowSeconds: 5 * 3600, usedPercent: 100, resetsAt: shortReset },
+      ],
+    });
+    await context.accounts.check();
+    await render(context);
+    await until(() => text().includes('Weekly'));
+
+    const meters = [...container.querySelectorAll('[role=meter]')];
+    expect(
+      meters.map(meter => [
+        meter.getAttribute('aria-label'),
+        meter.getAttribute('aria-valuenow'),
+      ]),
+    ).toEqual([
+      ['5 hours quota left', '0'],
+      ['Weekly quota left', '69'],
+    ]);
+    expect(text()).toContain(
+      `Blocks runs until ${formatDate(shortReset.toISOString())}`,
+    );
   });
 
   it('waits for the approval when the browser clock is ahead', async () => {

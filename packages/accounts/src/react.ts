@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Account,
   AccountPool,
+  AccountQuotaWindow,
   AccountsAction,
   AccountsSnapshot,
   DeviceLogin,
@@ -66,7 +67,7 @@ export function useAccounts({
       const next = await request<AccountsSnapshot>(endpoint);
       // A slower, older answer must not replace a newer one.
       if (turn !== latest.current) return;
-      setSnapshot(next);
+      setSnapshot({ ...next, accounts: next.accounts.map(withQuotas) });
       setHasFailed(false);
     } catch {
       if (turn === latest.current) setHasFailed(true);
@@ -107,6 +108,20 @@ export function useAccounts({
     isStale: hasFailed,
     refresh,
     actions,
+  };
+}
+
+/** A server on 0.1.0 sends `quota` and no `quotas`. */
+function withQuotas(account: Account): Account {
+  const { quota, quotas, status } = account as Omit<Account, 'quotas'> & {
+    quotas?: AccountQuotaWindow[];
+  };
+  if (quotas) return account;
+  return {
+    ...account,
+    quotas: quota
+      ? [{ ...quota, windowSeconds: null, isBlocking: status === 'exhausted' }]
+      : [],
   };
 }
 

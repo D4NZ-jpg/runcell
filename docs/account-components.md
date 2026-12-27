@@ -129,12 +129,15 @@ Shows the status of an account. See
 
 The bar shows how much quota is left. The line shows how much would be left at
 an even pace. If the bar ends before the line, the quota will run out before it
-resets.
+resets. `AccountRow` shows one meter for each window of `account.quotas`,
+named after its length, and says which one keeps the account from serving
+runs.
 
 <AccountsDemo name="quota" />
 
 ```tsx
 <QuotaMeter quota={account.quota} />
+<QuotaMeter quota={window} name="Weekly" isBlocking={window.isBlocking} />
 ```
 
 ::: details Source of `QuotaMeter`
