@@ -7,22 +7,24 @@ import { shellQuote } from './pi-utils';
  * Pi runs on the host with its working directory pointed at the local mirror,
  * but the only thing it reads from that directory is its own resource
  * configuration: the `.pi` and `.agents` directories (skills, prompts, themes,
- * extensions) and the root-level agent context files (`AGENTS.md`). The model
- * never reads workspace source through the host — file reads, directory
- * listings, and greps all run as tools against the sandbox. Mirroring the whole
- * sandbox workspace to the host would therefore copy files Pi never looks at,
- * one `readBinaryFile` round-trip per file. For a real project that has been
- * cloned and had its dependencies installed (hundreds of thousands of files
- * under `node_modules`) that makes session startup take hours. The mirror is
- * consequently scoped to exactly the paths Pi's resource loader consults.
+ * extensions, system prompt files) and the root-level agent context files
+ * (`AGENTS.md`). The model never reads workspace source through the host —
+ * file reads, directory listings, and greps all run as tools against the
+ * sandbox. Mirroring the whole sandbox workspace to the host would therefore
+ * copy files Pi never looks at, one `readBinaryFile` round-trip per file. For
+ * a real project that has been cloned and had its dependencies installed
+ * (hundreds of thousands of files under `node_modules`) that makes session
+ * startup take hours. The mirror is consequently scoped to exactly the paths
+ * Pi's resource loader consults.
  *
  * Within those config directories, symlinks are resolved and their targets
  * copied as real files. `.agents/skills` is frequently a symlink to a `skills`
  * directory living elsewhere in the workspace; a mirrored symlink would dangle
  * because its target falls outside the scoped mirror, so the linked content is
- * walked and copied verbatim instead. This needs `find -L`; the virtual
- * sandbox's `find` has no `-L` and cannot list through links at all, so on the
- * virtual sandbox links inside the config directories are not mirrored.
+ * walked and copied verbatim instead. Links are followed by the sandbox's own
+ * `find -L`, which also detects link loops. The virtual sandbox's `find` has
+ * no `-L` and does not descend into links at all: there, only regular files
+ * and directories are mirrored and links are skipped.
  *
  * The context file names are the candidates of Pi's `loadContextFileFromDir`;
  * every one present is mirrored and Pi applies its own precedence.
@@ -35,6 +37,15 @@ const PI_CONTEXT_FILENAMES = [
   'CLAUDE.md',
   'CLAUDE.MD',
 ] as const;
+
+/*
+ * GNU `find -L` reports a link loop, skips it, and exits 1 at the end with
+ * the listing otherwise complete; BSD `find` skips loops silently with exit
+ * 0. The diagnostic is matched under `LC_ALL=C` so a loop does not fail the
+ * sync while every other `find` error still does.
+ */
+const FIND_LOOP_DIAGNOSTIC =
+  /^find: (File system loop detected|Symbolic link .* is part of a loop in the directory hierarchy)/;
 
 function normalizeRelativePath(inputPath: string): string {
   const normalized = inputPath.split(path.posix.sep).join(path.sep);
@@ -53,21 +64,22 @@ function normalizeRelativePath(inputPath: string): string {
   return relative;
 }
 
-async function readCommandOutput(
-  sandbox: Experimental_SandboxSession,
-  command: string,
-): Promise<string> {
-  const result = await sandbox.run({ command });
-  if (result.exitCode != null && result.exitCode !== 0) {
-    throw new Error(
-      result.stderr ||
-        result.stdout ||
-        `Sandbox command failed with exit code ${result.exitCode}`,
-    );
-  }
-  return result.stdout;
+function isLoopOnlyFailure(stderr: string): boolean {
+  const lines = stderr.split('\n').filter(line => line !== '');
+  return lines.length > 0 && lines.every(line => FIND_LOOP_DIAGNOSTIC.test(line));
 }
 
+/*
+ * One command lists the config subtrees as NUL-delimited `directories` and
+ * `files` sections, parsed in TypeScript because POSIX sh (dash) has no
+ * `read -d`, then the root-level context files. `find -L` is used where the
+ * sandbox's `find` accepts it. The `find` statuses are checked at the end so
+ * a GNU loop diagnostic does not cut the listing short; any other failed
+ * step fails the sync instead of reconciling against a partial listing. Two
+ * concessions to the virtual shell: it misroutes `2>&1`, so the probe uses
+ * separate redirections, and it gives an assignment the status of the
+ * command before it, hence the trailing `true` of each group.
+ */
 async function listRemoteWorkspaceEntries(
   sandbox: Experimental_SandboxSession,
   sandboxWorkDir: string,
@@ -75,37 +87,39 @@ async function listRemoteWorkspaceEntries(
   const contextPredicate = PI_CONTEXT_FILENAMES.map(
     name => `-name ${shellQuote(name)}`,
   ).join(' -o ');
-
-  // Enumerate only the `.pi`/`.agents` config subtrees plus the root-level
-  // context files — never the rest of the workspace. The output is two
-  // NUL-delimited sections parsed here, because POSIX sh (dash) has no
-  // `read -d`. `find -L` dereferences symlinks so that linked targets (e.g.
-  // `.agents/skills` pointing elsewhere) are walked and reported through the
-  // symlinked path; it is used only where the sandbox's `find` accepts it
-  // (probed with separate redirections: the virtual sandbox misroutes `2>&1`).
-  // Every step is chained so a failed enumeration fails the sync instead of
-  // reconciling against a partial listing.
-  const listCommand = [
+  const command = [
     `cd ${shellQuote(sandboxWorkDir)}`,
+    '{ find -L . -maxdepth 0 >/dev/null 2>/dev/null && follow=-L || follow=; true; }',
     'set --',
     ...PI_CONFIG_DIRS.map(
       dir => `{ [ ! -d ./${dir} ] || set -- "$@" ./${dir}; }`,
     ),
-    'follow=$(find -L . -maxdepth 0 >/dev/null 2>/dev/null && printf %s -L; true)',
     `printf 'directories\\0'`,
-    '{ [ $# -eq 0 ] || find $follow "$@" -type d -print0; }',
+    '{ [ $# -eq 0 ] || LC_ALL=C find $follow "$@" -type d -print0; directories=$?; true; }',
     `printf 'files\\0'`,
-    '{ [ $# -eq 0 ] || find $follow "$@" -type f -print0; }',
-    `find $follow . -maxdepth 1 -type f \\( ${contextPredicate} \\) -print0`,
+    '{ [ $# -eq 0 ] || LC_ALL=C find $follow "$@" -type f -print0; files=$?; true; }',
+    `find . -maxdepth 1 -type f \\( ${contextPredicate} \\) -print0`,
+    '[ "$directories" -eq 0 ]',
+    '[ "$files" -eq 0 ]',
   ].join(' && ');
 
-  const output = await readCommandOutput(sandbox, listCommand);
+  const result = await sandbox.run({ command });
+  if (
+    result.exitCode != null &&
+    result.exitCode !== 0 &&
+    !isLoopOnlyFailure(result.stderr)
+  ) {
+    throw new Error(
+      result.stderr ||
+        result.stdout ||
+        `Sandbox command failed with exit code ${result.exitCode}`,
+    );
+  }
 
   const directories: string[] = [];
   const files: string[] = [];
   let section: string[] | undefined;
-
-  for (const record of output.split('\0')) {
+  for (const record of result.stdout.split('\0')) {
     if (record === 'directories') section = directories;
     else if (record === 'files') section = files;
     else if (record !== '') {

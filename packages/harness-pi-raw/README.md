@@ -22,6 +22,20 @@ from its journal instead.
 Do not introduce shared logical workspace aliases without resolving the
 process-global VFS collision risk for concurrent isolated sandboxes.
 
+## Workspace mirror
+
+Pi reads its project configuration from a host directory that mirrors the
+sandbox workspace's `.pi` and `.agents` directories and the root-level
+context files (`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`). The mirror is
+listed with the sandbox's own `find -L`, so links inside the config
+directories (for example `.agents/skills` pointing at a `skills` directory
+elsewhere in the workspace) are copied as real files, and `find` cuts link
+loops. The virtual sandbox's `find` has no `-L` and does not descend into
+links: there, links inside `.pi` and `.agents` are skipped and only regular
+files and directories are mirrored. A failed listing fails the sync and
+leaves the mirror untouched. Mirrored extensions are files only; they run
+only with `enableExtensions` in `PiSessionSettings`.
+
 ## Pi upgrade review
 
 Concurrency limits and request observations depend on Pi internals. `pi-provider-gate.ts` wraps the
