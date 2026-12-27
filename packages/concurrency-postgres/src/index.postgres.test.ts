@@ -136,5 +136,55 @@ describe.runIf(Boolean(pgUrl))(
         await repeatableRead.end();
       }
     }, 30_000);
+
+    it('does not return a slot that expired while waiting for the row lock', async () => {
+      const tablePrefix = freshPrefix();
+      const worker = createPostgresConcurrencyLimiter({
+        db,
+        name: 'shared',
+        tablePrefix,
+        maxConcurrent: 1,
+        leaseTtlMs: 1_000,
+        pollIntervalMs: 20,
+      });
+      await worker.release(await worker.acquire(request()));
+
+      const blocker = await db.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT fingerprint FROM "${tablePrefix}_limiters" WHERE limiter = 'shared' FOR UPDATE`,
+        );
+        const pending = worker.acquire(request());
+        const lockWaiters = async () =>
+          (
+            await db.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM pg_stat_activity
+               WHERE wait_event_type = 'Lock' AND query LIKE $1`,
+              [`%"${tablePrefix}_limiters"%FOR UPDATE%`],
+            )
+          ).rows[0]?.n;
+        await expect
+          .poll(lockWaiters, { timeout: 10_000, interval: 20 })
+          .toBe(1);
+        // Hold the lock for longer than the lease TTL.
+        await new Promise(resolve => setTimeout(resolve, 1_200));
+        await blocker.query('COMMIT');
+
+        const lease = await pending;
+        expect(lease.ttlMs).toBeGreaterThan(500);
+        const { rows } = await db.query<{ valid: boolean }>(
+          `SELECT lease_expires_at > now() AS valid FROM "${tablePrefix}_entries" WHERE id = $1`,
+          [lease.id],
+        );
+        expect(rows[0]?.valid).toBe(true);
+        await expect(worker.acquire(request(200))).rejects.toBeInstanceOf(
+          ConcurrencyTimeoutError,
+        );
+        await worker.release(lease);
+      } finally {
+        blocker.release(true);
+      }
+    }, 30_000);
   },
 );
