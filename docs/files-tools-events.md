@@ -81,6 +81,15 @@ const agent = createAgent({
 
 ### Built-in file tools
 
+The `read` tool returns a PNG, JPEG, GIF or WebP file as an image the model
+can see, with a text part `Read image file [image/png] (N bytes)`. It detects
+the type from the file's leading bytes, not from its name, so a text file
+named `.png` is still returned as text. Images over 5 MB are not read; the
+model gets a text that names the size and the limit instead. `onToolResult`
+and the UI message stream receive only the text part, never the image data.
+For a model without image input, Pi replaces the image part with a
+placeholder text; the run does not fail.
+
 The `grep` tool uses extended regular expressions by default; `literal: true`
 searches for fixed text. Its `glob` filters basenames at any depth, such as
 `*.ts`. Globs containing `/` are rejected: use `path: 'src'` and `glob: '*.ts'`

@@ -364,6 +364,11 @@ the tool still runs (for example after `submitResult` was accepted). Pass it to
 Reserved tool names: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `find`, `ls`,
 `submitResult`, `fileChange`, `readPdfPages`.
 
+The built-in `read` tool returns PNG, JPEG, GIF and WebP files (detected from
+their bytes) as image parts up to 5 MB, with a text summary that is all
+`onToolResult` and the UI message stream receive. See
+[Built-in file tools](./files-tools-events.md#built-in-file-tools).
+
 ### `toolContent(parts): ToolContent`
 
 Builds an explicit multi-part result for a host tool. Return it from `execute()`

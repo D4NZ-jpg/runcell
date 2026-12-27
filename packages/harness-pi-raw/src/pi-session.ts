@@ -62,7 +62,12 @@ import {
   type PiTranslatorState,
 } from './pi-translate';
 import { toolSpecToTypeBoxParameters } from './pi-typebox-adapter';
-import { isToolContent, toPiToolResultContent } from './tool-content';
+import {
+  isToolContent,
+  MAX_IMAGE_BYTES,
+  toPiToolResultContent,
+  type ToolContentImageMediaType,
+} from './tool-content';
 import {
   extractUserText,
   frameInstructions,
@@ -1875,6 +1880,51 @@ function asPiToolResult(text: string): AgentToolResult<unknown> {
   };
 }
 
+const PNG_SIGNATURE = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+]);
+const JPEG_SIGNATURE = Buffer.from([0xff, 0xd8, 0xff]);
+
+/**
+ * The image type a file's leading bytes declare, so a text file with an
+ * image extension stays text and an image with no extension is still seen.
+ */
+function detectImageMimeType(
+  bytes: Buffer,
+): ToolContentImageMediaType | undefined {
+  if (bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return 'image/png';
+  if (bytes.subarray(0, 3).equals(JPEG_SIGNATURE)) return 'image/jpeg';
+  const ascii = bytes.subarray(0, 12).toString('latin1');
+  if (ascii.startsWith('GIF87a') || ascii.startsWith('GIF89a')) {
+    return 'image/gif';
+  }
+  if (ascii.startsWith('RIFF') && ascii.slice(8, 12) === 'WEBP') {
+    return 'image/webp';
+  }
+  return undefined;
+}
+
+function readImageToolResult(
+  bytes: Buffer,
+  mimeType: ToolContentImageMediaType,
+): AgentToolResult<unknown> {
+  if (bytes.byteLength > MAX_IMAGE_BYTES) {
+    return asPiToolResult(
+      `Image file [${mimeType}] is ${bytes.byteLength} bytes; images over ${MAX_IMAGE_BYTES} bytes (5 MB) cannot be read.`,
+    );
+  }
+  return {
+    content: [
+      {
+        type: 'text',
+        text: `Read image file [${mimeType}] (${bytes.byteLength} bytes)`,
+      },
+      { type: 'image', data: bytes.toString('base64'), mimeType },
+    ],
+    details: undefined,
+  };
+}
+
 async function maybeDenyPiBuiltinTool(input: {
   toolCallId: string;
   nativeName: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
@@ -1918,7 +1968,8 @@ function buildBuiltinToolDefinition(input: {
       return defineTool({
         name: 'read',
         label: 'read',
-        description: 'Read file contents.',
+        description:
+          'Read file contents. PNG, JPEG, GIF and WebP files are returned as images you can see.',
         parameters: Type.Object({ file_path: Type.String() }),
         async execute(toolCallId, params) {
           const denied = await maybeDenyPiBuiltinTool({
@@ -1928,7 +1979,10 @@ function buildBuiltinToolDefinition(input: {
           });
           if (denied) return denied;
           const buf = await input.remoteOps.readBuffer(params.file_path);
-          return asPiToolResult(buf.toString('utf8'));
+          const imageMimeType = detectImageMimeType(buf);
+          return imageMimeType
+            ? readImageToolResult(buf, imageMimeType)
+            : asPiToolResult(buf.toString('utf8'));
         },
       });
     case 'write':
