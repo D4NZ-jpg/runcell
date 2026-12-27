@@ -15,13 +15,13 @@ import type { SandboxOption } from './sandbox.js';
 import type { Sandbox } from './sandbox-handle.js';
 import type { Thread } from './thread.js';
 
-/**
- * A host-side tool the agent can call. The result is returned to the model.
- */
 export type AgentSchema<TOutput = unknown> = StandardSchemaV1<unknown, TOutput>;
 export type InferSchemaOutput<TSchema extends AgentSchema> =
   StandardSchemaV1.InferOutput<TSchema>;
 
+/**
+ * A host-side tool the agent can call. The result is returned to the model.
+ */
 export interface ToolDefinition<TSchema extends AgentSchema = AgentSchema> {
   description: string;
   schema: TSchema;
@@ -258,8 +258,8 @@ export interface RunOptionsBase<W extends string = string> {
    */
   timeoutMs?: number;
   /**
-   * Per-run concurrency selection: a workload, metadata, or a different
-   * limiter. Requires a limiter on the run, the agent, or the parent run.
+   * Per-run workload and metadata selection on the agent's or inherited limiter.
+   * Configure another agent to use a different limiter.
    */
   concurrency?: RunConcurrencyOptions<W>;
   /**
