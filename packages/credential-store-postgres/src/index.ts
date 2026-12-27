@@ -56,9 +56,9 @@ export interface PostgresCredentialStoreOptions {
    * Per-transaction `lock_timeout` in milliseconds. `0` (the default)
    * waits indefinitely: concurrent `withLock` calls queue on the row lock,
    * which is what the `CredentialStore` contract requires. Set a positive
-   * value only as a last-resort guard against a wedged holder in another
-   * process; on expiry the call rejects with Postgres error `55P03`. Calls
-   * from the same process queue in memory before they take the row lock.
+   * value only as a last-resort guard against a wedged holder; on expiry
+   * the call rejects with an error whose `code` is `55P03`, whether it
+   * waited on the row lock or on a call in this process.
    */
   lockTimeoutMs?: number;
 
@@ -333,14 +333,42 @@ export function createPostgresCredentialStore(
   };
 
   /**
+   * Wait for `previous` to settle, for at most `lockTimeoutMs` when it is
+   * positive: the wait in this process rejects like the row lock would.
+   */
+  const turn = (key: string, previous: Promise<unknown>): Promise<unknown> => {
+    if (lockTimeoutMs <= 0) return previous;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(
+          Object.assign(
+            new Error(
+              `Timed out after ${lockTimeoutMs}ms waiting for the lock on ` +
+                `key ${JSON.stringify(key)} held in this process.`,
+            ),
+            { code: '55P03' },
+          ),
+        );
+      }, lockTimeoutMs);
+      void previous.then(() => {
+        clearTimeout(timer);
+        resolve(undefined);
+      });
+    });
+  };
+
+  /**
    * Run `task` after the previous call for `key` in this process has
    * settled, so two calls never refresh with the same token: a call whose
    * connection fails must not run on the cache while another call for the
    * key is still inside its transaction.
    */
   const queued = <T>(key: string, task: () => Promise<T>): Promise<T> => {
-    const call = (queues.get(key) ?? Promise.resolve()).then(task);
-    const tail = call
+    const previous = queues.get(key) ?? Promise.resolve();
+    const call = turn(key, previous).then(task);
+    // A waiter that gave up must not let the next one overtake the holder.
+    const tail = previous
+      .then(() => call)
       .catch(() => undefined)
       .then(() => {
         if (queues.get(key) === tail) queues.delete(key);

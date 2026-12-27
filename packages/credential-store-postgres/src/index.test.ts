@@ -234,6 +234,40 @@ describe('createPostgresCredentialStore', () => {
     ).toBe(true);
   });
 
+  it('applies lockTimeoutMs to a wait on a call in this process', async () => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({
+      pool: db.pool,
+      lockTimeoutMs: 50,
+    });
+    const order: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const held = store.withLock('k', async () => {
+      order.push('holder-in');
+      await gate;
+      order.push('holder-out');
+      return { result: 0 };
+    });
+
+    const timedOut = store.withLock('k', async () => {
+      order.push('waiter-in');
+      return { result: 0 };
+    });
+    await expect(timedOut).rejects.toMatchObject({ code: '55P03' });
+
+    // A call that arrives after the timeout still waits for the holder.
+    const later = store.withLock('k', async () => {
+      order.push('later-in');
+      return { result: 0 };
+    });
+    release();
+    await Promise.all([held, later]);
+    expect(order).toEqual(['holder-in', 'holder-out', 'later-in']);
+  });
+
   it('serves the last-known blob when the store is unreachable', async () => {
     const db = createFakeDb();
     const store = createPostgresCredentialStore({ pool: db.pool });
@@ -839,6 +873,54 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
       await Promise.all([held, waited]);
       expect(order).toEqual(['holder-in', 'holder-out', 'waiter-in']);
       expect(holdRelease).toHaveBeenCalled();
+    } finally {
+      await pool.query(`DROP TABLE IF EXISTS "${table}"`);
+      await pool.end();
+    }
+  });
+
+  it('rejects waiters with 55P03 after lockTimeoutMs, in and across stores', async () => {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString: pgUrl, max: 10 });
+    const table = `runcell_credentials_test_t_${Date.now()}`;
+    const options = { pool, table, lockTimeoutMs: 100 };
+    const store = createPostgresCredentialStore(options);
+    const other = createPostgresCredentialStore(options);
+
+    try {
+      await store.withLock('k', async () => ({ result: 0 }));
+      const order: string[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      const held = store.withLock('k', async () => {
+        order.push('holder-in');
+        await gate;
+        return { result: 0 };
+      });
+      await new Promise(resolve => setTimeout(resolve, 50));
+
+      const waiters = [store, other].map(waiter =>
+        waiter.withLock('k', async () => {
+          order.push('waiter-in');
+          return { result: 0 };
+        }),
+      );
+      for (const waiter of waiters) {
+        await expect(waiter).rejects.toMatchObject({ code: '55P03' });
+      }
+      expect(order).toEqual(['holder-in']);
+
+      release();
+      await held;
+      for (const later of [store, other]) {
+        await later.withLock('k', async () => {
+          order.push('later-in');
+          return { result: 0 };
+        });
+      }
+      expect(order).toEqual(['holder-in', 'later-in', 'later-in']);
     } finally {
       await pool.query(`DROP TABLE IF EXISTS "${table}"`);
       await pool.end();
