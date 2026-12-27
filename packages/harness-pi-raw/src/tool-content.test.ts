@@ -208,6 +208,35 @@ describe('toolContent', () => {
       ]),
     ).toThrowError(/part 1/);
   });
+
+  it('reads image data once so a changing accessor cannot bypass validation', () => {
+    let reads = 0;
+    const part = {
+      type: 'image' as const,
+      mediaType: PNG,
+      get data() {
+        reads += 1;
+        return reads <= 5 ? 'AA==' : '!';
+      },
+    };
+    const out = toolContent([part]);
+    expect(reads).toBe(1);
+    expect(out.content[0]).toEqual({
+      type: 'image',
+      data: 'AA==',
+      mediaType: PNG,
+    });
+    expect(isToolContent(out)).toBe(true);
+  });
+
+  it('rejects sparse arrays instead of freezing holes', () => {
+    expect(() => toolContent(new Array(1))).toThrowError(
+      /part 0 is not an object/,
+    );
+    const partial: Array<{ type: 'text'; text: string }> = [];
+    partial[1] = { type: 'text', text: 'late' };
+    expect(() => toolContent(partial)).toThrowError(/part 0 is not an object/);
+  });
 });
 
 describe('isToolContent', () => {
@@ -300,6 +329,21 @@ describe('isToolContent', () => {
     // be reinterpreted as tool content.
     expect(
       isToolContent([{ type: 'image', data: 'AAAA', mediaType: PNG }]),
+    ).toBe(false);
+  });
+
+  it('rejects sparse content arrays', () => {
+    expect(
+      isToolContent({
+        type: TOOL_CONTENT_TYPE,
+        version: 1,
+        content: new Array(1),
+      }),
+    ).toBe(false);
+    const partial: unknown[] = [];
+    partial[1] = { type: 'text', text: 'late' };
+    expect(
+      isToolContent({ type: TOOL_CONTENT_TYPE, version: 1, content: partial }),
     ).toBe(false);
   });
 });
