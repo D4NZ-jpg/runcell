@@ -68,9 +68,10 @@ function attachmentPath(
   const base = ((file.filename ?? '').split(/[/\\]/).at(-1) ?? '')
     .replace(/[^A-Za-z0-9._-]/g, '_')
     .replace(/^\.+/, '');
+  const mediaType = file.mediaType?.toLowerCase();
   const extension =
-    file.mediaType !== undefined
-      ? MEDIA_TYPE_EXTENSIONS[file.mediaType.toLowerCase()]
+    mediaType !== undefined && Object.hasOwn(MEDIA_TYPE_EXTENSIONS, mediaType)
+      ? MEDIA_TYPE_EXTENSIONS[mediaType]
       : undefined;
   const name =
     base.length > 0

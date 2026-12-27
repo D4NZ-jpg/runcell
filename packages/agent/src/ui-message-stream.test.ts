@@ -407,6 +407,24 @@ describe('uiChatMessagesToRunInput', () => {
     expect(files[0]?.bytes).toEqual(new TextEncoder().encode('a,b'));
   });
 
+  it.each(['constructor', '__proto__', 'toString', 'unknown/type'])(
+    'uses an extensionless generated path for media type %s',
+    mediaType => {
+      const messages: UIChatMessage[] = [
+        {
+          role: 'user',
+          parts: [{ type: 'file', url: 'data:,x', mediaType }],
+        },
+      ];
+      expect(uiChatMessageAttachments(messages)[0]?.path).toBe(
+        'attachments/attachment-1',
+      );
+      expect(uiChatMessagesToRunInput(messages).files[0]?.path).toBe(
+        'attachments/attachment-1',
+      );
+    },
+  );
+
   it('decodes non-base64 data URLs', () => {
     const { files } = uiChatMessagesToRunInput([
       {
