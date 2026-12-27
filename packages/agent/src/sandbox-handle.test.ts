@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { HarnessV1NetworkSandboxSession } from '@ai-sdk/harness';
 import { HARNESS_ID } from '@local/harness-pi-raw';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -35,6 +36,63 @@ async function withSandbox(fn: (sandbox: Sandbox) => Promise<void> | void) {
     await fn(sandbox);
   } finally {
     await sandbox.destroy();
+  }
+}
+
+/**
+ * A custom-provider session shaped like user code: a class whose
+ * `defaultWorkingDirectory` getter reads a `#private` field, with `run` on the
+ * prototype and the lifecycle methods as own properties.
+ */
+class PrivateFieldSession implements HarnessV1NetworkSandboxSession {
+  readonly #inner: HarnessV1NetworkSandboxSession;
+  readonly #cwd: string;
+  readonly id: string;
+  readonly description: string;
+  readonly ports: HarnessV1NetworkSandboxSession['ports'];
+  readonly readFile: HarnessV1NetworkSandboxSession['readFile'];
+  readonly readBinaryFile: HarnessV1NetworkSandboxSession['readBinaryFile'];
+  readonly readTextFile: HarnessV1NetworkSandboxSession['readTextFile'];
+  readonly writeFile: HarnessV1NetworkSandboxSession['writeFile'];
+  readonly writeBinaryFile: HarnessV1NetworkSandboxSession['writeBinaryFile'];
+  readonly writeTextFile: HarnessV1NetworkSandboxSession['writeTextFile'];
+  readonly stat: HarnessV1NetworkSandboxSession['stat'];
+  readonly listDirectory: HarnessV1NetworkSandboxSession['listDirectory'];
+  readonly deleteFile: HarnessV1NetworkSandboxSession['deleteFile'];
+  readonly spawn: HarnessV1NetworkSandboxSession['spawn'];
+  readonly getPortEndpoint: HarnessV1NetworkSandboxSession['getPortEndpoint'];
+  readonly restricted: HarnessV1NetworkSandboxSession['restricted'];
+  readonly stop: HarnessV1NetworkSandboxSession['stop'];
+  readonly destroy: HarnessV1NetworkSandboxSession['destroy'];
+
+  constructor(inner: HarnessV1NetworkSandboxSession) {
+    this.#inner = inner;
+    this.#cwd = inner.defaultWorkingDirectory;
+    this.id = inner.id;
+    this.description = inner.description;
+    this.ports = inner.ports;
+    this.readFile = inner.readFile.bind(inner);
+    this.readBinaryFile = inner.readBinaryFile.bind(inner);
+    this.readTextFile = inner.readTextFile.bind(inner);
+    this.writeFile = inner.writeFile.bind(inner);
+    this.writeBinaryFile = inner.writeBinaryFile.bind(inner);
+    this.writeTextFile = inner.writeTextFile.bind(inner);
+    this.stat = inner.stat.bind(inner);
+    this.listDirectory = inner.listDirectory.bind(inner);
+    this.deleteFile = inner.deleteFile.bind(inner);
+    this.spawn = inner.spawn.bind(inner);
+    this.getPortEndpoint = inner.getPortEndpoint.bind(inner);
+    this.restricted = inner.restricted.bind(inner);
+    this.stop = inner.stop.bind(inner);
+    this.destroy = inner.destroy.bind(inner);
+  }
+
+  get defaultWorkingDirectory(): string {
+    return this.#cwd;
+  }
+
+  run(options: Parameters<HarnessV1NetworkSandboxSession['run']>[0]) {
+    return this.#inner.run(options);
   }
 }
 
@@ -406,6 +464,116 @@ describe('agent reuse', () => {
       expect(alive.stdout.trim()).toBe('alive');
       expect(await sandbox.readTextFile('shared.txt')).toBe('from agent');
     });
+  });
+
+  it('reuses a session whose getters read private fields', async () => {
+    const base = await createSandboxProvider({
+      type: 'virtual',
+    }).createSession();
+    const provider: SandboxProvider = {
+      specificationVersion: 'harness-sandbox-v1',
+      providerId: 'private-custom',
+      createSession: () => Promise.resolve(new PrivateFieldSession(base)),
+    };
+
+    const sandbox = await createSandbox({ type: 'custom', provider });
+    try {
+      const internals = getSandboxInternals(sandbox);
+      if (!internals) throw new Error('expected sandbox internals');
+      const reused =
+        await createReusedSandboxProvider(internals).createSession();
+      expect(reused.defaultWorkingDirectory).toBe(base.defaultWorkingDirectory);
+      expect('restricted' in reused).toBe(true);
+      expect('setNetworkPolicy' in reused).toBe('setNetworkPolicy' in base);
+      await reused.writeTextFile({
+        path: `${reused.defaultWorkingDirectory}/${HARNESS_ID}-${internals.sessionToken}/shared.txt`,
+        content: 'from agent',
+      });
+      expect(await sandbox.readTextFile('shared.txt')).toBe('from agent');
+    } finally {
+      await sandbox.destroy();
+    }
+  });
+
+  it('neutralizes stop and destroy on a frozen session', async () => {
+    const base = await createSandboxProvider({
+      type: 'virtual',
+    }).createSession();
+    const stop = vi.fn(() => base.stop());
+    const destroy = vi.fn(() => base.destroy());
+    const frozen = Object.freeze(
+      Object.assign(new PrivateFieldSession(base), { stop, destroy }),
+    );
+    const provider: SandboxProvider = {
+      specificationVersion: 'harness-sandbox-v1',
+      providerId: 'frozen-custom',
+      createSession: () => Promise.resolve(frozen),
+    };
+
+    const sandbox = await createSandbox({ type: 'custom', provider });
+    try {
+      const internals = getSandboxInternals(sandbox);
+      if (!internals) throw new Error('expected sandbox internals');
+      const reused =
+        await createReusedSandboxProvider(internals).createSession();
+      await reused.stop();
+      await reused.destroy();
+      expect(stop).not.toHaveBeenCalled();
+      expect(destroy).not.toHaveBeenCalled();
+      expect((await reused.run({ command: 'echo alive' })).stdout.trim()).toBe(
+        'alive',
+      );
+    } finally {
+      await sandbox.destroy();
+    }
+    expect(destroy).toHaveBeenCalledOnce();
+  });
+
+  it('reuses a session that exposes its members only through Proxy traps', async () => {
+    const base = await createSandboxProvider({
+      type: 'virtual',
+    }).createSession();
+    const stop = vi.fn(() => base.stop());
+    const destroy = vi.fn(() => base.destroy());
+    const session = new Proxy({} as HarnessV1NetworkSandboxSession, {
+      get(_target, property) {
+        if (property === 'stop') return stop;
+        if (property === 'destroy') return destroy;
+        const value = Reflect.get(base, property) as unknown;
+        return typeof value === 'function'
+          ? (value as (...args: unknown[]) => unknown).bind(base)
+          : value;
+      },
+      has(_target, property) {
+        return property in base;
+      },
+    });
+    const provider: SandboxProvider = {
+      specificationVersion: 'harness-sandbox-v1',
+      providerId: 'proxy-custom',
+      createSession: () => Promise.resolve(session),
+    };
+
+    const sandbox = await createSandbox({ type: 'custom', provider });
+    try {
+      const internals = getSandboxInternals(sandbox);
+      if (!internals) throw new Error('expected sandbox internals');
+      const reused =
+        await createReusedSandboxProvider(internals).createSession();
+      expect(reused.defaultWorkingDirectory).toBe(base.defaultWorkingDirectory);
+      expect('restricted' in reused).toBe(true);
+      expect('setNetworkPolicy' in reused).toBe('setNetworkPolicy' in base);
+      expect((await reused.run({ command: 'echo alive' })).stdout.trim()).toBe(
+        'alive',
+      );
+      await reused.stop();
+      await reused.destroy();
+      expect(stop).not.toHaveBeenCalled();
+      expect(destroy).not.toHaveBeenCalled();
+    } finally {
+      await sandbox.destroy();
+    }
+    expect(destroy).toHaveBeenCalledOnce();
   });
 
   it('does not expose reuse state for foreign objects', () => {
