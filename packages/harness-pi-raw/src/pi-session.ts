@@ -1206,6 +1206,20 @@ export async function createPiSession(
       const unsubErr = session.subscribe(raw => {
         const ev = parseNativeEvent(raw);
         if (!ev) return;
+        if (ev.type === 'auto_retry_start') {
+          // Pi is retrying the attempt whose `stopReason: 'error'` we just
+          // latched. The retry's own `message_end` / `auto_retry_end` decides
+          // the turn's outcome, so a recovered transient must not fail the run.
+          terminalError = undefined;
+          return;
+        }
+        if (ev.type === 'auto_retry_end' && ev.success === false) {
+          // The final failed attempt normally re-latches its own
+          // `message_end` error; a retry cancelled during backoff has no such
+          // message, so fall back to Pi's final error.
+          terminalError ??= ev.finalError ?? 'Retry cancelled';
+          return;
+        }
         const err = getPiTerminalError(ev);
         if (err && !terminalError) {
           terminalError = err;
