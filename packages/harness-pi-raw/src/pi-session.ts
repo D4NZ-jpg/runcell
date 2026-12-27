@@ -1474,10 +1474,15 @@ export async function createPiSession(
       unsubscribe?.();
       unsubscribe = undefined;
       await emitPiSessionShutdown(piSession, 'quit');
-      piSession?.dispose();
-      piSession = undefined;
-      workspaceVfs.unmount();
-      await releaseHostRoot();
+      try {
+        piSession?.dispose();
+      } finally {
+        // The harness swallows destroy errors, and a later run can use the same
+        // mount point, so a failed dispose must not leave it mounted.
+        piSession = undefined;
+        workspaceVfs.unmount();
+        await releaseHostRoot();
+      }
     },
 
     doStop,
