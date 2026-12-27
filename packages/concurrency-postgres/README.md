@@ -88,7 +88,9 @@ If the database role cannot run DDL, do these steps:
 The first worker stores the limits for a `name`. A worker with different
 limits fails with `ConcurrencyConfigError`, so workers never apply
 inconsistent rules. To change the limits, use a new `name`. Alternatively,
-deploy all workers together with `onConflict: 'replace'`.
+deploy all workers together with `onConflict: 'replace'`. Requests that
+workers with the old limits already run finish and release their slots.
+Their waiting requests fail and leave the queue.
 
 ## Guarantees
 

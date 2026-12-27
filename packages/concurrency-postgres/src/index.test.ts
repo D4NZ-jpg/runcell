@@ -398,6 +398,45 @@ describe('createPostgresConcurrencyLimiter', () => {
     await other.release(await other.acquire(request(undefined)));
   });
 
+  it('lets workers with replaced limits release their slots and leave the queue', async () => {
+    const tablePrefix = freshPrefix();
+    const old = limiter({ maxConcurrent: 2 }, { tablePrefix });
+    // Polls far apart, so the test aborts it before its next check.
+    const oldSlowPoll = limiter(
+      { maxConcurrent: 2 },
+      { tablePrefix, pollIntervalMs: 2_000, queueEntryTtlMs: 5_000 },
+    );
+    const held = await Promise.all([
+      old.acquire(request(undefined)),
+      old.acquire(request(undefined)),
+    ]);
+    const polling = old.acquire(request(undefined));
+    const controller = new AbortController();
+    const cancelled = oldSlowPoll.acquire(
+      request(undefined, { signal: controller.signal }),
+    );
+    await expect.poll(async () => (await old.stats()).queued).toBe(2);
+
+    const current = limiter(
+      { maxConcurrent: 1 },
+      { tablePrefix, onConflict: 'replace' },
+    );
+    const pending = current.acquire(request(undefined));
+    await expect.poll(async () => (await current.stats()).queued).toBe(3);
+    // Old waiting requests fail at their next check and leave the queue.
+    await expect(polling).rejects.toBeInstanceOf(ConcurrencyConfigError);
+    controller.abort(new Error('cancel'));
+    await expect(cancelled).rejects.toThrow('cancel');
+    expect((await current.stats()).queued).toBe(1);
+    // Old running requests still release, without applying the old limit.
+    await old.release(held[0]);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(await current.stats()).toMatchObject({ active: 1, queued: 1 });
+    await old.release(held[1]);
+    await current.release(await pending);
+    expect(await current.stats()).toMatchObject({ active: 0, queued: 0 });
+  }, 30_000);
+
   it('surfaces database failures', async () => {
     const db = pglitePool(pg);
     db.failConnect = new Error('connection refused');
