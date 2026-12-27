@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import type {
   ConcurrencyLease,
   ConcurrencyLimiter,
@@ -206,7 +207,7 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
           seq: (seq += 1),
           settle(result) {
             clearLongTimeout(timer);
-            signal.removeEventListener('abort', onAbort);
+            abortListener[Symbol.dispose]();
             if ('lease' in result) {
               resolve(result.lease);
             } else {
@@ -215,7 +216,9 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
           },
         };
         waiters.set(waiter.id, waiter);
-        signal.addEventListener('abort', onAbort, { once: true });
+        // Unlike `addEventListener`, this still fires when another listener
+        // on the signal calls `stopImmediatePropagation()`.
+        const abortListener = addAbortListener(signal, onAbort);
         schedule();
         if (!waiters.has(waiter.id)) {
           return;

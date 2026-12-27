@@ -43,6 +43,7 @@ function request<W extends string>(
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe('createConcurrencyLimiter', () => {
@@ -148,6 +149,23 @@ describe('createConcurrencyLimiter', () => {
     expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     expect(await waiting).toBeInstanceOf(ConcurrencyTimeoutError);
+  });
+
+  it('rejects a request at once even when a caller listener suppresses the abort event', async () => {
+    const limiter = createConcurrencyLimiter({ maxConcurrent: 1 });
+    const held = await limiter.acquire(request(undefined));
+    const cancel = new AbortController();
+    cancel.signal.addEventListener('abort', event => {
+      event.stopImmediatePropagation();
+    });
+    const reason = new Error('cancelled');
+    const queued = limiter.acquire(
+      request(undefined, { signal: cancel.signal }),
+    );
+    cancel.abort(reason);
+    await expect(queued).rejects.toBe(reason);
+    expect(await limiter.stats()).toMatchObject({ active: 1, queued: 0 });
+    await limiter.release(held);
   });
 
   it('rejects unknown workloads with the limiter name', async () => {
