@@ -8,11 +8,13 @@ const svg = ref<SVGSVGElement>();
 const cursor = ref<SVGRectElement>();
 
 let burst: Animation | undefined;
+let fine: MediaQueryList | undefined;
+let reduced: MediaQueryList | undefined;
 
 /** Restart the press blink animation. */
 function blinkBurst() {
   const el = cursor.value;
-  if (!el || typeof el.animate !== 'function') {
+  if (!el || typeof el.animate !== 'function' || reduced?.matches) {
     return;
   }
   burst?.cancel();
@@ -38,6 +40,12 @@ const STIFFNESS = 140;
 const DAMPING = 16;
 const MAX_TILT = 12;
 
+function render() {
+  if (svg.value) {
+    svg.value.style.transform = `rotateX(${cy.toFixed(2)}deg) rotateY(${cx.toFixed(2)}deg)`;
+  }
+}
+
 function step(last: number) {
   raf = requestAnimationFrame(now => {
     const dt = Math.min((now - last) / 1000, 1 / 30);
@@ -46,19 +54,21 @@ function step(last: number) {
     vy += (STIFFNESS * (ty - cy) - DAMPING * vy) * dt;
     cy += vy * dt;
 
-    if (svg.value) {
-      svg.value.style.transform = `rotateX(${cy.toFixed(2)}deg) rotateY(${cx.toFixed(2)}deg)`;
-    }
-
     const settled =
       Math.abs(tx - cx) < 0.02 &&
       Math.abs(ty - cy) < 0.02 &&
       Math.abs(vx) < 0.02 &&
       Math.abs(vy) < 0.02;
-    if (settled && tx === 0 && ty === 0) {
+    if (settled) {
+      cx = tx;
+      cy = ty;
+      vx = 0;
+      vy = 0;
+      render();
       running = false;
       return;
     }
+    render();
     step(now);
   });
 }
@@ -70,14 +80,18 @@ function ensureRunning() {
   }
 }
 
-onMounted(() => {
-  const fine = window.matchMedia('(hover: hover) and (pointer: fine)');
-  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
-  const el = root.value;
-  if (!el || !fine.matches || reduced.matches) {
-    return;
+function stopTilt() {
+  detach?.();
+  detach = undefined;
+  cancelAnimationFrame(raf);
+  running = false;
+  cx = cy = vx = vy = tx = ty = 0;
+  if (svg.value) {
+    svg.value.style.transform = '';
   }
+}
 
+function attachTilt(el: HTMLElement) {
   const onMove = (event: PointerEvent) => {
     const box = el.getBoundingClientRect();
     const dx = (event.clientX - box.left) / box.width - 0.5;
@@ -98,11 +112,29 @@ onMounted(() => {
     el.removeEventListener('pointermove', onMove);
     el.removeEventListener('pointerleave', onLeave);
   };
+}
+
+/** Tilt only with a fine pointer and motion allowed. */
+function onMotionChange() {
+  const el = root.value;
+  if (reduced?.matches) {
+    burst?.cancel();
+    stopTilt();
+  } else if (el && fine?.matches && !detach) {
+    attachTilt(el);
+  }
+}
+
+onMounted(() => {
+  fine = window.matchMedia('(hover: hover) and (pointer: fine)');
+  reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+  onMotionChange();
+  reduced.addEventListener('change', onMotionChange);
 });
 
 onUnmounted(() => {
-  detach?.();
-  cancelAnimationFrame(raf);
+  reduced?.removeEventListener('change', onMotionChange);
+  stopTilt();
   burst?.cancel();
 });
 </script>
