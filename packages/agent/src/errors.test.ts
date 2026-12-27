@@ -86,6 +86,27 @@ describe('getRunUsage', () => {
     expect(new Set(readsDuringLookup).size).toBe(readsDuringLookup.length);
   });
 
+  it('snapshots a proxy whose reads change after validation', () => {
+    let costReads = 0;
+    const proxy = new Proxy(
+      { ...usage },
+      {
+        get(target, key) {
+          if (key === 'costUsd') {
+            costReads += 1;
+            return costReads === 1 ? target.costUsd : -1;
+          }
+          return target[key as keyof RunUsage];
+        },
+      },
+    );
+
+    const result = getRunUsage({ usage: proxy });
+
+    expect(result).not.toBe(proxy);
+    expect(result).toEqual(usage);
+  });
+
   it('does not propagate hostile Proxy traps while reading usage', () => {
     const throwingUsage = new Proxy(usage, {
       get() {

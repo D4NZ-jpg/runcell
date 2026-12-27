@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import type { RunUsage } from './types.js';
 
 interface RunFailureOptions {
@@ -74,14 +75,18 @@ export function getRunUsage(value: unknown): RunUsage | undefined {
       costUsd,
       costMeasured,
     };
-    const isPlainRecord = RUN_USAGE_FIELDS.every(field => {
-      const descriptor = Object.getOwnPropertyDescriptor(usage, field);
-      return (
-        descriptor !== undefined &&
-        'value' in descriptor &&
-        Object.is(descriptor.value, snapshot[field])
-      );
-    });
+    // A proxy forwards data-property descriptors while its traps decide what
+    // reads return, so it never counts as a plain record.
+    const isPlainRecord =
+      !types.isProxy(usage) &&
+      RUN_USAGE_FIELDS.every(field => {
+        const descriptor = Object.getOwnPropertyDescriptor(usage, field);
+        return (
+          descriptor !== undefined &&
+          'value' in descriptor &&
+          Object.is(descriptor.value, snapshot[field])
+        );
+      });
     return isPlainRecord ? (usage as RunUsage) : snapshot;
   } catch {
     return undefined;
