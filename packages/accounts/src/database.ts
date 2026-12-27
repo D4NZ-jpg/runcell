@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { postgresConcurrencySchemaSql } from '@runcell/postgres-concurrency';
 import {
   postgresCredentialStoreSql,
@@ -12,6 +13,8 @@ export interface AccountRow {
   name: string;
   /** Hash of the provider account id. */
   identity: string;
+  /** Reference of the caller that imported the account. */
+  externalId: string | null;
   plan: string | null;
   /** The window that `quota` reports. Older processes write only this. */
   quotaUsedPercent: number | null;
@@ -65,6 +68,7 @@ function statements({
   checked_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   quota_windows jsonb,
+  external_id text,
   UNIQUE (provider, identity)
 )`,
     `CREATE TABLE IF NOT EXISTS ${quote(`${table}_state`)} (
@@ -87,10 +91,24 @@ function upgrades(
           WHERE attrelid = $1::regclass AND attname = $2 AND NOT attisdropped`,
     params: [quote(table), name],
   });
+  const index = indexNameOf(table, 'external_id');
   return [
     {
       exists: column('quota_windows'),
       statement: `ALTER TABLE ${quote(table)} ADD COLUMN IF NOT EXISTS quota_windows jsonb`,
+    },
+    {
+      exists: column('external_id'),
+      statement: `ALTER TABLE ${quote(table)} ADD COLUMN IF NOT EXISTS external_id text`,
+    },
+    {
+      exists: {
+        sql: `SELECT 1 FROM pg_index JOIN pg_class ON pg_class.oid = indexrelid
+              WHERE indrelid = $1::regclass AND relname = $2`,
+        params: [quote(table), index],
+      },
+      statement: `CREATE UNIQUE INDEX IF NOT EXISTS ${quote(index)}
+  ON ${quote(table)} (provider, external_id) WHERE external_id IS NOT NULL`,
     },
   ];
 }
@@ -410,6 +428,7 @@ function toRow(row: Record<string, unknown>): AccountRow {
     provider: row.provider as string,
     name: row.name as string,
     identity: row.identity as string,
+    externalId: row.external_id as string | null,
     plan: row.plan as string | null,
     quotaUsedPercent: row.quota_used_percent as number | null,
     quotaStartsAt: toDate(row.quota_starts_at),
@@ -440,6 +459,23 @@ function toDate(value: unknown): Date | null {
   return value === null || value === undefined
     ? null
     : new Date(value as string | Date);
+}
+
+/** The table without its schema. */
+function nameOf(table: string): string {
+  return table.split('.').at(-1) ?? table;
+}
+
+/**
+ * `<table>_<suffix>` within the 63 characters of a Postgres name. Postgres
+ * would cut the suffix off, which can give the name of another relation.
+ */
+function indexNameOf(table: string, suffix: string): string {
+  const name = nameOf(table);
+  if (`${name}_${suffix}`.length <= 63) return `${name}_${suffix}`;
+  const hash = createHash('sha256').update(name).digest('hex').slice(0, 8);
+  const head = name.slice(0, 63 - `_${hash}_${suffix}`.length);
+  return `${head}_${hash}_${suffix}`;
 }
 
 function quote(table: string): string {

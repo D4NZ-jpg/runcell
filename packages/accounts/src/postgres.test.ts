@@ -44,7 +44,7 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
     const columns = () =>
       pool.query<{ column_name: string }>(
         `SELECT column_name FROM information_schema.columns
-         WHERE table_name = $1 AND column_name = 'quota_windows'`,
+         WHERE table_name = $1 AND column_name IN ('quota_windows', 'external_id')`,
         [table],
       );
     try {
@@ -66,7 +66,7 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
         ),
       );
       expect(results.filter(({ status }) => status === 'rejected')).toEqual([]);
-      expect((await columns()).rowCount).toBe(1);
+      expect((await columns()).rowCount).toBe(2);
       await expect(
         createAccounts({
           pool,
@@ -79,6 +79,17 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
           { quota: { usedPercent: 40 }, quotas: [{ windowSeconds: null }] },
         ],
       });
+      // The same external id twice is refused; `NULL` is not an id.
+      await pool.query(
+        `INSERT INTO "${table}" (id, provider, name, identity, external_id)
+         VALUES ('b', 'fake', 'b', 'hash-b', NULL), ('c', 'fake', 'c', 'hash-c', 'x')`,
+      );
+      await expect(
+        pool.query(
+          `INSERT INTO "${table}" (id, provider, name, identity, external_id)
+           VALUES ('d', 'fake', 'd', 'hash-d', 'x')`,
+        ),
+      ).rejects.toThrow(/unique/);
     } finally {
       await pool.query(
         `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state"`,
@@ -87,42 +98,77 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
     }
   }, 30_000);
 
-  it('starts on an upgraded table as a role that owns nothing', async () => {
-    const { default: pg } = await import('pg');
-    const pool = new pg.Pool({ connectionString, max: 4 });
-    const table = `accounts_role_${Date.now()}`;
-    const role = `${table}_app`;
-    const tables = { table, credentialsTable: `${table}_c` };
-    const url = new URL(connectionString ?? '');
-    url.username = role;
-    url.password = '';
-    const appPool = new pg.Pool({ connectionString: url.href, max: 4 });
-    try {
-      await pool.query(accountsSql010(table));
-      await createAccounts({ pool, encryptionKey: 'secret', ...tables }).list();
-      // As on 0.1.0: the role may create tables, but owns none.
-      await pool.query(`CREATE ROLE "${role}" LOGIN`);
-      await pool.query(`GRANT CREATE ON SCHEMA public TO "${role}"`);
-      await pool.query(
-        `GRANT SELECT, INSERT, UPDATE, DELETE
-         ON "${table}", "${table}_c", "${table}_state" TO "${role}"`,
-      );
-      await expect(
-        createAccounts({
-          pool: appPool,
+  it.each([
+    ['a short name', `accounts_role_${Date.now()}`],
+    // Postgres cuts names after 63 characters: `<table>_state` becomes
+    // `<table>_`, which `<table>_external_id` must not become as well.
+    ['a name of 62 characters', `accounts_long_${Date.now()}`.padEnd(62, 'x')],
+  ])(
+    'starts on an upgraded table with %s as a role that owns nothing',
+    async (_, table) => {
+      const { default: pg } = await import('pg');
+      const pool = new pg.Pool({ connectionString, max: 4 });
+      const stamp = Date.now();
+      const role = `accounts_app_${stamp}`;
+      const tables = { table, credentialsTable: `accounts_c_${stamp}` };
+      const url = new URL(connectionString ?? '');
+      url.username = role;
+      url.password = '';
+      const appPool = new pg.Pool({ connectionString: url.href, max: 4 });
+      let hasRole = false;
+      try {
+        await pool.query(accountsSql010(table));
+        await createAccounts({
+          pool,
           encryptionKey: 'secret',
           ...tables,
-        }).list(),
-      ).resolves.toMatchObject({ accounts: [] });
-    } finally {
-      await appPool.end();
-      await pool.query(
-        `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state"`,
-      );
-      await pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
-      await pool.end();
-    }
-  }, 30_000);
+        }).list();
+        const { rows: indexes } = await pool.query<{ indexdef: string }>(
+          `SELECT indexdef FROM pg_indexes WHERE tablename = $1`,
+          [table.slice(0, 63)],
+        );
+        expect(indexes.map(({ indexdef }) => indexdef)).toContainEqual(
+          expect.stringContaining('(provider, external_id)'),
+        );
+        await pool.query(
+          `INSERT INTO "${table}" (id, provider, name, identity, external_id)
+           VALUES ('b', 'fake', 'b', 'hash-b', NULL), ('c', 'fake', 'c', 'hash-c', 'x')`,
+        );
+        await expect(
+          pool.query(
+            `INSERT INTO "${table}" (id, provider, name, identity, external_id)
+             VALUES ('d', 'fake', 'd', 'hash-d', 'x')`,
+          ),
+        ).rejects.toThrow(/unique/);
+
+        // As on 0.1.0: the role may create tables, but owns none.
+        await pool.query(`CREATE ROLE "${role}" LOGIN`);
+        hasRole = true;
+        await pool.query(`GRANT CREATE ON SCHEMA public TO "${role}"`);
+        await pool.query(
+          `GRANT SELECT, INSERT, UPDATE, DELETE
+           ON "${table}", "${tables.credentialsTable}", "${table}_state" TO "${role}"`,
+        );
+        await expect(
+          createAccounts({
+            pool: appPool,
+            encryptionKey: 'secret',
+            ...tables,
+          }).list(),
+        ).resolves.toMatchObject({ accounts: [{ name: 'b' }, { name: 'c' }] });
+      } finally {
+        await appPool.end();
+        await pool.query(
+          `DROP TABLE IF EXISTS "${table}", "${tables.credentialsTable}", "${table}_state"`,
+        );
+        if (hasRole) {
+          await pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
+        }
+        await pool.end();
+      }
+    },
+    30_000,
+  );
 
   it('upgrades the table of 0.1.0 with accountsSql()', async () => {
     const { default: pg } = await import('pg');
@@ -146,6 +192,13 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
           ...options,
         }).list(),
       ).resolves.toMatchObject({ accounts: [] });
+      const { rows } = await pool.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE tablename = $1`,
+        [table],
+      );
+      expect(rows.map(({ indexname }) => indexname)).toContain(
+        `${table}_external_id`,
+      );
     } finally {
       await pool.query(
         `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state", "${table}_l_limiters", "${table}_l_entries"`,
