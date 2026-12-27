@@ -20,6 +20,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -205,6 +206,14 @@ function main() {
   run('npm run build', repoRoot);
 
   const workRoot = mkdtempSync(path.join(tmpdir(), 'runcell-consumer-'));
+  try {
+    smoke(workRoot);
+  } finally {
+    rmSync(workRoot, { recursive: true, force: true });
+  }
+}
+
+function smoke(workRoot) {
   const pkgDir = path.join(workRoot, 'pkg');
   mkdirSync(pkgDir, { recursive: true });
 
