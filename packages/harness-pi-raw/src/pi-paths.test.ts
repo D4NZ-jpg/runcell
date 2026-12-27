@@ -35,6 +35,37 @@ describe('createPiPathMapper', () => {
     );
   });
 
+  it('allows names beginning with two dots without allowing parent escapes', () => {
+    const mapper = createPiPathMapper({
+      hostWorkDir,
+      sandboxWorkDir,
+      readableRoots: [{ sandboxDir: '/skills' }],
+    });
+    for (const name of ['..data/config.json', '...notes']) {
+      expect(mapper.toSandboxPath(name)).toBe(`${sandboxWorkDir}/${name}`);
+      expect(mapper.toSandboxPath(path.join(hostWorkDir, name))).toBe(
+        `${sandboxWorkDir}/${name}`,
+      );
+      expect(mapper.toSandboxPath(`${sandboxWorkDir}/${name}`)).toBe(
+        `${sandboxWorkDir}/${name}`,
+      );
+      expect(mapper.toReadableSandboxPath(`/skills/${name}`)).toBe(
+        `/skills/${name}`,
+      );
+    }
+    for (const name of [
+      '..',
+      '../data/file',
+      `${sandboxWorkDir}/../escape`,
+      '/skills/../escape',
+    ]) {
+      expect(() => mapper.toSandboxPath(name)).toThrow(/escapes the workspace/);
+      expect(() => mapper.toReadableSandboxPath(name)).toThrow(
+        /escapes the workspace/,
+      );
+    }
+  });
+
   it('throws when a path escapes the workspace', () => {
     const mapper = createPiPathMapper({ hostWorkDir, sandboxWorkDir });
     expect(() => mapper.toSandboxPath('../escape.ts')).toThrow(
