@@ -8,7 +8,11 @@
  * inside the lease's real interval.
  */
 import pg from 'pg';
-import type { ConcurrencyLimits, ConcurrencyRequest } from 'runcell';
+import type {
+  ConcurrencyLease,
+  ConcurrencyLimits,
+  ConcurrencyRequest,
+} from 'runcell';
 import { createPostgresConcurrencyLimiter } from './index.js';
 
 export interface WorkerConfig {
@@ -17,7 +21,10 @@ export interface WorkerConfig {
   name: string;
   limits: ConcurrencyLimits;
   workload: string | undefined;
-  /** `cycle`: acquire, hold, release `count` times. `hold`: acquire once and never release. */
+  /**
+   * `cycle`: acquire, hold, release `count` times. `hold`: acquire once
+   * and renew until killed.
+   */
   mode: 'cycle' | 'hold';
   count: number;
   /** Requests in flight at once in `cycle` mode. */
@@ -62,7 +69,8 @@ function request(signal: AbortSignal): ConcurrencyRequest {
   };
 }
 
-async function one(): Promise<void> {
+/** Resolves undefined when the request was cancelled or rejected. */
+async function acquireOne(): Promise<ConcurrencyLease | undefined> {
   const controller = new AbortController();
   if (config.abortWithinMs !== undefined) {
     setTimeout(() => {
@@ -80,7 +88,7 @@ async function one(): Promise<void> {
       waitMs: Date.now() - requestedAt,
       error: error instanceof Error ? error.message : String(error),
     });
-    return;
+    return undefined;
   }
   emit({
     type: 'acquired',
@@ -89,7 +97,12 @@ async function one(): Promise<void> {
     workload: lease.workload,
     leaseId: lease.id,
   });
-  if (config.mode === 'hold') {
+  return lease;
+}
+
+async function cycle(): Promise<void> {
+  const lease = await acquireOne();
+  if (!lease) {
     return;
   }
   await new Promise(resolve => setTimeout(resolve, config.holdMs));
@@ -103,9 +116,17 @@ async function main(): Promise<void> {
   await limiter.stats();
   emit({ type: 'ready', t: Date.now() });
   if (config.mode === 'hold') {
-    await one();
-    // Hold the slot until the parent kills this process.
-    setInterval(() => undefined, 1_000);
+    const lease = await acquireOne();
+    if (!lease) {
+      await db.end();
+      return;
+    }
+    // Keep the slot, and this process, until the parent kills it.
+    setInterval(() => {
+      void limiter
+        .renew(lease, { signal: new AbortController().signal })
+        .catch(() => undefined);
+    }, config.leaseTtlMs / 3);
     return;
   }
   let remaining = config.count;
@@ -115,7 +136,7 @@ async function main(): Promise<void> {
       async () => {
         while (remaining > 0) {
           remaining -= 1;
-          await one();
+          await cycle();
         }
       },
     ),
