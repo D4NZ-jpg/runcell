@@ -1404,6 +1404,160 @@ describe('createPiSession', () => {
     });
   });
 
+  it('starts no prompt when the turn is cancelled during setup', async () => {
+    const controller = new AbortController();
+    const reload = vi.fn(async () => {});
+    const resourceLoader = {
+      reload,
+      getExtensions: () => ({
+        runtime: { pendingProviderRegistrations: [] },
+        errors: [],
+        extensions: [],
+      }),
+    } as unknown as ResourceLoader;
+    piMock.session = createPiAgentSession();
+    const session = await createPiSession({
+      sessionId: 'session-abort-setup',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-abort-setup',
+      skills: [],
+      settings: { resourceLoader },
+      isResume: false,
+    });
+    // The per-turn reload is a remote call on a hosted sandbox; the caller
+    // cancels while it is in flight.
+    const reason = new Error('caller cancelled');
+    reload.mockImplementationOnce(async () => {
+      controller.abort(reason);
+    });
+    const emit = vi.fn();
+
+    const cancelled = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      instructions: 'Be terse.',
+      emit,
+      abortSignal: controller.signal,
+    });
+    await cancelled.done;
+    // Settled like a mid-prompt abort: the harness reports it as the
+    // caller's cancellation without logging a failed turn start.
+    expect(emit.mock.calls.map(([part]) => part)).toEqual([
+      { type: 'stream-start' },
+      { type: 'error', error: reason },
+    ]);
+    expect(piMock.session.prompt).not.toHaveBeenCalled();
+
+    // The session stays usable, and the instructions the cancelled turn
+    // never sent still reach Pi with the first real prompt — once.
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      instructions: 'Be terse.',
+      emit: vi.fn(),
+    });
+    await control.done;
+    expect(piMock.session.prompt).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(piMock.session.prompt).mock.calls[0]?.[0]).toMatch(
+      /<session-instructions>[\s\S]*Be terse\.[\s\S]*<user-message>\ngo\n/,
+    );
+    const next = await session.doPromptTurn({
+      prompt: 'again',
+      tools: [],
+      instructions: 'Be terse.',
+      emit: vi.fn(),
+    });
+    await next.done;
+    expect(vi.mocked(piMock.session.prompt).mock.calls[1]?.[0]).toBe('again');
+    await session.doDestroy();
+  });
+
+  it('starts no prompt when the turn begins already cancelled', async () => {
+    piMock.session = createPiAgentSession();
+    const session = await createPiSession({
+      sessionId: 'session-abort-before-setup',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-abort-before-setup',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const callCount = piMock.createAgentSession.mock.calls.length;
+    const reason = new Error('caller cancelled');
+    const emit = vi.fn();
+
+    const cancelled = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      instructions: 'Be terse.',
+      emit,
+      abortSignal: AbortSignal.abort(reason),
+    });
+    await cancelled.done;
+    expect(emit.mock.calls.map(([part]) => part)).toEqual([
+      { type: 'stream-start' },
+      { type: 'error', error: reason },
+    ]);
+    expect(piMock.createAgentSession.mock.calls.length).toBe(callCount);
+    expect(piMock.session.prompt).not.toHaveBeenCalled();
+
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      instructions: 'Be terse.',
+      emit: vi.fn(),
+    });
+    await control.done;
+    expect(vi.mocked(piMock.session.prompt).mock.calls[0]?.[0]).toContain(
+      '<session-instructions>',
+    );
+    await session.doDestroy();
+  });
+
+  it('aborts a parked turn attached with an already cancelled signal', async () => {
+    const toolStarted = createDeferred<void>();
+    const prompt = vi.fn(async () => {
+      const tool = piMock.customTools.find(tool => tool.name === 'weather');
+      if (!tool) throw new Error('Expected weather tool.');
+      const toolResultPromise = tool.execute(
+        'tool-attach',
+        {},
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      toolStarted.resolve();
+      await toolResultPromise;
+    });
+    const abort = vi.fn(async () => {});
+    piMock.session = createPiAgentSession({ abort, prompt });
+    const session = await createPiSession({
+      sessionId: 'session-attach-aborted',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-attach-aborted',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'weather' }],
+      emit: vi.fn(),
+    });
+    await toolStarted.promise;
+
+    const continued = await session.doContinueTurn({
+      tools: [{ name: 'weather' }],
+      emit: vi.fn(),
+      abortSignal: AbortSignal.abort(new Error('caller cancelled')),
+    });
+    expect(abort).toHaveBeenCalledTimes(1);
+
+    await continued.submitToolResult({ toolCallId: 'tool-attach', output: 1 });
+    await control.done;
+    await session.doDestroy();
+  });
+
   it('does not let a host denial for an extension tool shadow its result', async () => {
     const listeners: ((event: unknown) => void)[] = [];
     const emit = vi.fn();

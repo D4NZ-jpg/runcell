@@ -128,10 +128,14 @@ function createSandboxSession(): HarnessV1NetworkSandboxSession {
 async function startSession(
   sessionId: string,
   extensionFactories: ExtensionFactory[],
+  options: {
+    sandboxSession?: HarnessV1NetworkSandboxSession;
+    onProviderRequest?: () => void;
+  } = {},
 ) {
   return createPiSession({
     sessionId,
-    sandboxSession: createSandboxSession(),
+    sandboxSession: options.sandboxSession ?? createSandboxSession(),
     sessionWorkDir: `/sandbox/${sessionId}`,
     skills: [],
     settings: {
@@ -139,6 +143,9 @@ async function startSession(
       auth: { customEnv: { FAKE_API_KEY: 'x' } },
       extensionFactories,
       activateAllExtensionTools: true,
+      ...(options.onProviderRequest
+        ? { onProviderRequest: options.onProviderRequest }
+        : {}),
     },
     isResume: false,
   });
@@ -403,6 +410,43 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
       );
     }
     expect(JSON.stringify(parts)).not.toContain('SECRET');
+  });
+
+  it('sends no request when the turn is cancelled during setup', async () => {
+    const abort = new AbortController();
+    const sandboxSession = createSandboxSession();
+    const onProviderRequest = vi.fn();
+    const session = await startSession(
+      'pi-abort-setup',
+      [fakeProvider([{ id: 'call-0', name: 'ping' }])],
+      { sandboxSession, onProviderRequest },
+    );
+    // The turn's workspace sync is a sandbox command; cancel while it runs.
+    vi.mocked(sandboxSession.run).mockImplementationOnce(async () => {
+      abort.abort(new Error('caller cancelled'));
+      return { stdout: '', stderr: '', exitCode: 0 };
+    });
+    const parts: HarnessV1StreamPart[] = [];
+
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'ping' }],
+      skills: [],
+      emit: part => {
+        parts.push(part);
+      },
+      abortSignal: abort.signal,
+    });
+    await control.done;
+    // Time for a prompt that had started anyway to reach the provider.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await session.doDestroy();
+
+    expect(onProviderRequest).not.toHaveBeenCalled();
+    expect(parts).toEqual([
+      { type: 'stream-start' },
+      { type: 'error', error: abort.signal.reason },
+    ]);
   });
 
   it('ends the turn on abort when the host result never arrives', async () => {
