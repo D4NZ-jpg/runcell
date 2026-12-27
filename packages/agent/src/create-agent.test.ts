@@ -227,6 +227,40 @@ describe('createAgent', () => {
     expect(runtime.calls).toHaveLength(0);
   });
 
+  it.each(['run', 'stream'] as const)(
+    'accepts a callable Standard Schema in %s',
+    async method => {
+      const schema = Object.assign((input: unknown) => input, {
+        '~standard': z.object({ ok: z.boolean() })['~standard'],
+      });
+      const runtime = createRuntimeMock({ data: { ok: true } });
+      const agent = createAgent({ model: 'm' }, { runtime });
+      const options = { prompt: 'do a thing', schema };
+      const result =
+        method === 'run' ? agent.run(options) : agent.stream(options).result;
+
+      await expect(result).resolves.toMatchObject({ data: { ok: true } });
+      expect(runtime.calls).toHaveLength(1);
+      expect(runtime.calls[0]?.runOptions.schema).toBe(schema);
+    },
+  );
+
+  it.each([
+    () => undefined,
+    Object.assign(() => undefined, { '~standard': {} }),
+  ])(
+    'rejects callable schemas without a Standard Schema validator',
+    async schema => {
+      const runtime = createRuntimeMock();
+      const agent = createAgent({ model: 'm' }, { runtime });
+
+      await expect(
+        agent.run({ prompt: 'go', schema: schema as never }),
+      ).rejects.toBeInstanceOf(InvalidOptionError);
+      expect(runtime.calls).toHaveLength(0);
+    },
+  );
+
   it('delegates valid runs to the runtime', async () => {
     const schema = z.object({ ok: z.boolean() });
     const runtime = createRuntimeMock({ data: { ok: true } });

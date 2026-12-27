@@ -332,7 +332,10 @@ function isNonEmptyArray(value: readonly unknown[]): boolean {
 }
 
 function isAgentSchema(value: unknown): value is AgentSchema {
-  if (value == null || typeof value !== 'object') {
+  if (
+    value == null ||
+    (typeof value !== 'object' && typeof value !== 'function')
+  ) {
     return false;
   }
   const standard = (value as { '~standard'?: unknown })['~standard'];
