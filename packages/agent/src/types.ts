@@ -7,6 +7,7 @@ import type {
 import type {
   ExtensionFactory,
   PiThinkingLevel,
+  PiTransport,
   PiEngineEvent,
 } from '@local/harness-pi-raw';
 import type { Credentials } from './credentials.js';
@@ -143,6 +144,18 @@ export interface PiOptions {
    * model.
    */
   thinkingLevel?: PiThinkingLevel;
+  /**
+   * Preferred provider transport, for providers that have more than one
+   * (today OpenAI Codex). Defaults to `'sse'` when the credential pool's
+   * lease has `onResponse`, because a WebSocket reports no responses to the
+   * pool, and to Pi's `'auto'` otherwise. An explicit value always wins.
+   */
+  transport?: PiTransport;
+  /**
+   * Milliseconds a provider HTTP request may stay idle before Pi aborts it.
+   * A positive integer. Defaults to Pi's own idle timeout.
+   */
+  httpIdleTimeoutMs?: number;
 }
 
 /**

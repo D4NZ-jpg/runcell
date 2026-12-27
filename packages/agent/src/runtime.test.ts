@@ -910,6 +910,43 @@ describe('defaultRuntime', () => {
     expect('thinkingLevel' in settings).toBe(false);
   });
 
+  it('wires the transport and HTTP idle timeout into the harness settings', async () => {
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [];
+      },
+    ]);
+    const runtime = await loadRuntime();
+
+    await runtime.run(
+      createRuntimeInput(z.object({ ok: z.boolean() }), {
+        agentOptions: { pi: { transport: 'auto', httpIdleTimeoutMs: 120_000 } },
+      }),
+    );
+
+    expect(state.piSettings[0]).toMatchObject({
+      transport: 'auto',
+      httpIdleTimeoutMs: 120_000,
+    });
+  });
+
+  it('omits the transport and HTTP idle timeout when unset', async () => {
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [];
+      },
+    ]);
+    const runtime = await loadRuntime();
+
+    await runtime.run(createRuntimeInput(z.object({ ok: z.boolean() })));
+
+    const settings = state.piSettings[0] as Record<string, unknown>;
+    expect('transport' in settings).toBe(false);
+    expect('httpIdleTimeoutMs' in settings).toBe(false);
+  });
+
   it('omits extension settings when no pi option is given', async () => {
     const state = installRuntimeMocks([
       agent => {
@@ -2732,6 +2769,8 @@ describe('defaultRuntime', () => {
           maxRepairs: 1,
           extensions: [],
           thinkingLevel: undefined,
+          transport: undefined,
+          httpIdleTimeoutMs: undefined,
         },
         runOptions: { prompt: 'say hi' },
       }),
@@ -3290,6 +3329,8 @@ describe('defaultRuntime', () => {
         maxRepairs: 1,
         extensions: [],
         thinkingLevel: undefined,
+        transport: undefined,
+        httpIdleTimeoutMs: undefined,
       },
       runOptions: { prompt: 'say hi' },
     });
@@ -3821,6 +3862,8 @@ function createRuntimeInput<TSchema extends AgentSchema>(
       maxRepairs: 1,
       extensions: agentOptions.pi?.extensions ?? [],
       thinkingLevel: agentOptions.pi?.thinkingLevel,
+      transport: agentOptions.pi?.transport,
+      httpIdleTimeoutMs: agentOptions.pi?.httpIdleTimeoutMs,
       ...overrides.config,
     },
     runOptions: {

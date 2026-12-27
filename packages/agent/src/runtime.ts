@@ -1941,6 +1941,10 @@ function createPiSettings(
       : {}),
     ...(onSessionStart ? { onSessionStart } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(config.transport ? { transport: config.transport } : {}),
+    ...(config.httpIdleTimeoutMs !== undefined
+      ? { httpIdleTimeoutMs: config.httpIdleTimeoutMs }
+      : {}),
     ...(systemPrompt
       ? {
           resourceLoaderOptions: {

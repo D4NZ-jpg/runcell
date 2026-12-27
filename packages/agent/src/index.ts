@@ -7,6 +7,7 @@ export {
 } from '@local/harness-pi-raw';
 export type {
   PiThinkingLevel,
+  PiTransport,
   ToolContent,
   ToolContentImageInput,
   ToolContentImageMediaType,

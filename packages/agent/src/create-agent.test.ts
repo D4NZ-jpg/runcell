@@ -20,6 +20,8 @@ describe('resolveAgentConfig', () => {
       maxRepairs: 1,
       extensions: [],
       thinkingLevel: undefined,
+      transport: undefined,
+      httpIdleTimeoutMs: undefined,
     });
   });
 
@@ -156,6 +158,61 @@ describe('resolveAgentConfig', () => {
         { nodeEnv: 'development' },
       ),
     ).toThrow(InvalidOptionError);
+  });
+
+  it('accepts every pi transport and rejects unknown ones', () => {
+    for (const transport of ['auto', 'sse', 'websocket'] as const) {
+      expect(
+        resolveAgentConfig(
+          { model: 'm', pi: { transport } },
+          { nodeEnv: 'development' },
+        ).transport,
+      ).toBe(transport);
+    }
+
+    expect(
+      resolveAgentConfig({ model: 'm' }, { nodeEnv: 'development' }).transport,
+    ).toBeUndefined();
+
+    for (const transport of ['websocket-cached', '', 1, null]) {
+      expect(() =>
+        resolveAgentConfig(
+          { model: 'm', pi: { transport: transport as never } },
+          { nodeEnv: 'development' },
+        ),
+      ).toThrow(InvalidOptionError);
+    }
+  });
+
+  it('accepts a positive integer pi HTTP idle timeout and rejects the rest', () => {
+    expect(
+      resolveAgentConfig(
+        { model: 'm', pi: { httpIdleTimeoutMs: 120_000 } },
+        { nodeEnv: 'development' },
+      ).httpIdleTimeoutMs,
+    ).toBe(120_000);
+
+    expect(
+      resolveAgentConfig({ model: 'm' }, { nodeEnv: 'development' })
+        .httpIdleTimeoutMs,
+    ).toBeUndefined();
+
+    for (const timeout of [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      '1000',
+      null,
+    ]) {
+      expect(() =>
+        resolveAgentConfig(
+          { model: 'm', pi: { httpIdleTimeoutMs: timeout as never } },
+          { nodeEnv: 'development' },
+        ),
+      ).toThrow(InvalidOptionError);
+    }
   });
 
   it('allows non-runtime tool names', () => {

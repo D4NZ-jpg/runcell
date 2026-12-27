@@ -337,7 +337,8 @@ for (const c of concurrencyConformanceCases({ createLimiter })) {
 ## Engine notes
 
 - Pi's cache warmer sends background requests. They would take slots, so
-  RunCell turns off cache warming when you configure a limit.
+  RunCell turns off cache warming when you configure a limit, on the agent or
+  on a lease. `pi.transport` and `pi.httpIdleTimeoutMs` do not turn it back on.
 - Provider SDK retries inside one request, for example an HTTP retry after
   a dropped connection, use that request's slot. Pi-level retries are new
   requests and take new slots.
