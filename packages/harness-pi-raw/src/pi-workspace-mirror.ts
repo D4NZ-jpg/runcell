@@ -40,12 +40,14 @@ const PI_CONTEXT_FILENAMES = [
 
 /*
  * GNU `find -L` reports a link loop, skips it, and exits 1 at the end with
- * the listing otherwise complete; BSD `find` skips loops silently with exit
- * 0. The diagnostic is matched under `LC_ALL=C` so a loop does not fail the
- * sync while every other `find` error still does.
+ * the listing otherwise complete: a directory cycle as a loop diagnostic, a
+ * link that cannot be resolved (`ln -s skills skills`) as ELOOP from stat.
+ * BSD `find` skips both silently with exit 0. The diagnostics are matched
+ * under `LC_ALL=C` so a loop does not fail the sync while every other `find`
+ * error still does.
  */
 const FIND_LOOP_DIAGNOSTIC =
-  /^find: (File system loop detected|Symbolic link .* is part of a loop in the directory hierarchy)/;
+  /^find: (File system loop detected|Symbolic link .* is part of a loop in the directory hierarchy|'.*': Too many levels of symbolic links$)/;
 
 function normalizeRelativePath(inputPath: string): string {
   const normalized = inputPath.split(path.posix.sep).join(path.sep);

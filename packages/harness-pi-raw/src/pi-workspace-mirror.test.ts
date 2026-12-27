@@ -232,7 +232,9 @@ describe('syncHostWorkspaceFromSandbox', () => {
       stderr: [
         "find: File system loop detected; './.pi/self' is part of the same file system loop as './.pi'.",
         "find: Symbolic link './.pi/skills/demo/again' is part of a loop in the directory hierarchy; we have already visited the directory to which it points.",
+        "find: './.agents/skills': Too many levels of symbolic links",
         "find: File system loop detected; './.pi/self' is part of the same file system loop as './.pi'.",
+        "find: './.agents/skills': Too many levels of symbolic links",
         '',
       ].join('\n'),
     });
@@ -501,9 +503,9 @@ describe('syncHostWorkspaceFromSandbox', () => {
       writeFileSync(path.join(rootDir, '.agents', 'SYSTEM.md'), '# System');
       // Links to links, a target ending with a slash, relative and absolute
       // aliases of one config directory inside the other, an absolute link
-      // to a tree holding a relative link, a linked file, a dangling link,
-      // and loops back to an ancestor: at the config root, inside a skill
-      // directory, and through an alias of the workspace root.
+      // to a tree holding a relative link, a linked file, a dangling link, a
+      // link to itself, and loops back to an ancestor: at the config root,
+      // inside a skill directory, and through an alias of the workspace root.
       symlinkSync('skills/', path.join(rootDir, 'elsewhere', 'skills-link'));
       symlinkSync(
         path.join('..', 'elsewhere', 'skills-link'),
@@ -530,6 +532,7 @@ describe('syncHostWorkspaceFromSandbox', () => {
         path.join(rootDir, '.pi', 'prompts', 'review.md'),
       );
       symlinkSync('nowhere', path.join(rootDir, '.agents', 'dangling'));
+      symlinkSync('loop', path.join(rootDir, '.agents', 'loop'));
       symlinkSync('.', path.join(rootDir, '.pi', 'self'));
       symlinkSync('.', path.join(rootDir, '.pi', 'skills', 'demo', 'again'));
       symlinkSync('.', path.join(rootDir, 'www'));
@@ -563,6 +566,7 @@ describe('syncHostWorkspaceFromSandbox', () => {
         'templates',
         'www',
         '.agents/dangling',
+        '.agents/loop',
         '.pi/self/skills',
         '.pi/skills/demo/again/SKILL.md',
         '.pi/x/skills',
