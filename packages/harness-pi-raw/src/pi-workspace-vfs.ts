@@ -25,7 +25,8 @@
  * - Sync: `existsSync`, `readFileSync`, `writeFileSync`, `mkdirSync`,
  *   `readdirSync`, `renameSync`, `rmSync`, `openSync`, `statSync`,
  *   `realpathSync` (+ `.native`).
- * - Callback: `mkdir`, `realpath`, `stat`, `rmdir`, `utimes`, `writeFile`.
+ * - Callback: `mkdir`, `realpath` (+ `.native`), `stat`, `rmdir`, `utimes`,
+ *   `writeFile`.
  * - Promises: `fs.promises.mkdir`, `fs.promises.readFile`,
  *   `fs.promises.writeFile`.
  *
@@ -46,6 +47,10 @@ type MountedRoot = {
 
 type WrappedRealpathSync = typeof fs.realpathSync & {
   native?: typeof fs.realpathSync.native;
+};
+
+type WrappedRealpath = typeof fs.realpath & {
+  native?: typeof fs.realpath.native;
 };
 
 type Mutable<T> = {
@@ -78,10 +83,11 @@ const originalFsCallbackMethods = {
   writeFile: fs.writeFile,
 };
 
+// Unbound, so the last unmount restores the exact functions it found.
 const originalFsPromises = {
-  mkdir: fs.promises.mkdir.bind(fs.promises),
-  readFile: fs.promises.readFile.bind(fs.promises),
-  writeFile: fs.promises.writeFile.bind(fs.promises),
+  mkdir: fs.promises.mkdir,
+  readFile: fs.promises.readFile,
+  writeFile: fs.promises.writeFile,
 };
 
 function isInsidePath(parent: string, candidate: string): boolean {
@@ -304,6 +310,23 @@ function createWrappedRealpathSync(): WrappedRealpathSync {
   return wrapped;
 }
 
+function createWrappedRealpath(): WrappedRealpath {
+  const mapCallbackResult = (inputPath: string, result: unknown) =>
+    typeof result === 'string' ? mapRealpathResult(inputPath, result) : result;
+  const wrapped = wrapSinglePathCallback(originalFsCallbackMethods.realpath, {
+    mapCallbackResult,
+  }) as WrappedRealpath;
+
+  if (originalFsCallbackMethods.realpath.native) {
+    wrapped.native = wrapSinglePathCallback(
+      originalFsCallbackMethods.realpath.native,
+      { mapCallbackResult },
+    ) as typeof fs.realpath.native;
+  }
+
+  return wrapped;
+}
+
 const wrappedFsSyncMethods = {
   existsSync: wrapSinglePathSync(originalFsSyncMethods.existsSync),
   mkdirSync: wrapSinglePathSync(originalFsSyncMethods.mkdirSync),
@@ -319,12 +342,7 @@ const wrappedFsSyncMethods = {
 
 const wrappedFsCallbackMethods = {
   mkdir: wrapSinglePathCallback(originalFsCallbackMethods.mkdir),
-  realpath: wrapSinglePathCallback(originalFsCallbackMethods.realpath, {
-    mapCallbackResult: (inputPath, result) =>
-      typeof result === 'string'
-        ? mapRealpathResult(inputPath, result)
-        : result,
-  }),
+  realpath: createWrappedRealpath(),
   rmdir: wrapSinglePathCallback(originalFsCallbackMethods.rmdir),
   stat: wrapSinglePathCallback(originalFsCallbackMethods.stat),
   utimes: wrapSinglePathCallback(originalFsCallbackMethods.utimes),
@@ -332,9 +350,13 @@ const wrappedFsCallbackMethods = {
 };
 
 const wrappedFsPromises = {
-  mkdir: wrapSinglePathPromise(originalFsPromises.mkdir),
-  readFile: wrapSinglePathPromise(originalFsPromises.readFile),
-  writeFile: wrapSinglePathPromise(originalFsPromises.writeFile),
+  mkdir: wrapSinglePathPromise(originalFsPromises.mkdir.bind(fs.promises)),
+  readFile: wrapSinglePathPromise(
+    originalFsPromises.readFile.bind(fs.promises),
+  ),
+  writeFile: wrapSinglePathPromise(
+    originalFsPromises.writeFile.bind(fs.promises),
+  ),
 };
 
 function areExtraFsPatchesInstalled(): boolean {

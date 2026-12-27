@@ -2,6 +2,8 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  realpath,
+  realpathSync,
   rmSync,
   writeFileSync,
   promises as fsPromises,
@@ -14,6 +16,12 @@ import { PiWorkspaceVfs } from './pi-workspace-vfs';
 let backingRoot: string;
 let vfs: PiWorkspaceVfs;
 const mountPoint = path.join(path.sep, 'vfs', 'pi', 'test-session');
+// Captured before any mount: later tests see whatever the last unmount left.
+const originalFsPromises = {
+  mkdir: fsPromises.mkdir,
+  readFile: fsPromises.readFile,
+  writeFile: fsPromises.writeFile,
+};
 
 beforeEach(() => {
   backingRoot = mkdtempSync(path.join(tmpdir(), 'pi-vfs-'));
@@ -79,6 +87,38 @@ describe('PiWorkspaceVfs', () => {
     expect((existsSync as Function).toString()).not.toBe(originalExists);
     vfs.unmount();
     expect((existsSync as Function).toString()).toBe(originalExists);
+  });
+
+  it('restores the original fs.promises functions, not bound copies', () => {
+    vfs.mount(backingRoot, mountPoint);
+    expect(fsPromises.readFile).not.toBe(originalFsPromises.readFile);
+    vfs.unmount();
+    expect(fsPromises.mkdir).toBe(originalFsPromises.mkdir);
+    expect(fsPromises.readFile).toBe(originalFsPromises.readFile);
+    expect(fsPromises.writeFile).toBe(originalFsPromises.writeFile);
+  });
+
+  it('keeps callback realpath.native working for host and logical paths', async () => {
+    const nativeBefore = realpath.native;
+    vfs.mount(backingRoot, mountPoint);
+    writeFileSync(path.join(backingRoot, 'linked.txt'), 'x');
+
+    const hostResult = await new Promise<string>((resolve, reject) => {
+      realpath.native(backingRoot, (error, resolved) =>
+        error ? reject(error) : resolve(resolved),
+      );
+    });
+    expect(hostResult).toBe(realpathSync.native(backingRoot));
+
+    const logicalResult = await new Promise<string>((resolve, reject) => {
+      realpath.native(path.join(mountPoint, 'linked.txt'), (error, resolved) =>
+        error ? reject(error) : resolve(resolved),
+      );
+    });
+    expect(logicalResult).toBe(path.join(mountPoint, 'linked.txt'));
+
+    vfs.unmount();
+    expect(realpath.native).toBe(nativeBefore);
   });
 
   it('supports multiple concurrent mounts with longest-prefix matching', () => {
