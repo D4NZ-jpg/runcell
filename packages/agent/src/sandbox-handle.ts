@@ -320,20 +320,27 @@ export function createReusedSandboxProvider(
 /**
  * A view of a session with `stop`/`destroy` neutralized so nothing inside an
  * agent run (harness, adapter, or runcell's own cleanup) can dispose a
- * caller-owned sandbox. All other members delegate unchanged.
+ * caller-owned sandbox. All other members forward to the session with the
+ * session itself as receiver, so getters backed by `#private` fields keep
+ * working, and presence checks (`'restricted' in session`) forward too. The
+ * Proxy wraps a fresh target rather than the session: a Proxy must report
+ * frozen `stop`/`destroy` properties unchanged, which would defeat the guard.
  */
 function guardSession(
   session: HarnessV1NetworkSandboxSession,
 ): HarnessV1NetworkSandboxSession {
-  return new Proxy(session, {
-    get(target, prop, receiver) {
+  return new Proxy({} as HarnessV1NetworkSandboxSession, {
+    get(_target, prop) {
       if (prop === 'stop' || prop === 'destroy') {
         return () => Promise.resolve();
       }
-      const value = Reflect.get(target, prop, receiver) as unknown;
+      const value = Reflect.get(session, prop, session) as unknown;
       return typeof value === 'function'
-        ? (value as (...args: unknown[]) => unknown).bind(target)
+        ? (value as (...args: unknown[]) => unknown).bind(session)
         : value;
+    },
+    has(_target, prop) {
+      return prop === 'stop' || prop === 'destroy' || prop in session;
     },
   });
 }
