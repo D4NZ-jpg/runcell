@@ -47,7 +47,7 @@ takes these options:
 | ----------------- | --------------------- | -------------------------------------------------------------------------- |
 | `db`              | required              | A `pg.Pool` or compatible pool.                                            |
 | `name`            | required              | Identifies the shared limit. Workers with the same name share slots.       |
-| `tablePrefix`     | `runcell_concurrency` | Table prefix. It can include a schema name.                                |
+| `tablePrefix`     | `runcell_concurrency` | Table prefix of at most 54 characters. It can include a schema name.       |
 | `ensureSchema`    | `true`                | Create the tables on first use.                                            |
 | `leaseTtlMs`      | `30000`               | How long a slot stays valid without renewal.                               |
 | `pollIntervalMs`  | `100`                 | How often a waiting request checks for a slot.                             |
