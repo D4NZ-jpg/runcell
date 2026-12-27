@@ -56,8 +56,11 @@ export function useAccounts({
   const [snapshot, setSnapshot] = useState<AccountsSnapshot>();
   const [hasFailed, setHasFailed] = useState(false);
   const latest = useRef(0);
+  const active = useRef(endpoint);
 
   const refresh = useCallback(async () => {
+    // An action that ends after a change of endpoint must not load the old one.
+    if (active.current !== endpoint) return;
     const turn = ++latest.current;
     try {
       const next = await request<AccountsSnapshot>(endpoint);
@@ -71,6 +74,7 @@ export function useAccounts({
   }, [endpoint]);
 
   useEffect(() => {
+    active.current = endpoint;
     void refresh();
     const timer =
       refreshIntervalMs > 0
@@ -80,7 +84,7 @@ export function useAccounts({
       clearInterval(timer);
       latest.current += 1;
     };
-  }, [refresh, refreshIntervalMs]);
+  }, [endpoint, refresh, refreshIntervalMs]);
 
   const actions = useMemo(() => {
     const act = async (action: AccountsAction) => {

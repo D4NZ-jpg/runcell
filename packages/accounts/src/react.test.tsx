@@ -4,7 +4,29 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountsPanel } from '../components/AccountsPanel.js';
 import { AccountsTile } from '../components/AccountsTile.js';
+import type { AccountsAction } from './protocol.js';
+import { useAccounts } from './react.js';
 import { setup } from './testing.fixture.js';
+
+type Context = ReturnType<typeof setup>;
+
+/** The names of the accounts, with polling off. */
+function Names({ endpoint }: { endpoint: string }) {
+  const { accounts, actions } = useAccounts({ endpoint, refreshIntervalMs: 0 });
+  return (
+    <>
+      <span>{accounts.map(({ name }) => name).join(',')}</span>
+      <button
+        type="button"
+        onClick={() => {
+          for (const { id } of accounts) void actions.enable(id);
+        }}
+      >
+        Enable
+      </button>
+    </>
+  );
+}
 
 /** Run an update and let React finish the work it causes. */
 const settle = (update: () => void) =>
@@ -18,6 +40,11 @@ describe('AccountsPanel', () => {
   let root: Root;
   let container: HTMLElement;
   let isOffline: boolean;
+  /** Answers a `POST`, with the handler's response on hand. */
+  let onAction: (
+    action: AccountsAction['action'],
+    respond: () => Promise<Response>,
+  ) => Promise<Response>;
 
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -29,6 +56,7 @@ describe('AccountsPanel', () => {
       this.open = false;
     };
     isOffline = false;
+    onAction = (_, respond) => respond();
     container = document.body.appendChild(document.createElement('div'));
     root = createRoot(container);
   });
@@ -81,13 +109,23 @@ describe('AccountsPanel', () => {
   async function render(
     context = setup(),
     element = <AccountsPanel endpoint="/api/accounts" />,
+    endpoints: Record<string, Context> = { '/api/accounts': context },
   ) {
-    const { GET, POST } = context.accounts.handler({ authorize: () => 'dan' });
-    vi.stubGlobal('fetch', (url: string, init: RequestInit = {}) => {
-      if (isOffline) return Promise.reject(new TypeError('offline'));
+    const handlers = Object.fromEntries(
+      Object.entries(endpoints).map(([path, { accounts }]) => [
+        path,
+        accounts.handler({ authorize: () => 'dan' }),
+      ]),
+    );
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+      if (isOffline) throw new TypeError('offline');
       const { signal: _, ...rest } = init;
       const request = new Request(new URL(url, 'https://app.test'), rest);
-      return request.method === 'POST' ? POST(request) : GET(request);
+      const handler = handlers[new URL(request.url).pathname];
+      if (!handler) throw new Error(`No handler for ${url}`);
+      if (request.method !== 'POST') return handler.GET(request);
+      const { action } = (await request.clone().json()) as AccountsAction;
+      return onAction(action, () => handler.POST(request));
     });
     await settle(() => {
       root.render(element);
@@ -186,6 +224,31 @@ describe('AccountsPanel', () => {
     expect(
       container.querySelector('[role=meter] .rc-pace')?.getAttribute('title'),
     ).toBe('Even pace: 40% would be left now');
+  });
+
+  it('keeps the accounts of the new endpoint after an action on the old one', async () => {
+    const a = setup();
+    await a.add('a');
+    const b = setup();
+    await b.add('b');
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>(resolve => (release = resolve));
+    onAction = async (action, respond) => {
+      if (action === 'enable') await gate;
+      return respond();
+    };
+    const names = () => container.querySelector('span')?.textContent;
+    await render(a, <Names endpoint="/api/a" />, { '/api/a': a, '/api/b': b });
+    await until(() => names() === 'a');
+    await click('Enable');
+
+    await settle(() => {
+      root.render(<Names endpoint="/api/b" />);
+    });
+    await until(() => names() === 'b');
+    release();
+    await act(() => new Promise(resolve => setTimeout(resolve, 100)));
+    expect(names()).toBe('b');
   });
 
   it('sums up the accounts in a tile', async () => {
