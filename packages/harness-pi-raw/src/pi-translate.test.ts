@@ -420,6 +420,42 @@ describe('translatePiEvent', () => {
     expect(out[0]).toMatchObject({ type: 'tool-result', isError: true });
   });
 
+  it('projects an empty built-in text result as an empty string', () => {
+    const state = createPiTranslatorState({ builtinToolNames: ['bash'] });
+    emit(
+      [
+        { type: 'turn_start' } as PiSessionEvent,
+        {
+          type: 'tool_execution_start',
+          toolCallId: 'c7',
+          toolName: 'bash',
+          args: { command: 'true' },
+        } as PiSessionEvent,
+      ],
+      state,
+    );
+    const nested = translatePiEvent(
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'c7',
+        result: { content: [{ type: 'text', text: '' }], details: undefined },
+      } as PiSessionEvent,
+      state,
+    );
+    expect(nested[0]).toMatchObject({ type: 'tool-result', result: '' });
+
+    const flat = translatePiEvent(
+      {
+        type: 'tool_result',
+        toolCallId: 'c7',
+        content: [{ type: 'text', text: '' }],
+        details: undefined,
+      } as PiSessionEvent,
+      state,
+    );
+    expect(flat[0]).toMatchObject({ type: 'tool-result', result: '' });
+  });
+
   it('tracks active calls for host tools only', () => {
     const state = createPiTranslatorState({
       builtinToolNames: ['bash'],
