@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { HarnessV1Session } from '@ai-sdk/harness';
 import { createPi } from './pi-harness';
+import { createPiSession } from './pi-session';
+
+vi.mock('./pi-session', () => ({ createPiSession: vi.fn() }));
 
 describe('createPi adapter', () => {
   it('declares the harness id and builtin tools', () => {
@@ -37,5 +41,22 @@ describe('createPi adapter', () => {
   it('omits getBootstrap (no in-sandbox install needed)', () => {
     const harness = createPi();
     expect(harness.getBootstrap).toBeUndefined();
+  });
+
+  it('reports every started adapter session to onSessionStart', async () => {
+    const session = { sessionId: 'adapter' } as HarnessV1Session;
+    vi.mocked(createPiSession).mockResolvedValueOnce(session);
+    const onSessionStart = vi.fn();
+    const harness = createPi({ onSessionStart });
+
+    const started = await harness.doStart({
+      sessionId: 'adapter',
+      sandboxSession: {} as never,
+      sessionWorkDir: '/work',
+      permissionMode: 'allow-all',
+    } as never);
+
+    expect(started).toBe(session);
+    expect(onSessionStart).toHaveBeenCalledWith(session);
   });
 });

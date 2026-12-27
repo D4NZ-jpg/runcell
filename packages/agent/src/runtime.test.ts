@@ -856,10 +856,17 @@ describe('defaultRuntime', () => {
     expect('activateAllExtensionTools' in settings).toBe(false);
   });
 
-  it('maps harness extension failures to ExtensionError', async () => {
+  it('maps harness extension failures to ExtensionError with reconciled usage', async () => {
     const errors: unknown[] = [];
-    installRuntimeMocks([
-      () => {
+    const state = installRuntimeMocks([
+      agent => {
+        state.sessionUsageTotals.set(getTestSession(agent), {
+          inputTokens: 5,
+          outputTokens: 2,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          costUsd: 0.01,
+        });
         throw Object.assign(new Error('keychain unavailable'), {
           name: 'PiExtensionError',
         });
@@ -877,7 +884,15 @@ describe('defaultRuntime', () => {
       .catch((error: unknown) => error);
 
     expect(failure).toBeInstanceOf(ExtensionError);
-    expect(failure).not.toHaveProperty('usage');
+    expect((failure as InstanceType<typeof ExtensionError>).usage).toEqual({
+      inputTokens: 5,
+      outputTokens: 2,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 7,
+      costUsd: 0.01,
+      costMeasured: true,
+    });
     expect(errors).toEqual([failure]);
   });
 
@@ -2924,6 +2939,9 @@ function installRuntimeMocks(scripts: StreamScript[] = []): TestState {
           state.sessionUsageTotals.set(session, seededTotals);
         }
         this.session = session;
+        // The real framework wraps the adapter session; here the test session
+        // stands in for both, so the adapter hook reports it directly.
+        this.settings.harness.settings.onSessionStart?.(session);
         if (this.settings.sandboxConfig?.onSession) {
           const request: SandboxSessionRequest = {
             session: state.sandboxSession,
@@ -3065,6 +3083,9 @@ interface TestHarnessAgent {
 
 interface HarnessSettings {
   instructions: string;
+  harness: {
+    settings: { onSessionStart?: (session: TestHarnessSession) => void };
+  };
   tools: Record<string, ToolLike>;
   sandboxConfig?: {
     onSession?: (request: SandboxSessionRequest) => void | Promise<void>;

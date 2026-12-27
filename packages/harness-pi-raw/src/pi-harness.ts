@@ -2,6 +2,7 @@ import {
   commonTool,
   type HarnessV1,
   type HarnessV1BuiltinTool,
+  type HarnessV1Session,
 } from '@ai-sdk/harness';
 import { tool } from '@ai-sdk/provider-utils';
 import { z } from 'zod';
@@ -15,7 +16,14 @@ import { createPiSession, type PiSessionSettings } from './pi-session';
  * fork intentionally exposes raw Pi SDK services/resource loading options in
  * addition to the stock auth/model/thinking settings.
  */
-export interface PiHarnessSettings extends PiSessionSettings {}
+export interface PiHarnessSettings extends PiSessionSettings {
+  /**
+   * Called with every adapter session this harness starts, before the
+   * framework wraps it. The session is the object `getPiSessionUsageTotals`
+   * reads from.
+   */
+  readonly onSessionStart?: (session: HarnessV1Session) => void;
+}
 
 const PI_BUILTIN_TOOLS = {
   read: commonTool('read', {
@@ -109,7 +117,7 @@ export function createPi(
         | { sessionFileName?: string }
         | undefined;
 
-      return createPiSession({
+      const session = await createPiSession({
         sessionId: startOpts.sessionId,
         sandboxSession: startOpts.sandboxSession,
         sessionWorkDir: startOpts.sessionWorkDir,
@@ -127,6 +135,8 @@ export function createPi(
           ? { abortSignal: startOpts.abortSignal }
           : {}),
       });
+      settings.onSessionStart?.(session);
+      return session;
     },
   };
 }
