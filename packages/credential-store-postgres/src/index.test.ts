@@ -128,11 +128,14 @@ describe('createPostgresCredentialStore', () => {
     expect(result).toBe('ok');
     expect(seen).toEqual([blobA]);
     const sql = db.queries.map(q => q.sql);
-    expect(sql[0]).toContain('CREATE TABLE IF NOT EXISTS');
-    expect(sql[1]).toBe('BEGIN');
-    expect(sql[2]).toContain('ON CONFLICT (key) DO NOTHING');
-    expect(sql[3]).toContain('FOR UPDATE');
-    expect(sql[4]).toBe('COMMIT');
+    expect(sql[0]).toBe('BEGIN');
+    expect(sql[1]).toContain('pg_advisory_xact_lock');
+    expect(sql[2]).toContain('CREATE TABLE IF NOT EXISTS');
+    expect(sql[3]).toBe('COMMIT');
+    expect(sql[4]).toBe('BEGIN');
+    expect(sql[5]).toContain('ON CONFLICT (key) DO NOTHING');
+    expect(sql[6]).toContain('FOR UPDATE');
+    expect(sql[7]).toBe('COMMIT');
   });
 
   it('persists next inside the transaction and skips the write otherwise', async () => {
@@ -172,7 +175,10 @@ describe('createPostgresCredentialStore', () => {
   it('rolls back and rethrows when fn fails', async () => {
     const db = createFakeDb();
     db.rows.set('agent-1', blobA);
-    const store = createPostgresCredentialStore({ pool: db.pool });
+    const store = createPostgresCredentialStore({
+      pool: db.pool,
+      ensureTable: false,
+    });
 
     await expect(
       store.withLock('agent-1', async () => {
@@ -611,6 +617,27 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
         result: (current?.anthropic as { access: string }).access,
       }));
       expect(final).toBe('20');
+    } finally {
+      await pool.query(`DROP TABLE IF EXISTS "${table}"`);
+      await pool.end();
+    }
+  });
+
+  it('creates the table once when several stores start together', async () => {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString: pgUrl, max: 10 });
+    const table = `runcell_credentials_test_ddl_${Date.now()}`;
+    const stores = Array.from({ length: 8 }, () =>
+      createPostgresCredentialStore({ pool, table }),
+    );
+
+    try {
+      const results = await Promise.all(
+        stores.map((store, i) =>
+          store.withLock('k', async () => ({ result: i })),
+        ),
+      );
+      expect(results).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
     } finally {
       await pool.query(`DROP TABLE IF EXISTS "${table}"`);
       await pool.end();

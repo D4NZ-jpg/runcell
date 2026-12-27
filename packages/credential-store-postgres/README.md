@@ -79,7 +79,10 @@ then loses access to the row.
 | `cacheFallback` | `true`                | Serve the last-known blob when the database is unreachable.            |
 | `encryptionKey` | — (plaintext)         | Encrypt blobs at rest (AES-256-GCM, scrypt-derived key).               |
 
-With `ensureTable: false`, run the migration yourself:
+With `ensureTable: true`, processes that start together create the table one
+at a time under the advisory lock
+`pg_advisory_xact_lock(hashtext('runcell-credentials-schema:<table>'))`. With
+`ensureTable: false`, run the migration yourself:
 
 ```ts
 import { postgresCredentialStoreSql } from '@runcell/postgres-credentials';
