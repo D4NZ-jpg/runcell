@@ -88,6 +88,7 @@ describe('AccountsPanel', () => {
     });
     container.remove();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 
   const text = () => container.textContent;
@@ -254,6 +255,52 @@ describe('AccountsPanel', () => {
     expect(text()).toContain('CODE');
     context.fake.approve('b');
     await until(() => text().includes('b@example.com is connected'));
+  });
+
+  it('warns when enabling fails, until it works', async () => {
+    const context = setup();
+    const { id } = await context.add('a');
+    await context.accounts.disable(id, { actor: 'dan', reason: 'test' });
+    await render(context);
+    await until(() => text().includes('No account is ready'));
+
+    isOffline = true;
+    await click('Use a');
+    await until(() => text().includes('The change was not confirmed.'));
+    expect(text()).toContain('No account is ready');
+
+    isOffline = false;
+    await click('Use a');
+    await until(() => text().includes('1 of 1 enabled accounts ready'));
+    expect(text()).not.toContain('The change was not confirmed.');
+  });
+
+  it('drops the warning once the account shows as enabled', async () => {
+    const context = setup();
+    const { id } = await context.add('a');
+    await context.accounts.disable(id, { actor: 'dan', reason: 'test' });
+    onAction = async (action, respond) => {
+      const response = await respond();
+      // The server made the change, but the answer was lost.
+      if (action === 'enable') throw new TypeError('lost');
+      return response;
+    };
+    // The automatic refresh, on demand.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    await render(context);
+    await until(() => text().includes('No account is ready'));
+
+    await click('Use a');
+    await until(() => text().includes('1 of 1 enabled accounts ready'));
+    expect(text()).not.toContain('The change was not confirmed.');
+
+    // Someone else disables it later. That is not the failed change.
+    await context.accounts.disable(id, { actor: 'maria', reason: 'later' });
+    await settle(() => {
+      vi.advanceTimersToNextTimer();
+    });
+    await until(() => text().includes('No account is ready'));
+    expect(text()).not.toContain('The change was not confirmed.');
   });
 
   it('shows quota left, and a mark for even use', async () => {
