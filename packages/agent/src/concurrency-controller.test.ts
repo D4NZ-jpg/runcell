@@ -358,6 +358,32 @@ describe('createRunConcurrency', () => {
     await permit.release('completed');
   });
 
+  it('cancels a renewal in flight when the permit is released', async () => {
+    vi.useFakeTimers();
+    const renewSignals: AbortSignal[] = [];
+    const { run, events } = setup({
+      acquire: () =>
+        Promise.resolve({ ...lease('l', 2 ** 32), renewAfterMs: 1 }),
+      // Pending until the controller gives up on it.
+      renew: (_l, { signal }) =>
+        new Promise((_, reject) => {
+          renewSignals.push(signal);
+          signal.addEventListener('abort', () => {
+            reject(signal.reason as Error);
+          });
+        }),
+    });
+    const permit = await admit(run);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(renewSignals).toHaveLength(1);
+    await permit.release('completed');
+    expect(renewSignals[0]?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(2 ** 32);
+    expect(renewSignals).toHaveLength(1);
+    expect(types(events)).toEqual(['wait-started', 'acquired', 'released']);
+  });
+
   it('treats a lease the backend no longer holds as lost', async () => {
     const release = vi.fn(() => Promise.resolve());
     const { run, events } = setup({
