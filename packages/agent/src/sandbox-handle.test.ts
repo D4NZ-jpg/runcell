@@ -139,6 +139,11 @@ describe('createSandbox', () => {
         await expect(
           readFile(path.join(rootDir, 'marker.txt'), 'utf8'),
         ).resolves.toBe('host workspace');
+        await sandbox.writeFile('notes.txt ', 'trailing space');
+        await sandbox.writeFile('multi\nline.txt', 'newline');
+        expect((await sandbox.snapshot()).files.map(file => file.path)).toEqual(
+          ['marker.txt', 'multi\nline.txt', 'notes.txt '],
+        );
       } finally {
         await sandbox.destroy();
       }
@@ -643,6 +648,81 @@ describe('snapshot and restoreSandbox', () => {
       // round-trips through JSON without loss
       expect(JSON.parse(JSON.stringify(snapshot))).toEqual(snapshot);
     });
+  });
+
+  it('captures an empty workspace', async () => {
+    await withSandbox(async sandbox => {
+      expect(await sandbox.snapshot()).toEqual({ version: 1, files: [] });
+    });
+  });
+
+  it('round-trips file names with surrounding whitespace and newlines', async () => {
+    const names = ['notes.txt', 'notes.txt ', ' notes.txt', 'multi\nline.txt'];
+    const source = await createVirtualSandbox();
+    let snapshot;
+    try {
+      for (const name of names) await source.writeFile(name, `content:${name}`);
+      snapshot = await source.snapshot();
+    } finally {
+      await source.destroy();
+    }
+    expect(snapshot.files.map(file => file.path)).toEqual([...names].sort());
+
+    const restored = await restoreSandbox(snapshot);
+    try {
+      for (const name of names) {
+        expect(await restored.readTextFile(name)).toBe(`content:${name}`);
+      }
+    } finally {
+      await restored.destroy();
+    }
+  });
+
+  it('rejects when the file listing fails', async () => {
+    const base = createSandboxProvider({ type: 'virtual' });
+    const session = await base.createSession();
+    const run = session.run.bind(session);
+    let listing = { exitCode: 127, stdout: '', stderr: 'find: not found' };
+    const provider: SandboxProvider = {
+      specificationVersion: 'harness-sandbox-v1',
+      providerId: 'no-find-custom',
+      createSession: () =>
+        Promise.resolve(
+          new Proxy(session, {
+            get(target, property, receiver) {
+              if (property === 'run') {
+                return (options: Parameters<typeof run>[0]) =>
+                  options.command.startsWith('find ')
+                    ? Promise.resolve(listing)
+                    : run(options);
+              }
+              const value = Reflect.get(target, property, receiver) as unknown;
+              return typeof value === 'function'
+                ? (value as (...args: unknown[]) => unknown).bind(target)
+                : value;
+            },
+          }),
+        ),
+    };
+
+    const sandbox = await createSandbox({ type: 'custom', provider });
+    try {
+      await sandbox.writeFile('a.txt', 'alpha');
+      await expect(sandbox.snapshot()).rejects.toThrow(
+        /exit code 127.*find: not found/,
+      );
+
+      listing = {
+        exitCode: 1,
+        stdout: './a.txt\0',
+        stderr: 'find: ./locked: Permission denied',
+      };
+      await expect(sandbox.snapshot()).rejects.toThrow(
+        /exit code 1.*Permission denied/,
+      );
+    } finally {
+      await sandbox.destroy();
+    }
   });
 
   it('restores a snapshot into a fresh sandbox', async () => {

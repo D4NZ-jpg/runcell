@@ -429,16 +429,18 @@ class SessionSandbox implements Sandbox {
 
   async snapshot(): Promise<SandboxSnapshot> {
     this.assertActive();
+    // NUL-separated so names with whitespace or newlines survive intact.
     const listing = await this.session.run({
-      command: 'find . -type f',
+      command: 'find . -type f -print0',
       workingDirectory: this.workDir,
     });
+    if (listing.exitCode !== 0) {
+      throw commandError('Failed to list sandbox workspace files', listing);
+    }
     const paths = listing.stdout
-      .split('\n')
-      .map(line => line.trim())
-      .filter(line => line.length > 0)
-      .map(line => (line.startsWith('./') ? line.slice(2) : line))
-      .filter(line => line.length > 0 && !isAgentStatePath(line))
+      .split('\0')
+      .map(entry => (entry.startsWith('./') ? entry.slice(2) : entry))
+      .filter(entry => entry.length > 0 && !isAgentStatePath(entry))
       .sort();
 
     const files: SnapshotFile[] = [];
