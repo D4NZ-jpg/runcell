@@ -790,13 +790,12 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
   it('creates the table once when several stores start together', async () => {
     const { default: pg } = await import('pg');
     const pool = new pg.Pool({ connectionString: pgUrl, max: 10 });
-    const table = `runcell_credentials_test_ddl_${Date.now()}`;
-    // Both spellings name the same relation and must take the same lock.
-    const stores = Array.from({ length: 8 }, (_, i) =>
-      createPostgresCredentialStore({
-        pool,
-        table: i % 2 ? table : `public.${table}`,
-      }),
+    // Exactly 63 characters: Postgres truncates longer identifiers to it.
+    const table = `runcell_credentials_test_ddl_${Date.now()}`.padEnd(63, 'x');
+    // All spellings name the same relation and must take the same lock.
+    const spellings = [table, `public.${table}`, `${table}x`];
+    const stores = Array.from({ length: 9 }, (_, i) =>
+      createPostgresCredentialStore({ pool, table: spellings[i % 3] }),
     );
 
     try {
@@ -805,7 +804,7 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
           store.withLock('k', async () => ({ result: i })),
         ),
       );
-      expect(results).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+      expect(results).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
     } finally {
       await pool.query(`DROP TABLE IF EXISTS "${table}"`);
       await pool.end();

@@ -43,14 +43,16 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
     try {
       for (let round = 0; round < 10; round += 1) {
         const table = `${prefix}_${round}`;
-        const credentialsTable = `${table}_c`;
+        // 63 characters: Postgres truncates the accounts' longer spelling
+        // to it, so both sides create the same relation.
+        const credentialsTable = `${table}_c`.padEnd(63, 'x');
         const results = await Promise.allSettled([
           ...Array.from({ length: 6 }, () =>
             createAccounts({
               pool,
               encryptionKey: 'secret',
               table,
-              credentialsTable,
+              credentialsTable: `${credentialsTable}x`,
             }).list(),
           ),
           ...Array.from({ length: 6 }, () =>

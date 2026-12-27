@@ -426,11 +426,12 @@ export function createPostgresCredentialStore(
 /**
  * Takes the lock under which this table is created, keyed by the schema
  * and name of the relation rather than by the spelling of the option, so
- * `t` and `public.t` lock the same key. `@runcell/accounts` takes the same
- * lock before it creates the table.
+ * `t` and `public.t` lock the same key. The `name` casts truncate each part
+ * as `CREATE TABLE` does. `@runcell/accounts` takes the same lock before it
+ * creates the table.
  */
 const SCHEMA_LOCK_SQL = `SELECT pg_advisory_xact_lock(hashtext(
-  'runcell-credentials-schema:' || coalesce($1::text, current_schema()) || '.' || $2
+  'runcell-credentials-schema:' || coalesce($1::name, current_schema()) || '.' || $2::name
 ))`;
 
 /** Waits before each attempt to save a rotated blob again. */
