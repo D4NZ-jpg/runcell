@@ -23,8 +23,12 @@ interface FakeDb {
   queries: { sql: string; params?: readonly unknown[] }[];
   /** Rows persisted per key (parsed blobs). */
   rows: Map<string, AuthBlob | null>;
+  /** Clients handed out and not released yet. */
+  checkedOut: number;
   /** When set, `pool.connect` rejects with this error. */
   connectError?: Error & { code?: string };
+  /** How long `pool.connect` takes to reject with `connectError`. */
+  connectDelayMs?: number;
   /**
    * Fail the next `times` transactions at this statement. A failed `COMMIT`
    * with `applied` keeps the write, like a lost acknowledgement.
@@ -37,13 +41,27 @@ interface FakeDb {
   };
 }
 
-function createFakeDb(): FakeDb {
+/**
+ * `max` is the pool size: like pg-pool, `connect` waits for a release once
+ * that many clients are checked out, and a client cannot be released twice.
+ */
+function createFakeDb(max = Infinity): FakeDb {
+  const waiting: (() => void)[] = [];
   const db: FakeDb = {
     queries: [],
     rows: new Map(),
+    checkedOut: 0,
     pool: {
       async connect(): Promise<PostgresClient> {
-        if (db.connectError) throw db.connectError;
+        if (db.connectError) {
+          await new Promise(resolve => setTimeout(resolve, db.connectDelayMs));
+          throw db.connectError;
+        }
+        if (db.checkedOut >= max) {
+          await new Promise<void>(resolve => waiting.push(resolve));
+        }
+        db.checkedOut += 1;
+        let released = false;
         let write: { key: string; blob: AuthBlob } | undefined;
         const commit = () => {
           if (write) db.rows.set(write.key, write.blob);
@@ -80,7 +98,10 @@ function createFakeDb(): FakeDb {
             return { rows: [] };
           },
           release() {
-            // Fake clients hold no resources.
+            if (released) throw new Error('Client released twice.');
+            released = true;
+            db.checkedOut -= 1;
+            waiting.shift()?.();
           },
         };
       },
@@ -335,6 +356,29 @@ describe('createPostgresCredentialStore', () => {
     expect(provider.sent).toEqual(['r0', 'r1']);
   });
 
+  it('connects for concurrent calls at once during an outage', async () => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({
+      pool: db.pool,
+      lockTimeoutMs: 150,
+    });
+    await store.withLock('agent-1', async () => ({ result: 0, next: blobA }));
+
+    db.connectError = Object.assign(new Error('down'), {
+      code: 'ECONNREFUSED',
+    });
+    db.connectDelayMs = 100;
+    const startedAt = Date.now();
+    // Every call waits for its own connection to fail, not for the others'.
+    const seen = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        store.withLock('agent-1', async current => ({ result: current })),
+      ),
+    );
+    expect(seen).toEqual(Array<AuthBlob>(5).fill(blobA));
+    expect(Date.now() - startedAt).toBeLessThan(300);
+  });
+
   it('waits for a healthy same-key call before refreshing offline', async () => {
     const db = createFakeDb();
     const store = createPostgresCredentialStore({ pool: db.pool });
@@ -403,6 +447,57 @@ describe('createPostgresCredentialStore', () => {
       expect(provider.sent).toEqual(['r0', 'r1']);
     },
   );
+
+  it.each([
+    { max: 1, callers: 1 },
+    { max: 2, callers: 2 },
+  ])(
+    'saves again after a failed commit with the pool full: %o',
+    async ({ max, callers }) => {
+      const db = createFakeDb(max);
+      const store = createPostgresCredentialStore({ pool: db.pool });
+      const provider = createProvider();
+      await store.withLock('agent-1', async () => ({
+        result: 0,
+        next: provider.initial,
+      }));
+
+      // The retry needs a connection while every same-key call is pending.
+      db.failure = { at: 'COMMIT', code: 'ECONNRESET', times: 1 };
+      await Promise.all(
+        Array.from({ length: callers }, () =>
+          store.withLock('agent-1', provider.refresh),
+        ),
+      );
+      expect(provider.sent).toEqual(
+        Array.from({ length: callers }, (_, i) => `r${i}`),
+      );
+      expect(db.rows.get('agent-1')).toMatchObject({
+        anthropic: { refresh: `r${callers}` },
+      });
+      expect(db.checkedOut).toBe(0);
+    },
+  );
+
+  it('holds no connection while waiting for a call in this process', async () => {
+    const db = createFakeDb(2);
+    const store = createPostgresCredentialStore({ pool: db.pool });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const held = store.withLock('k', async () => {
+      await gate;
+      return { result: 0 };
+    });
+    const waited = store.withLock('k', async () => ({ result: 1 }));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(db.checkedOut).toBe(1);
+
+    release();
+    expect(await Promise.all([held, waited])).toEqual([0, 1]);
+    expect(db.checkedOut).toBe(0);
+  });
 
   it('keeps a rotated blob until a later call can save it', async () => {
     const db = createFakeDb();
