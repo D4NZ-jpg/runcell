@@ -669,6 +669,9 @@ async function runAttemptWithHarness({
         });
 
         for await (const part of result.stream) {
+          if (isSyntheticCompactionPart(part)) {
+            continue;
+          }
           onStreamPart?.(part);
           await handleStreamPart({
             part,
@@ -1493,6 +1496,26 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value != null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+/**
+ * The harness reports a context compaction as a provider-executed tool pair
+ * named `compaction` with a generated id. It is lifecycle telemetry
+ * (`onEngineEvent` reports it), not a tool the model called, so it is kept
+ * out of the tool events, the UI stream and the attempt's tool record. A
+ * user tool named `compaction` has a model-issued id and is not affected.
+ */
+function isSyntheticCompactionPart(part: {
+  type: string;
+  [key: string]: unknown;
+}): boolean {
+  return (
+    (part.type === 'tool-call' || part.type === 'tool-result') &&
+    part['toolName'] === 'compaction' &&
+    part['providerExecuted'] === true &&
+    typeof part['toolCallId'] === 'string' &&
+    part['toolCallId'].startsWith('harness-compaction-')
+  );
 }
 
 async function handleStreamPart({
