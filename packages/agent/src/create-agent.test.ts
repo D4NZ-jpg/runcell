@@ -89,6 +89,7 @@ describe('resolveAgentConfig', () => {
     'bash',
     'grep',
     'glob',
+    'find',
     'ls',
     'submitResult',
     'fileChange',

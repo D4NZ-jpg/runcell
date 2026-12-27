@@ -63,7 +63,7 @@ const agent = createAgent({
   sets the input type.
 - Runcell serializes the return value back to the model.
 - Reserved names (used by the runtime): `read`, `write`, `edit`, `bash`,
-  `grep`, `glob`, `ls`, `submitResult`, `fileChange`, `readPdfPages`.
+  `grep`, `glob`, `find`, `ls`, `submitResult`, `fileChange`, `readPdfPages`.
   Registering one throws
   at `createAgent` time.
 
