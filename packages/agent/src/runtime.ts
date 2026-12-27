@@ -2027,35 +2027,58 @@ function providerToEnvPrefix(provider: string): string {
  * `modify`'s read-modify-write is atomic across processes exactly as pi-ai
  * requires (an OAuth refresh in one deployment cannot clobber a rotation in
  * another).
+ *
+ * Pi reads credentials on every request, so concurrent reads share one
+ * locked read of the blob. A write drops the shared read before and after it
+ * runs, so a read that starts after the write never sees older data.
  */
 function createSharedCredentialStore(
   key: string,
   store: CredentialStore,
 ): PiCredentialStore {
+  let sharedRead: Promise<AuthBlob | undefined> | undefined;
+  const readBlob = (): Promise<AuthBlob | undefined> => {
+    if (!sharedRead) {
+      const read: Promise<AuthBlob | undefined> = store
+        .withLock(key, current => Promise.resolve({ result: current }))
+        .finally(() => {
+          if (sharedRead === read) {
+            sharedRead = undefined;
+          }
+        });
+      sharedRead = read;
+    }
+    return sharedRead;
+  };
+  const writeBlob = async <T>(
+    fn: (
+      current: AuthBlob | undefined,
+    ) => Promise<{ result: T; next?: AuthBlob }>,
+  ): Promise<T> => {
+    sharedRead = undefined;
+    try {
+      return await store.withLock(key, fn);
+    } finally {
+      sharedRead = undefined;
+    }
+  };
+
   return {
     async read(providerId) {
-      return store.withLock(key, current => {
-        return Promise.resolve({
-          result: current?.[providerId],
-        });
-      });
+      const current = await readBlob();
+      return current?.[providerId];
     },
 
     async list() {
-      return store.withLock(key, current => {
-        return Promise.resolve({
-          result: Object.entries(current ?? {}).map(
-            ([providerId, credential]) => ({
-              providerId,
-              type: credential.type,
-            }),
-          ),
-        });
-      });
+      const current = await readBlob();
+      return Object.entries(current ?? {}).map(([providerId, credential]) => ({
+        providerId,
+        type: credential.type,
+      }));
     },
 
-    async modify(providerId, fn) {
-      return store.withLock(key, async current => {
+    modify(providerId, fn) {
+      return writeBlob(async current => {
         const existing = current?.[providerId];
         const updated = await fn(existing);
         // `undefined` means "leave the entry unchanged" per the pi-ai contract.
@@ -2071,7 +2094,7 @@ function createSharedCredentialStore(
     },
 
     async delete(providerId) {
-      await store.withLock(key, current => {
+      await writeBlob(current => {
         if (!current || !(providerId in current)) {
           return Promise.resolve({ result: undefined });
         }
