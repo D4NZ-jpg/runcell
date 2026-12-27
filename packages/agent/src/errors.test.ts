@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CredentialError,
   ExtensionError,
   getRunUsage,
   IncompleteResultError,
@@ -17,26 +18,28 @@ const usage: RunUsage = {
   costMeasured: true,
 };
 
-describe.each([TurnError, IncompleteResultError, ExtensionError])(
-  '%s',
-  ErrorClass => {
-    it('preserves legacy constructors and cause without inventing usage', () => {
-      const cause = new Error('original');
-      const withoutCause = new ErrorClass('without cause');
-      const withCause = new ErrorClass('with cause', { cause });
+describe.each([
+  TurnError,
+  IncompleteResultError,
+  ExtensionError,
+  CredentialError,
+])('%s', ErrorClass => {
+  it('preserves legacy constructors and cause without inventing usage', () => {
+    const cause = new Error('original');
+    const withoutCause = new ErrorClass('without cause');
+    const withCause = new ErrorClass('with cause', { cause });
 
-      expect(withoutCause.cause).toBeUndefined();
-      expect(withCause.cause).toBe(cause);
-      expect(withoutCause).not.toHaveProperty('usage');
-      expect(withCause).not.toHaveProperty('usage');
-      expect(withoutCause.usage).toBeUndefined();
-    });
+    expect(withoutCause.cause).toBeUndefined();
+    expect(withCause.cause).toBe(cause);
+    expect(withoutCause).not.toHaveProperty('usage');
+    expect(withCause).not.toHaveProperty('usage');
+    expect(withoutCause.usage).toBeUndefined();
+  });
 
-    it('exposes explicitly supplied usage unchanged', () => {
-      expect(new ErrorClass('failed', { usage }).usage).toBe(usage);
-    });
-  },
-);
+  it('exposes explicitly supplied usage unchanged', () => {
+    expect(new ErrorClass('failed', { usage }).usage).toBe(usage);
+  });
+});
 
 describe('getRunUsage', () => {
   it('discovers valid usage on class and identity-preserved native errors', () => {

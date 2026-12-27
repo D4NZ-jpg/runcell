@@ -53,7 +53,6 @@ import {
   ConcurrencyTimeoutError,
   CredentialError,
   ExtensionError,
-  getRunUsage,
   IncompleteResultError,
   TurnError,
   type ConcurrencyError,
@@ -150,10 +149,16 @@ interface RetriedUsage {
   usage: RunUsage | undefined;
 }
 
-function recordRetriedAttempt(retried: RetriedUsage, failure: unknown): void {
-  // A post-session failure already carries the usage of every attempt so
-  // far; a pre-session one adds nothing.
-  retried.usage = getRunUsage(failure) ?? retried.usage;
+function recordRetriedAttempt(
+  retried: RetriedUsage,
+  progress: AttemptProgress,
+): void {
+  // Only an attempt whose session ran has reconciled usage; a lease,
+  // preflight or session-setup failure adds nothing, whatever the thrown
+  // value carries.
+  if (progress.usage) {
+    retried.usage = progress.usage;
+  }
 }
 
 /** What an attempt already did that a retry would repeat. */
@@ -161,6 +166,8 @@ interface AttemptProgress {
   /** Set once any tool other than submitResult has executed. */
   toolExecuted: boolean;
   textProduced: boolean;
+  /** The attempt's reconciled usage, earlier attempts included, once its session ran. */
+  usage?: RunUsage;
 }
 
 /** Credentials of one harness session: a pool is resolved to a lease first. */
@@ -239,7 +246,7 @@ async function runCredentialAttempts(
       return await runWithHarness({ ...input, attempt });
     } catch (error) {
       if (next !== undefined && canFallBack(error)) {
-        recordRetriedAttempt(retried, error);
+        recordRetriedAttempt(retried, progress);
         safeEmit(events?.onCredentialFallback, {
           from: source.mode,
           to: next.mode,
@@ -252,7 +259,10 @@ async function runCredentialAttempts(
       }
       const extensionError = findPiExtensionError(error);
       if (extensionError) {
-        throw new ExtensionError(extensionError.message, { cause: error });
+        throw new ExtensionError(extensionError.message, {
+          cause: error,
+          usage: retried.usage,
+        });
       }
       throw error;
     }
@@ -285,12 +295,15 @@ async function runPoolAttempts(
   const triedKeys: string[] = [];
   for (;;) {
     const progress = chain.start();
-    const lease = await acquireLease(input, pool, triedKeys).catch(
-      (error: unknown) => {
-        if (!chain.canFallBack(error)) safeEmit(events?.onError, error);
-        throw error;
-      },
-    );
+    const lease = await acquireLease(
+      input,
+      pool,
+      triedKeys,
+      chain.retried.usage,
+    ).catch((error: unknown) => {
+      if (!chain.canFallBack(error)) safeEmit(events?.onError, error);
+      throw error;
+    });
     triedKeys.push(lease.key);
 
     let settled: Promise<boolean> | undefined;
@@ -327,7 +340,7 @@ async function runPoolAttempts(
       return result;
     } catch (error) {
       if (!(await settle({ error }))) throw error;
-      recordRetriedAttempt(chain.retried, error);
+      recordRetriedAttempt(chain.retried, progress);
       safeEmit(events?.onCredentialFallback, {
         from: 'pool',
         to: 'pool',
@@ -341,6 +354,7 @@ async function acquireLease(
   { config, context }: RuntimeRunInput & { context: RunContext },
   pool: CredentialPool,
   triedKeys: readonly string[],
+  retriedUsage: RunUsage | undefined,
 ): Promise<CredentialLease> {
   const lease = await pool.acquire({
     provider: config.model.split('/', 1)[0] ?? '',
@@ -352,6 +366,7 @@ async function acquireLease(
     await lease.release({});
     throw new CredentialError(
       `The credential pool returned "${lease.key}" again after it failed.`,
+      { usage: retriedUsage },
     );
   }
   return lease;
@@ -552,7 +567,7 @@ async function runAttemptWithHarness({
     },
   });
 
-  assertFileCredentialsPresent(credentials);
+  assertFileCredentialsPresent(credentials, runAttempt?.priorUsage);
 
   const {
     provider: sandboxProvider,
@@ -836,6 +851,9 @@ async function runAttemptWithHarness({
         ? undefined
         : findPiExtensionError(runError);
     const failureUsage = runUsage();
+    if (runAttempt) {
+      runAttempt.progress.usage = failureUsage;
+    }
     const failure = useConcurrencyFailure
       ? withUsage(concurrencyFailure, failureUsage)
       : extensionError
@@ -930,6 +948,7 @@ function failureMessage(error: unknown): string {
  */
 function assertFileCredentialsPresent(
   plan: ConcreteCredentialPlan,
+  retriedUsage: RunUsage | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ): void {
   if (plan.mode !== 'local' && plan.mode !== 'agentDir') {
@@ -951,6 +970,7 @@ function assertFileCredentialsPresent(
       '/login once (interactive; an AI agent cannot do this step), or set ' +
       'a provider API key such as ANTHROPIC_API_KEY. ' +
       'See https://runcell.run/credentials',
+    { usage: retriedUsage },
   );
 }
 

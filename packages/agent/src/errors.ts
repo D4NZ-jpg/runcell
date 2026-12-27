@@ -183,11 +183,22 @@ export class ExtensionError extends RuncellError {
 /**
  * Thrown when credentials are misconfigured for the current environment
  * (for example, local file credentials used in production without opt-in).
+ * When the runtime raises it after earlier attempts of the run were retried
+ * on other logins, it carries their `usage`.
  */
 export class CredentialError extends RuncellError {
-  constructor(message: string, options?: { cause?: unknown }) {
+  declare readonly usage?: RunUsage;
+
+  constructor(message: string, options?: RunFailureOptions) {
     super(message, options);
     this.name = 'CredentialError';
+    if (options?.usage !== undefined) {
+      Object.defineProperty(this, 'usage', {
+        value: options.usage,
+        configurable: true,
+        enumerable: true,
+      });
+    }
   }
 }
 

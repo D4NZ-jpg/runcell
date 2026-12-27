@@ -187,7 +187,11 @@ login that can no longer refresh, no key for the resolved provider, a
 provider `401`), runcell retries the whole run on the next source and fires
 `onCredentialFallback` for the hop. The retried failure does not reach
 `onError`. Only a failure on the last source does. The run's `usage` (on the
-result or the final error) includes the model requests of every attempt.
+result, or on the final error when runcell raised it) includes the model
+requests of every attempt. An error that comes from the pool itself (such as
+`NoAccountAvailableError`) or from the sandbox or engine setup of the last
+source is passed through unchanged; the usage up to each retried attempt is
+then on the `cause` of its `onCredentialFallback` event.
 
 Two limits apply:
 
