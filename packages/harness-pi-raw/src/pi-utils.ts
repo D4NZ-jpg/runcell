@@ -85,7 +85,11 @@ export function safePiMetadataSegment(name: string, label: string): string {
   return name;
 }
 
-/** Frontmatter renderer for `.pi/skills/<name>/SKILL.md`. */
+/**
+ * Frontmatter renderer for `.pi/skills/<name>/SKILL.md`. Values are
+ * JSON-quoted, which YAML reads as double-quoted scalars, so punctuation,
+ * newlines and number-like names survive Pi's parser as strings.
+ */
 export function renderPiSkillFile(skill: HarnessV1Skill): string {
-  return `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n\n${skill.content}`;
+  return `---\nname: ${JSON.stringify(skill.name)}\ndescription: ${JSON.stringify(skill.description)}\n---\n\n${skill.content}`;
 }
