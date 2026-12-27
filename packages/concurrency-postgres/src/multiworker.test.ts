@@ -23,7 +23,14 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = path.join(here, 'multiworker.fixture.ts');
 
 interface WorkerEvent {
-  type: 'ready' | 'acquired' | 'released' | 'rejected' | 'done' | 'fatal';
+  type:
+    | 'ready'
+    | 'acquired'
+    | 'released'
+    | 'cancelled'
+    | 'rejected'
+    | 'done'
+    | 'fatal';
   pid: number;
   t: number;
   waitMs?: number;
@@ -555,9 +562,10 @@ describe.runIf(Boolean(pgUrl))('postgres limiter across processes', () => {
     await Promise.all(workers.map(w => w.exited));
     await sampler.stop();
     expect(sampler.max(s => s.active)).toBeLessThanOrEqual(3);
-    expect(count(workers, 'acquired') + count(workers, 'rejected')).toBe(90);
+    expect(count(workers, 'rejected')).toBe(0);
+    expect(count(workers, 'acquired') + count(workers, 'cancelled')).toBe(90);
     // Both outcomes happened, so the race was exercised.
-    expect(count(workers, 'rejected')).toBeGreaterThan(0);
+    expect(count(workers, 'cancelled')).toBeGreaterThan(0);
     expect(count(workers, 'acquired')).toBeGreaterThan(0);
     const rows = await db.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM "${tablePrefix}_entries"`,
@@ -577,6 +585,7 @@ describe.runIf(Boolean(pgUrl))('postgres limiter across processes', () => {
     });
     await check.exited;
     expect(count([check], 'acquired')).toBe(3);
+    expect(peakOverlap([check])).toBe(3);
     expect(
       Math.max(
         ...check.events
