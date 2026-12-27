@@ -324,7 +324,8 @@ export function createUIMessageChunkConverter(
   const onError = options.onError ?? (() => 'An error occurred.');
   const mapErrorText = (error: unknown): string => {
     try {
-      return onError(error);
+      const text = onError(error);
+      return typeof text === 'string' ? text : 'An error occurred.';
     } catch {
       return 'An error occurred.';
     }
