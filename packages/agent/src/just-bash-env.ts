@@ -11,8 +11,10 @@ import { shellQuote } from './shell.js';
  * subsequent `cd` into the session workspace fails.
  *
  * Until that is fixed upstream, this wrapper rewrites `run`/`spawn` commands
- * to inline the env as `export KEY='value'` prefixes — plain `export` works
- * correctly in just-bash. Everything else on the session is passed through
+ * to inline the env as `KEY='value'; export KEY` prefixes — plain assignment
+ * and `export` work correctly in just-bash. The assignment is kept separate
+ * from `export` because just-bash tilde-expands `export KEY='~/x'` even though
+ * the value is quoted. Everything else on the session is passed through
  * untouched.
  */
 
@@ -25,7 +27,7 @@ function inlineEnv(
   if (!env) return command;
   const exports = Object.entries(env)
     .filter(([key]) => ENV_KEY_PATTERN.test(key))
-    .map(([key, value]) => `export ${key}=${shellQuote(value)}`);
+    .map(([key, value]) => `${key}=${shellQuote(value)}; export ${key}`);
   if (exports.length === 0) return command;
   return `${exports.join('; ')}; ${command}`;
 }
