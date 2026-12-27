@@ -605,13 +605,24 @@ export function createAccounts<W extends string = string>(
     if (isKnown) return { reason: 'already_added' };
     // Save the login first, so a listed account always has one.
     await store.replace(keyOf(accountId), blob);
-    const isAdded = await db.addAccount({
-      id: accountId,
-      provider: provider.id,
-      name: target.name ?? login.label ?? `Account ${identity.slice(0, 6)}`,
-      identity,
-      plan,
-    });
+    const isAdded = await db
+      .addAccount({
+        id: accountId,
+        provider: provider.id,
+        name: target.name ?? login.label ?? `Account ${identity.slice(0, 6)}`,
+        identity,
+        plan,
+      })
+      .catch(async (error: unknown) => {
+        // The insert may have gone through before the connection failed.
+        // When that cannot be checked, the login stays.
+        const forget = async () => {
+          const [row] = await db.accounts(accountId);
+          if (!row) await db.deleteCredentials(keyOf(accountId));
+        };
+        await forget().catch(() => undefined);
+        throw error;
+      });
     if (isAdded) return { accountId };
     await db.deleteCredentials(keyOf(accountId));
     return { reason: 'already_added' };

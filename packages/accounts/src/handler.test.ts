@@ -96,6 +96,8 @@ describe('accounts.handler', () => {
     { action: 'disable', accountId: 'a', reason: ' ' },
     { action: 'start_login' },
     { action: 'start_login', target: { accountId: 1 } },
+    // The database cannot store it. Found out before the device login.
+    { action: 'start_login', target: { name: 'bad\0name' } },
   ])('rejects the invalid body %j', async body => {
     const { POST } = setupHandler();
     expect((await POST(post(body))).status).toBe(400);
