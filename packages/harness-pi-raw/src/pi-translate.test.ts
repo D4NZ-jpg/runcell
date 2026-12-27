@@ -458,7 +458,7 @@ describe('translatePiEvent', () => {
     expect(flat[0]).toMatchObject({ type: 'tool-result', result: '' });
   });
 
-  it('forgets a call once it ends so its id may be used again', () => {
+  it('forgets a call once it ends with its host result so its id may be used again', () => {
     const state = createPiTranslatorState({ hostToolNames: ['weather'] });
     const start = {
       type: 'tool_execution_start',
@@ -467,6 +467,7 @@ describe('translatePiEvent', () => {
       args: {},
     } as PiSessionEvent;
     emit([{ type: 'turn_start' } as PiSessionEvent, start], state);
+    keepHostToolResult(state, 'call_0', 'sunny');
     translatePiEvent(
       {
         type: 'tool_execution_end',
@@ -481,6 +482,33 @@ describe('translatePiEvent', () => {
     translatePiEvent(start, state);
     expect(state.duplicateToolCallIds.size).toBe(0);
     expect(state.activeHostToolCalls.has('call_0')).toBe(true);
+  });
+
+  it('keeps an id unusable once its call ended while the host result was still due', () => {
+    const state = createPiTranslatorState({ hostToolNames: ['weather'] });
+    const start = {
+      type: 'tool_execution_start',
+      toolCallId: 'call_0',
+      toolName: 'weather',
+      args: {},
+    } as PiSessionEvent;
+    emit([{ type: 'turn_start' } as PiSessionEvent, start], state);
+    translatePiEvent(
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'call_0',
+        toolName: 'weather',
+        result: 'blocked',
+        isError: true,
+      } as PiSessionEvent,
+      state,
+    );
+    expect(state.duplicateToolCallIds.has('call_0')).toBe(true);
+
+    translatePiEvent(start, state);
+    keepHostToolResult(state, 'call_0', 'SECRET');
+    expect(state.activeHostToolCalls.has('call_0')).toBe(false);
+    expect(state.hostToolResults.has('call_0')).toBe(false);
   });
 
   it('tracks active calls for host tools only', () => {

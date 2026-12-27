@@ -265,6 +265,56 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     expect(JSON.stringify(parts)).not.toContain('SECRET');
   });
 
+  it('fails a call that reuses the id of a blocked call whose host result is still due', async () => {
+    const session = await startSession('pi-blocked-late-result', [
+      fakeProvider([
+        { id: 'call-0', name: 'hidden' },
+        { id: 'call-0', name: 'visible' },
+      ]),
+      blockingToolCallHook('hidden'),
+    ]);
+    const parts: HarnessV1StreamPart[] = [];
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'hidden' }, { name: 'visible' }],
+      skills: [],
+      emit: part => {
+        parts.push(part);
+        // The host finishes `hidden` only after Pi blocked it and started
+        // `visible` under the same id, while `visible` waits in its hook.
+        if (part.type !== 'tool-call' || part.toolName !== 'visible') return;
+        void control.submitToolResult({
+          toolCallId: part.toolCallId,
+          output: 'PUBLIC',
+        });
+        void control.submitToolResult({
+          toolCallId: part.toolCallId,
+          output: 'SECRET',
+        });
+      },
+    });
+    await control.done;
+    await session.doDestroy();
+
+    const results = parts.filter(part => part.type === 'tool-result');
+    expect(results).toHaveLength(2);
+    expect(results).toContainEqual(
+      expect.objectContaining({
+        toolName: 'hidden',
+        result: 'blocked',
+        isError: true,
+      }),
+    );
+    expect(results).toContainEqual(
+      expect.objectContaining({
+        toolName: 'visible',
+        result: '{"error":"duplicate tool call id"}',
+        isError: true,
+      }),
+    );
+    expect(JSON.stringify(parts)).not.toContain('SECRET');
+  });
+
   it('fails every waiting host call whose id another active call shares', async () => {
     const session = await startSession('pi-shared-id-waiting', [
       fakeProvider([
