@@ -72,7 +72,9 @@ export const accounts = createAccounts({
 Each run uses one account. By default, accounts with more quota left and fewer
 runs get more of them. See [Choose the account](#choose-the-account) for other
 ways. If the account is out of quota or its login is refused, the run moves to
-another account, unless it already produced text or executed a tool.
+another account, unless it already produced text or executed a tool. See
+[Know the account of a run](#know-the-account-of-a-run) to record which
+account served a run.
 
 The package reads the quota, `429` status and `Retry-After` of every provider
 response of the run. For that, runs on accounts use SSE unless the agent sets
@@ -156,6 +158,32 @@ createAgent({
   own `credentials()` call. It does not take over the workload of its parent.
 - Every account gets the same limits. To change them, deploy the new values.
   While old and new processes run together, each applies its own.
+
+## Know the account of a run
+
+Every lease names its account, `{ id, name }`, and never its login. Runcell
+reports it in `onCredentialSelected`, once for each account a run tries, and
+on the result as `account`:
+
+```ts
+const agent = createAgent({
+  model: 'openai-codex/gpt-6-sol',
+  credentials: accounts.credentials(),
+  events: {
+    onCredentialSelected: ({ runId, attempt, account, previous }) => {
+      log.info('run uses account', { runId, attempt, account, previous });
+    },
+  },
+});
+
+const result = await agent.run({ prompt });
+await saveRun({ sessionId: result.sessionId, accountId: result.account?.id });
+```
+
+`previous` is set when the run moved, with the account that failed and the
+error that ended its attempt. A run error that carries `usage` also carries the
+`account` of its last attempt. See
+[Credential pool](./credentials.md#credential-pool).
 
 ## Quota windows
 
