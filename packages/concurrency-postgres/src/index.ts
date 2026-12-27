@@ -303,14 +303,14 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   };
 
   /**
-   * Take the limiter's row lock and verify the stored limits. With
-   * `skipLocked`, returns false instead of waiting when another worker is
-   * already allocating.
+   * Take the limiter's row lock. Resolves whether the stored limits are
+   * this worker's, or `undefined` with `skipLocked` instead of waiting when
+   * another worker is already allocating.
    */
   const lockLimiter = async (
     client: PostgresClient,
     skipLocked = false,
-  ): Promise<boolean> => {
+  ): Promise<boolean | undefined> => {
     await client.query(
       `INSERT INTO ${t.limiters} (limiter, fingerprint) VALUES ($1, $2) ON CONFLICT (limiter) DO NOTHING`,
       [name, fingerprint],
@@ -323,9 +323,24 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     );
     const row = rows[0];
     if (!row) {
+      return undefined;
+    }
+    return row.fingerprint === fingerprint;
+  };
+
+  /**
+   * Take the limiter's row lock and enforce this worker's limits. Returns
+   * false with `skipLocked` when another worker is already allocating.
+   */
+  const lockForAllocation = async (
+    client: PostgresClient,
+    skipLocked = false,
+  ): Promise<boolean> => {
+    const hasCurrentLimits = await lockLimiter(client, skipLocked);
+    if (hasCurrentLimits === undefined) {
       return false;
     }
-    if (row.fingerprint !== fingerprint) {
+    if (!hasCurrentLimits) {
       if (onConflict === 'replace') {
         await client.query(
           `UPDATE ${t.limiters} SET fingerprint = $2, updated_at = now() WHERE limiter = $1`,
@@ -429,14 +444,16 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   };
 
   // Remove a queue entry, or return a grant that raced the cancellation.
+  // Works with replaced limits too, but then leaves allocation to the
+  // workers that have the current ones.
   const cancelEntry = (id: string) =>
     transaction(async client => {
-      await lockLimiter(client);
+      const hasCurrentLimits = await lockLimiter(client);
       const { rows } = await client.query(
         `DELETE FROM ${t.entries} WHERE id = $1 RETURNING state`,
         [id],
       );
-      if (rows[0]?.state === 'granted') {
+      if (hasCurrentLimits && rows[0]?.state === 'granted') {
         await allocate(client);
       }
     });
@@ -473,7 +490,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
 
     let started = performance.now();
     const first = await transaction(async client => {
-      await lockLimiter(client);
+      await lockForAllocation(client);
       await client.query(
         `INSERT INTO ${t.entries}
            (id, limiter, workload, state, wait_deadline, heartbeat_expires_at, request_id, run_id, root_run_id)
@@ -538,7 +555,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
         started = performance.now();
         const status = await transaction(async client => {
           // One worker allocates at a time; the rest only check their entry.
-          if (await lockLimiter(client, true)) {
+          if (await lockForAllocation(client, true)) {
             await allocate(client);
           }
           const { rows } = await client.query(
@@ -588,8 +605,12 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
         await cancelEntry(id).catch(() => undefined);
         throw signal.reason;
       }
-      if (!(error instanceof ConcurrencyError)) {
-        // Best effort: do not leave a queue entry behind on a database error.
+      if (
+        !(error instanceof ConcurrencyError) ||
+        error instanceof ConcurrencyConfigError
+      ) {
+        // Best effort: do not leave a queue entry behind on a database
+        // error or when another worker replaced the limits.
         await cancelEntry(id).catch(() => undefined);
       }
       throw error;
@@ -636,12 +657,14 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
 
     async release(current) {
       await transaction(async client => {
-        await lockLimiter(client);
+        const hasCurrentLimits = await lockLimiter(client);
         await client.query(
           `DELETE FROM ${t.entries} WHERE id = $1 AND limiter = $2 AND state = 'granted'`,
           [current.id, name],
         );
-        await allocate(client);
+        if (hasCurrentLimits) {
+          await allocate(client);
+        }
       });
     },
 

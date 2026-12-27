@@ -301,7 +301,9 @@ All workers that share a name must use the same limits. The first worker
 stores the limits in the database. A worker with different limits fails
 with `ConcurrencyConfigError`, so workers never apply inconsistent rules.
 To change the limits, use a new `name`. Alternatively, deploy all workers
-together with `onConflict: 'replace'`.
+together with `onConflict: 'replace'`. Requests that workers with the old
+limits already run finish and release their slots. Their waiting requests
+fail and leave the queue.
 
 ## Custom limiters
 
