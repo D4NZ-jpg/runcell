@@ -243,11 +243,13 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
         ? ['-C', String(input.context)]
         : []),
     ];
+    // GNU grep omits the name of a single file; a second operand restores it.
+    // The virtual sandbox's grep has no -H.
     const result = await runShell(
       [
         `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_GREP_NOT_FOUND__"; exit 2; fi`,
         `cd ${shellQuote(options.paths.sandboxWorkDir)}`,
-        `{ grep ${flags.map(shellQuote).join(' ')} -e ${shellQuote(pattern)} ${shellQuote(targetPath)}; grep_status=$?; printf '\\n__PI_GREP_EXIT__%s\\n' "$grep_status" >&2; } | head -n ${limit}`,
+        `{ grep ${flags.map(shellQuote).join(' ')} -e ${shellQuote(pattern)} ${shellQuote(targetPath)} /dev/null; grep_status=$?; printf '\\n__PI_GREP_EXIT__%s\\n' "$grep_status" >&2; } | head -n ${limit}`,
       ].join('; '),
     );
 
