@@ -439,6 +439,47 @@ describe('createPostgresCredentialStore', () => {
     ).rejects.toThrow('permission denied');
   });
 
+  it.each([
+    'timeout exceeded when trying to connect',
+    'Connection terminated due to connection timeout',
+    'Connection terminated unexpectedly',
+    'Client has encountered a connection error and is not queryable',
+  ])('treats the uncoded pg error "%s" as an outage', async message => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({ pool: db.pool });
+    await store.withLock('agent-1', async () => ({ result: 0, next: blobA }));
+
+    db.connectError = new Error(message);
+    const seen = await store.withLock('agent-1', async current => ({
+      result: current,
+    }));
+    expect(seen).toEqual(blobA);
+
+    const strict = createPostgresCredentialStore({
+      pool: db.pool,
+      cacheFallback: false,
+    });
+    db.connectError = undefined;
+    await strict.withLock('agent-1', async () => ({ result: 0 }));
+    db.connectError = new Error(message);
+    await expect(
+      strict.withLock('agent-1', async () => ({ result: 0 })),
+    ).rejects.toThrow(message);
+  });
+
+  it('rethrows an unrecognized uncoded error even with a cached blob', async () => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({ pool: db.pool });
+    await store.withLock('agent-1', async () => ({ result: 0, next: blobA }));
+
+    db.connectError = new Error(
+      'Cannot use a pool after calling end on the pool',
+    );
+    await expect(
+      store.withLock('agent-1', async () => ({ result: 0 })),
+    ).rejects.toThrow('Cannot use a pool');
+  });
+
   it('honors cacheFallback: false', async () => {
     const db = createFakeDb();
     const store = createPostgresCredentialStore({
