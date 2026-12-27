@@ -895,12 +895,27 @@ export async function createPiSession(
    */
   let suspending = false;
   /*
+   * Set by the turn's abort handler when the host ends the turn with
+   * `PI_SILENT_TURN_ABORT_REASON`. The structured-result tool raises it from
+   * inside its own execute and the host submits that tool's result right
+   * after, so waiting host tools must keep waiting instead of settling as
+   * aborted, or the journal records the submission as a failed call.
+   */
+  let silentAbort = false;
+  /*
    * Instructions are prepended to the first user message of a fresh session
    * only. A resumed session already carried them in its original first
    * message (preserved in the persisted session file), so it starts "applied".
    */
   let instructionsApplied = input.isResume;
   const pendingToolResults = new Map<string, PendingToolResult>();
+  /*
+   * Pi emits `tool_execution_start` before it awaits the tool's `execute`,
+   * and async `tool_call` extension hooks run in between. A host tool that
+   * finishes in that window submits before anything is waiting; its result is
+   * kept here, keyed by tool call id, until Pi asks for it.
+   */
+  const earlyToolResults = new Map<string, HostToolResult>();
   const pendingToolApprovals = new Map<string, PendingToolApproval>();
 
   // Emit channel set at the start of every doPromptTurn and cleared on end.
@@ -930,6 +945,7 @@ export async function createPiSession(
       pending.resolve({ output: { error: reason }, isError: true });
     }
     pendingToolResults.clear();
+    earlyToolResults.clear();
   }
 
   function settlePendingToolApprovals(reason: string): void {
@@ -954,6 +970,7 @@ export async function createPiSession(
     abortSignal?: AbortSignal;
   }): HarnessV1PromptControl {
     const abortHandler = () => {
+      silentAbort = input.abortSignal?.reason === PI_SILENT_TURN_ABORT_REASON;
       piSession?.abort().catch(() => {});
     };
     if (input.abortSignal) {
@@ -972,8 +989,15 @@ export async function createPiSession(
 
     return {
       async submitToolResult(args) {
+        const result = { output: args.output, isError: args.isError === true };
         const pending = pendingToolResults.get(args.toolCallId);
-        if (!pending) return;
+        if (!pending) {
+          if (translatorState?.activeHostToolCalls.has(args.toolCallId)) {
+            translatorState.hostToolResults.set(args.toolCallId, args.output);
+            earlyToolResults.set(args.toolCallId, result);
+          }
+          return;
+        }
         pendingToolResults.delete(args.toolCallId);
         /*
          * Preserve the original output so the result projection can surface it
@@ -983,7 +1007,7 @@ export async function createPiSession(
          * the original object.
          */
         translatorState?.hostToolResults.set(args.toolCallId, args.output);
-        pending.resolve({ output: args.output, isError: args.isError === true });
+        pending.resolve(result);
       },
       async submitToolApproval(args) {
         const pending = pendingToolApprovals.get(args.approvalId);
@@ -1036,7 +1060,11 @@ export async function createPiSession(
         }),
       ),
       ...userTools.map(spec =>
-        buildUserToolDefinition(spec, pendingToolResults),
+        buildUserToolDefinition(spec, {
+          pending: pendingToolResults,
+          early: earlyToolResults,
+          settleOnAbort: () => !silentAbort,
+        }),
       ),
     ];
     return {
@@ -1141,6 +1169,7 @@ export async function createPiSession(
 
     translatorState = createPiTranslatorState({
       builtinToolNames: builtinNames,
+      hostToolNames: userTools.map(spec => spec.name),
       nativeToCommon: NATIVE_TO_COMMON,
     });
 
@@ -1193,10 +1222,12 @@ export async function createPiSession(
     });
 
     currentEmit = turnOpts.emit;
+    silentAbort = false;
     // Fresh translator state for the new turn — keep the tool sets the
     // session was built with.
     translatorState = createPiTranslatorState({
       builtinToolNames: [...PI_NATIVE_BUILTIN_NAMES],
+      hostToolNames: userTools.map(spec => spec.name),
       nativeToCommon: NATIVE_TO_COMMON,
     });
 
@@ -1346,6 +1377,7 @@ export async function createPiSession(
         activeTurn = undefined;
       }
       currentEmit = undefined;
+      earlyToolResults.clear();
     });
     activeTurn = {
       token: activeTurnToken,
@@ -1829,7 +1861,15 @@ function buildBuiltinToolDefinition(input: {
 
 function buildUserToolDefinition(
   spec: HarnessV1ToolSpec,
-  pending: Map<string, PendingToolResult>,
+  {
+    pending,
+    early,
+    settleOnAbort,
+  }: {
+    pending: Map<string, PendingToolResult>;
+    early: Map<string, HostToolResult>;
+    settleOnAbort: () => boolean;
+  },
 ): ToolDefinition {
   const schema = spec.inputSchema ?? {
     type: 'object',
@@ -1841,9 +1881,31 @@ function buildUserToolDefinition(
     label: spec.name,
     description: spec.description ?? `User-registered tool ${spec.name}`,
     parameters: toolSpecToTypeBoxParameters(schema),
-    async execute(toolCallId) {
+    async execute(toolCallId, _params, signal) {
+      const earlyResult = early.get(toolCallId);
+      if (earlyResult) {
+        early.delete(toolCallId);
+        return toPiUserToolResult(earlyResult);
+      }
       return new Promise<HostToolResult>(resolve => {
-        pending.set(toolCallId, { resolve });
+        // Pi aborts this signal when the turn is aborted and then waits for
+        // the tool to return; a result that never arrives must not hold it.
+        const abort = () => {
+          if (!settleOnAbort()) return;
+          pending.delete(toolCallId);
+          resolve({ output: { error: 'Operation aborted' }, isError: true });
+        };
+        pending.set(toolCallId, {
+          resolve: result => {
+            signal?.removeEventListener('abort', abort);
+            resolve(result);
+          },
+        });
+        if (signal?.aborted) {
+          abort();
+        } else {
+          signal?.addEventListener('abort', abort, { once: true });
+        }
       }).then(toPiUserToolResult);
     },
   });

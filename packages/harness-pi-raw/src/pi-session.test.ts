@@ -814,6 +814,292 @@ describe('createPiSession', () => {
     });
   });
 
+  it('hands an early host result to the tool once Pi executes it', async () => {
+    const listeners: ((event: unknown) => void)[] = [];
+    const emit = vi.fn();
+    let resolvedToolResult: unknown;
+    const prompt = vi.fn(async () => {
+      const tool = piMock.customTools.find(tool => tool.name === 'weather');
+      if (!tool) throw new Error('Expected weather tool.');
+      for (const listener of listeners) {
+        listener({
+          type: 'tool_execution_start',
+          toolCallId: 'tool-early',
+          toolName: 'weather',
+          args: {},
+        });
+      }
+      // A `tool_call` extension hook runs between the start event and
+      // `execute`; the host can finish the tool in that window.
+      await new Promise(resolve => setTimeout(resolve, 20));
+      resolvedToolResult = await tool.execute(
+        'tool-early',
+        {},
+        undefined,
+        undefined,
+        undefined as never,
+      );
+    });
+    piMock.session = createPiAgentSession({
+      prompt,
+      subscribe: vi.fn((listener: (event: unknown) => void) => {
+        listeners.push(listener);
+        return () => {};
+      }),
+    });
+
+    const session = await createPiSession({
+      sessionId: 'session-early-result',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-early-result',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'weather' }] as HarnessV1ToolSpec[],
+      emit,
+    });
+
+    await vi.waitFor(() =>
+      expect(emit).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'tool-call', toolCallId: 'tool-early' }),
+      ),
+    );
+    await control.submitToolResult({
+      toolCallId: 'tool-early',
+      output: { weather: 'sunny' },
+    });
+    await control.done;
+
+    expect(resolvedToolResult).toEqual({
+      content: [{ type: 'text', text: '{"weather":"sunny"}' }],
+      details: undefined,
+    });
+  });
+
+  it('ignores a result for a tool call Pi has not started', async () => {
+    const piReady = createDeferred<void>();
+    let resolvedToolResult: unknown;
+    const prompt = vi.fn(async () => {
+      const tool = piMock.customTools.find(tool => tool.name === 'weather');
+      if (!tool) throw new Error('Expected weather tool.');
+      await piReady.promise;
+      resolvedToolResult = await tool.execute(
+        'tool-unknown',
+        {},
+        undefined,
+        undefined,
+        undefined as never,
+      );
+    });
+    piMock.session = createPiAgentSession({ prompt });
+
+    const session = await createPiSession({
+      sessionId: 'session-unknown-result',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-unknown-result',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'weather' }] as HarnessV1ToolSpec[],
+      emit: vi.fn(),
+    });
+    await control.submitToolResult({
+      toolCallId: 'tool-unknown',
+      output: 'stale',
+    });
+    piReady.resolve();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(resolvedToolResult).toBeUndefined();
+
+    await control.submitToolResult({
+      toolCallId: 'tool-unknown',
+      output: 'fresh',
+    });
+    await control.done;
+    expect(resolvedToolResult).toEqual({
+      content: [{ type: 'text', text: 'fresh' }],
+      details: undefined,
+    });
+  });
+
+  it('settles a waiting tool when the turn is aborted', async () => {
+    const piAbort = new AbortController();
+    let resolvedToolResult: unknown;
+    const prompt = vi.fn(async () => {
+      const tool = piMock.customTools.find(tool => tool.name === 'weather');
+      if (!tool) throw new Error('Expected weather tool.');
+      resolvedToolResult = await tool.execute(
+        'tool-aborted',
+        {},
+        piAbort.signal,
+        undefined,
+        undefined as never,
+      );
+    });
+    const abort = vi.fn(async () => {
+      piAbort.abort();
+    });
+    piMock.session = createPiAgentSession({ abort, prompt });
+
+    const session = await createPiSession({
+      sessionId: 'session-abort-tool',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-abort-tool',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const turnAbort = new AbortController();
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'weather' }] as HarnessV1ToolSpec[],
+      emit: vi.fn(),
+      abortSignal: turnAbort.signal,
+    });
+    await vi.waitFor(() => expect(prompt).toHaveBeenCalled());
+
+    turnAbort.abort();
+    await control.done;
+
+    expect(resolvedToolResult).toEqual({
+      content: [{ type: 'text', text: '{"error":"Operation aborted"}' }],
+      details: undefined,
+      isError: true,
+    });
+    // Nothing is left waiting, so detaching does not park the session.
+    await expect(session.doDetach()).resolves.toMatchObject({
+      type: 'resume-session',
+    });
+  });
+
+  it('keeps waiting for the tool that raised the silent structured-result abort', async () => {
+    const piAbort = new AbortController();
+    const toolStarted = createDeferred<void>();
+    let resolvedToolResult: unknown;
+    const prompt = vi.fn(async () => {
+      const tool = piMock.customTools.find(tool => tool.name === 'submitResult');
+      if (!tool) throw new Error('Expected submitResult tool.');
+      const toolResultPromise = tool.execute(
+        'tool-submit',
+        {},
+        piAbort.signal,
+        undefined,
+        undefined as never,
+      );
+      toolStarted.resolve();
+      resolvedToolResult = await toolResultPromise;
+    });
+    const abort = vi.fn(async () => {
+      piAbort.abort();
+    });
+    piMock.session = createPiAgentSession({ abort, prompt });
+
+    const session = await createPiSession({
+      sessionId: 'session-silent-abort-tool',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-silent-abort-tool',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const turnAbort = new AbortController();
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'submitResult' }] as HarnessV1ToolSpec[],
+      emit: vi.fn(),
+      abortSignal: turnAbort.signal,
+    });
+    await toolStarted.promise;
+
+    // The host raises the silent abort from inside the tool's execute and
+    // submits the tool's own result right after.
+    turnAbort.abort(PI_SILENT_TURN_ABORT_REASON);
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(resolvedToolResult).toBeUndefined();
+    await control.submitToolResult({
+      toolCallId: 'tool-submit',
+      output: { ok: true },
+    });
+    await control.done;
+
+    expect(resolvedToolResult).toEqual({
+      content: [{ type: 'text', text: '{"ok":true}' }],
+      details: undefined,
+    });
+  });
+
+  it('does not let a host denial for an extension tool shadow its result', async () => {
+    const listeners: ((event: unknown) => void)[] = [];
+    const emit = vi.fn();
+    const prompt = vi.fn(async () => {
+      for (const listener of listeners) {
+        listener({
+          type: 'tool_execution_start',
+          toolCallId: 'tool-ext',
+          toolName: 'slowEcho',
+          args: {},
+        });
+      }
+      // The extension tool runs while the harness, which does not know it,
+      // submits a denial for the call.
+      await new Promise(resolve => setTimeout(resolve, 20));
+      for (const listener of listeners) {
+        listener({
+          type: 'tool_execution_end',
+          toolCallId: 'tool-ext',
+          toolName: 'slowEcho',
+          result: { content: [{ type: 'text', text: 'hello' }] },
+        });
+      }
+    });
+    piMock.session = createPiAgentSession({
+      prompt,
+      subscribe: vi.fn((listener: (event: unknown) => void) => {
+        listeners.push(listener);
+        return () => {};
+      }),
+    });
+
+    const session = await createPiSession({
+      sessionId: 'session-extension-result',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-extension-result',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'weather' }] as HarnessV1ToolSpec[],
+      emit,
+    });
+
+    await vi.waitFor(() =>
+      expect(emit).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'tool-call', toolCallId: 'tool-ext' }),
+      ),
+    );
+    await control.submitToolResult({
+      toolCallId: 'tool-ext',
+      output: { type: 'execution-denied', reason: 'unknown tool' },
+    });
+    await control.done;
+
+    expect(emit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'tool-result',
+        toolCallId: 'tool-ext',
+        result: 'hello',
+      }),
+    );
+  });
+
   it('marks a failed host tool result as an error for the model', async () => {
     const toolStarted = createDeferred<void>();
     let resolvedToolResult: unknown;
