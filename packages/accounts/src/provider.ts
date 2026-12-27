@@ -94,4 +94,9 @@ export interface AccountProvider {
   quotaFromHeaders(headers: Record<string, string>): QuotaReading | undefined;
   /** Classify the error of a run. Walks no cause chain. */
   classifyFailure(message: string): AccountFailure | undefined;
+  /**
+   * The stable id of the provider account that a stored login belongs to,
+   * as `LoginPoll.identity` reports it. Needed for `importAccount()`.
+   */
+  identityOf?(credential: OAuthCredential): string | undefined;
 }

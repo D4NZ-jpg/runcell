@@ -97,10 +97,12 @@ export function codexAccounts(): AccountProvider {
       ),
 
     async readQuota(credential, signal) {
+      const accountId = identityOf(credential);
+      if (!accountId) throw new Error('The login names no Codex account.');
       const response = await fetch(USAGE_URL, {
         headers: {
           authorization: `Bearer ${credential.access}`,
-          'chatgpt-account-id': String(credential.accountId),
+          'chatgpt-account-id': accountId,
           accept: 'application/json',
         },
         signal,
@@ -161,7 +163,14 @@ export function codexAccounts(): AccountProvider {
         ? { kind: 'login_lost' }
         : undefined;
     },
+
+    identityOf,
   };
+}
+
+/** An imported login may name the account only in its token. */
+function identityOf(credential: OAuthCredential): string | undefined {
+  return text(credential.accountId) ?? accountIdOf(credential.access);
 }
 
 interface UsageWindow {
@@ -237,9 +246,7 @@ async function requestToken(
   if (!access || !refresh || expiresIn === undefined) {
     throw new Error('Codex token response is incomplete.');
   }
-  const accountId = text(
-    object(jwtClaims(access)['https://api.openai.com/auth']).chatgpt_account_id,
-  );
+  const accountId = accountIdOf(access);
   if (!accountId) throw new Error('The Codex token names no account.');
   return {
     type: 'oauth',
@@ -256,6 +263,13 @@ function jsonRequest(body: Record<string, unknown>) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
   };
+}
+
+function accountIdOf(accessToken: string): string | undefined {
+  return text(
+    object(jwtClaims(accessToken)['https://api.openai.com/auth'])
+      .chatgpt_account_id,
+  );
 }
 
 function jwtClaims(token: string): Record<string, unknown> {
