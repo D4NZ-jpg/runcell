@@ -984,6 +984,53 @@ describe('createPiSession', () => {
     });
   });
 
+  it('marks a failed host tool result as an error for the model', async () => {
+    const toolStarted = createDeferred<void>();
+    let resolvedToolResult: unknown;
+    const prompt = vi.fn(async () => {
+      const tool = piMock.customTools.find(tool => tool.name === 'weather');
+      if (!tool) throw new Error('Expected weather tool.');
+      const toolResultPromise = tool.execute(
+        'tool-failed',
+        {},
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      toolStarted.resolve();
+      resolvedToolResult = await toolResultPromise;
+    });
+    piMock.session = createPiAgentSession({ prompt });
+
+    const session = await createPiSession({
+      sessionId: 'session-tool-error',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/work-tool-error',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'weather' }] as HarnessV1ToolSpec[],
+      emit: vi.fn(),
+    });
+
+    await toolStarted.promise;
+    await control.submitToolResult({
+      toolCallId: 'tool-failed',
+      output: { error: 'Error: kaboom' },
+      isError: true,
+    });
+    await control.done;
+
+    expect(resolvedToolResult).toEqual({
+      content: [{ type: 'text', text: '{"error":"Error: kaboom"}' }],
+      details: undefined,
+      isError: true,
+    });
+  });
+
   it('keeps a bare content-look-alike array on the serialized text path', async () => {
     const toolStarted = createDeferred<void>();
     let resolvedToolResult: unknown;
