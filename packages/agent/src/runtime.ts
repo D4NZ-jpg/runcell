@@ -935,9 +935,12 @@ function appendCredentialGuidance(message: string): string {
   if (message.includes('runcell.run/credentials')) {
     return message;
   }
-  const noKey = /No API key (?:found )?for provider:? "?([\w-]+)"?/.exec(
-    message,
-  );
+  // Pi words this "for provider: x", "for \"x\"" or, from its preflight,
+  // "for x."; a model it could not resolve reads "for the selected model".
+  const noKey =
+    /No API key (?:found )?for (?:provider:? )?(?!the selected model)"?([\w-]+)"?/.exec(
+      message,
+    );
   if (noKey?.[1]) {
     return (
       `${message} — set ${providerToEnvPrefix(noKey[1])} in the ` +
