@@ -703,8 +703,9 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
     const key = 'race-key';
 
     try {
-      // 20 concurrent "refreshes" each increment a counter stored in the
-      // token. With correct locking every increment survives.
+      // 20 concurrent "refreshes", each from its own store as if from its
+      // own process, increment a counter stored in the token. With correct
+      // locking every increment survives.
       await store.withLock(key, async () => ({
         result: 0,
         next: {
@@ -714,24 +715,27 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
 
       await Promise.all(
         Array.from({ length: 20 }, () =>
-          store.withLock(key, async current => {
-            const access = Number(
-              (current?.anthropic as { access: string }).access,
-            );
-            // Yield mid-critical-section to invite interleaving.
-            await new Promise(resolve => setTimeout(resolve, 5));
-            return {
-              result: undefined,
-              next: {
-                anthropic: {
-                  type: 'oauth',
-                  access: String(access + 1),
-                  refresh: 'r',
-                  expires: 0,
+          createPostgresCredentialStore({ pool, table }).withLock(
+            key,
+            async current => {
+              const access = Number(
+                (current?.anthropic as { access: string }).access,
+              );
+              // Yield mid-critical-section to invite interleaving.
+              await new Promise(resolve => setTimeout(resolve, 5));
+              return {
+                result: undefined,
+                next: {
+                  anthropic: {
+                    type: 'oauth',
+                    access: String(access + 1),
+                    refresh: 'r',
+                    expires: 0,
+                  },
                 },
-              },
-            };
-          }),
+              };
+            },
+          ),
         ),
       );
 
@@ -806,8 +810,12 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
     const pool = new pg.Pool({ connectionString: pgUrl, max: 10 });
     const table = `runcell_credentials_test_q_${Date.now()}`;
     const store = createPostgresCredentialStore({ pool, table });
+    const other = createPostgresCredentialStore({ pool, table });
 
     try {
+      // Seed the row, so the waiter queues on the row lock and not on the
+      // holder's uncommitted insert.
+      await store.withLock('k', async () => ({ result: 0 }));
       const order: string[] = [];
       const holdRelease = vi.fn();
       const held = store.withLock('k', async () => {
@@ -819,7 +827,7 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
       });
       // Give the holder time to take the lock before the waiter arrives.
       await new Promise(resolve => setTimeout(resolve, 50));
-      const waited = store.withLock('k', async () => {
+      const waited = other.withLock('k', async () => {
         order.push('waiter-in');
         return { result: 0 };
       });
