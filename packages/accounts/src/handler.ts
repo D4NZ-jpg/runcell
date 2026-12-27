@@ -113,10 +113,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object';
 }
 
+/** PostgreSQL text cannot hold NUL. */
 function isText(value: unknown): value is string {
   return (
     typeof value === 'string' &&
     value.trim() !== '' &&
-    value.length <= MAX_TEXT_LENGTH
+    value.length <= MAX_TEXT_LENGTH &&
+    !value.includes('\0')
   );
 }

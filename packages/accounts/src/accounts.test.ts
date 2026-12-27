@@ -1,7 +1,8 @@
+import type { PostgresPool } from '@runcell/postgres-credentials';
 import { CredentialError } from 'runcell';
 import { describe, expect, it } from 'vitest';
 import { NoAccountAvailableError } from './accounts.js';
-import { HOUR, poolOf, setup } from './testing.fixture.js';
+import { createDatabase, HOUR, poolOf, setup } from './testing.fixture.js';
 
 const request = (triedKeys: string[] = []) => ({
   provider: 'fake',
@@ -90,6 +91,59 @@ describe('device login', () => {
       status: 'failed',
       reason: 'already_added',
     });
+  });
+
+  it('stores no login for an account that could not be added', async () => {
+    const { accounts, actor, fake, sql, tables } = setup();
+    fake.approve('a');
+    const { loginId } = await accounts.startLogin(
+      { name: 'bad\0name' },
+      { actor },
+    );
+
+    await expect(accounts.pollLogin(loginId, { actor })).rejects.toThrow();
+    const { rows } = await sql.query(
+      `SELECT key FROM ${tables.credentialsTable} WHERE key LIKE 'account:%'`,
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it('reports the failed insert, not a failed cleanup after it', async () => {
+    const { pool } = createDatabase();
+    let fail: (sql: string) => Error | undefined = () => undefined;
+    const faulty: PostgresPool = {
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: (sql, params) => {
+            const error = fail(sql);
+            return error ? Promise.reject(error) : client.query(sql, params);
+          },
+          release: () => {
+            client.release();
+          },
+        };
+      },
+    };
+    const { accounts, actor, fake, sql, tables } = setup({ pool: faulty });
+    const insertError = new Error('insert failed');
+    const readError = new Error('read failed');
+    fail = text => {
+      if (!text.startsWith(`INSERT INTO "${tables.table}"`)) return undefined;
+      fail = next => (next.includes('WHERE id = $1') ? readError : undefined);
+      return insertError;
+    };
+    fake.approve('a');
+    const { loginId } = await accounts.startLogin({}, { actor });
+
+    await expect(accounts.pollLogin(loginId, { actor })).rejects.toBe(
+      insertError,
+    );
+    // Whether the insert went through is unknown, so the login stays.
+    const { rows } = await sql.query(
+      `SELECT key FROM ${tables.credentialsTable} WHERE key LIKE 'account:%'`,
+    );
+    expect(rows).toHaveLength(1);
   });
 
   it('reconnects only with the same provider account', async () => {
