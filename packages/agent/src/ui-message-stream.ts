@@ -107,10 +107,27 @@ function decodeDataUrl(
   const mediaType = metadata[0];
   const base64 =
     metadata.length > 1 && metadata.at(-1)?.toLowerCase() === 'base64';
-  const data = url.slice(comma + 1);
-  const bytes = base64
-    ? Uint8Array.from(Buffer.from(data, 'base64'))
-    : new TextEncoder().encode(decodeURIComponent(data));
+  const data = Buffer.from(url.slice(comma + 1), 'utf8');
+  let length = 0;
+  for (let index = 0; index < data.length; index += 1) {
+    if (data[index] === 0x25) {
+      const hex = data.toString('latin1', index + 1, index + 3);
+      if (!/^[0-9a-f]{2}$/i.test(hex)) {
+        throw new InvalidOptionError(
+          'file parts in "messages" must use valid percent escapes in data URLs.',
+        );
+      }
+      data[length] = Number.parseInt(hex, 16);
+      index += 2;
+    } else {
+      data[length] = data.readUInt8(index);
+    }
+    length += 1;
+  }
+  const decoded = data.subarray(0, length);
+  const bytes = Uint8Array.from(
+    base64 ? Buffer.from(decoded.toString('latin1'), 'base64') : decoded,
+  );
   if (bytes.byteLength > maxBytes) {
     throw new InvalidOptionError(
       `file parts in "messages" are limited to ${maxBytes} bytes each. ` +

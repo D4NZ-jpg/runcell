@@ -421,6 +421,41 @@ describe('uiChatMessagesToRunInput', () => {
     expect(files[0]?.mediaType).toBe('text/plain');
   });
 
+  it.each([
+    ['data:application/octet-stream;base64,%2Fw%3D%3D', [255]],
+    ['data:application/octet-stream,%FF%00', [255, 0]],
+    ['data:text/plain,caf%C3%A9 ☕', [...Buffer.from('café ☕')]],
+    ['data:text/plain,%FFé%00', [255, 195, 169, 0]],
+  ] as const)('percent-decodes payload bytes in %s', (url, expected) => {
+    const messages: UIChatMessage[] = [
+      { role: 'user', parts: [{ type: 'file', url }] },
+    ];
+    expect(uiChatMessageAttachments(messages)[0]?.bytes).toEqual(
+      Uint8Array.from(expected),
+    );
+    expect(uiChatMessagesToRunInput(messages).files[0]?.bytes).toEqual(
+      Uint8Array.from(expected),
+    );
+    expect(
+      uiChatMessageAttachments(messages, {
+        maxAttachmentBytes: expected.length,
+      })[0]?.bytes,
+    ).toEqual(Uint8Array.from(expected));
+    expect(() =>
+      uiChatMessageAttachments(messages, {
+        maxAttachmentBytes: expected.length - 1,
+      }),
+    ).toThrow('maxAttachmentBytes');
+  });
+
+  it.each(['%', '%0', '%GG'])('rejects malformed percent escapes %s', data => {
+    expect(() =>
+      uiChatMessageAttachments([
+        { role: 'user', parts: [{ type: 'file', url: `data:,${data}` }] },
+      ]),
+    ).toThrow();
+  });
+
   it('enforces the default attachment size limit', () => {
     const big = Buffer.alloc(21 * 1024 * 1024).toString('base64');
     expect(() =>
