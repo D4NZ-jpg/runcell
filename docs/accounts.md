@@ -108,7 +108,10 @@ const accounts = createAccounts({
 | `fill-first`    | The first one of the list, until it is out of quota. The list is sorted by name.                  | Keeping the last accounts in reserve.                          |
 
 Every strategy skips accounts that are out of quota, disabled, or need a login.
-It uses a paused account only when no other one is left.
+It uses a paused account only when no other one is left. When a provider has
+several [quota windows](#quota-windows), `balanced` goes by the fullest one,
+and `soonest-reset` by the reset of the longest one: a short window refills by
+itself.
 
 `soonest-reset` and `fill-first` send all runs to one account, so set
 [`limits`](#limits-for-each-account) with them. When an account has
@@ -153,6 +156,25 @@ createAgent({
   own `credentials()` call. It does not take over the workload of its parent.
 - Every account gets the same limits. To change them, deploy the new values.
   While old and new processes run together, each applies its own.
+
+## Quota windows
+
+A provider can limit an account by several windows at once. Codex has a window
+of five hours and a weekly one. Each account lists them in `quotas`, shortest
+first, with `windowSeconds`, `usedPercent`, `startsAt`, `resetsAt`, and
+`isBlocking` on the window that keeps the account `exhausted`. A window whose
+reset has passed is left out. `quota` is the window that blocks first: the
+full one that blocks longest, or else the longest one. A full window without
+a reset time blocks for an hour.
+
+When the short window is used up, the account is `exhausted` until that
+window resets, not until the weekly one. A run that fails for a used-up quota
+does not say which window: it counts against the shortest window that can
+end at the reset the run reports, or else against the fullest one.
+
+A custom `AccountProvider` reports its windows in `QuotaReading.windows`. A
+reading without them is one window, whose length is known when the reading
+has both `startsAt` and `resetsAt`.
 
 ## Status
 
@@ -226,10 +248,10 @@ For an overview on another page, add the tile:
 | ---------------------- | ---------------------------------------------------------------------------------- |
 | `AccountsPanel`        | The whole page: summary, list, and dialogs, with loading, empty, and error states. |
 | `AccountsTile`         | A small overview for your dashboard, with a link to the page.                      |
-| `AccountRow`           | One account. Offers to reconnect it only when it needs a new login.                |
+| `AccountRow`           | One account, a meter for each quota window. Offers to reconnect it when needed.    |
 | `AccountSwitch`        | Turns an account on or off.                                                        |
 | `AccountStatusBadge`   | The status as a shape and text.                                                    |
-| `QuotaMeter`           | Quota left, when it resets, and a mark for even use.                               |
+| `QuotaMeter`           | Quota left of one window, when it resets, and a mark for even use.                 |
 | `PoolSummary`          | Ready accounts, the next reset, and the age of the last check.                     |
 | `ConnectAccountDialog` | The device code and the result of the login.                                       |
 | `DisableAccountDialog` | A confirmation that asks for the reason.                                           |
@@ -254,6 +276,17 @@ with a class, set `color-scheme` there too. Copied files do not change when you 
 | `credentialsTable`       | `runcell_credentials` | Table of the encrypted logins.                                   |
 | `ensureSchema`           | `true`                | Create the tables on first use. Or run `accountsSql()` yourself. |
 | `lockTimeoutMs`          | `30000`               | Longest wait for another process that refreshes the same login.  |
+
+## Upgrade from 0.1.0
+
+The first process on this version adds the new columns to the accounts table,
+under the same lock that creates it. That needs the table's owner. When the
+role is not the owner, run `accountsSql()` as the owner first: it is safe to
+run again, and a role that only reads and writes the tables then starts as
+before. Old and new processes can share the database during a rolling
+deployment. A quota that an old process writes replaces the stored windows
+of that account: new processes show it as one window until one of them reads
+the account's quota again.
 
 ## Before you use it
 

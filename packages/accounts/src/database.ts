@@ -4,6 +4,7 @@ import {
   type PostgresClient,
   type PostgresPool,
 } from '@runcell/postgres-credentials';
+import type { StoredWindow } from './quota.js';
 
 export interface AccountRow {
   id: string;
@@ -12,9 +13,12 @@ export interface AccountRow {
   /** Hash of the provider account id. */
   identity: string;
   plan: string | null;
+  /** The window that `quota` reports. Older processes write only this. */
   quotaUsedPercent: number | null;
   quotaStartsAt: Date | null;
   quotaResetsAt: Date | null;
+  /** `null` on rows written by 0.1.0. */
+  quotaWindows: StoredWindow[] | null;
   exhaustedUntil: Date | null;
   pausedUntil: Date | null;
   loginLostAt: Date | null;
@@ -60,6 +64,7 @@ function statements({
   refreshed_at timestamptz,
   checked_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
+  quota_windows jsonb,
   UNIQUE (provider, identity)
 )`,
     `CREATE TABLE IF NOT EXISTS ${quote(`${table}_state`)} (
@@ -69,12 +74,36 @@ function statements({
   ];
 }
 
+/**
+ * What 0.1.0 did not create. Old processes keep working: they never read or
+ * write it. Each statement needs the table's owner, even when it changes
+ * nothing, so `ensure` runs it only when `exists` finds nothing.
+ */
+function upgrades(
+  table: string,
+): { exists: { sql: string; params: string[] }; statement: string }[] {
+  const column = (name: string) => ({
+    sql: `SELECT 1 FROM pg_attribute
+          WHERE attrelid = $1::regclass AND attname = $2 AND NOT attisdropped`,
+    params: [quote(table), name],
+  });
+  return [
+    {
+      exists: column('quota_windows'),
+      statement: `ALTER TABLE ${quote(table)} ADD COLUMN IF NOT EXISTS quota_windows jsonb`,
+    },
+  ];
+}
+
 /** The table definitions, for a migration when `ensureSchema` is `false`. */
 export function accountsSql(
   options: TableOptions & { concurrencyTablePrefix?: string } = {},
 ): string {
   return [
     ...statements(options),
+    ...upgrades(options.table ?? 'runcell_accounts').map(
+      ({ statement }) => statement,
+    ),
     ...postgresConcurrencySchemaSql(options.concurrencyTablePrefix),
   ]
     .map(statement => `${statement};\n`)
@@ -148,6 +177,10 @@ export function openDatabase({
         for (const statement of statements(tables)) {
           await client.query(statement);
         }
+        for (const { exists, statement } of upgrades(table)) {
+          const { rows } = await client.query(exists.sql, exists.params);
+          if (rows.length === 0) await client.query(statement);
+        }
       });
     })().catch((error: unknown) => {
       ensured = undefined;
@@ -209,9 +242,10 @@ export function openDatabase({
     setQuota: (
       id: string,
       quota: {
-        usedPercent: number;
-        startsAt?: Date;
+        usedPercent: number | null;
+        startsAt: Date | null;
         resetsAt: Date | null;
+        windows: StoredWindow[];
         exhaustedUntil: Date | null;
         plan?: string;
       },
@@ -220,13 +254,14 @@ export function openDatabase({
         id,
         `quota_used_percent = $2::float8, quota_resets_at = $3::timestamptz,
          exhausted_until = $4::timestamptz, plan = coalesce($5::text, plan),
-         quota_starts_at = $6::timestamptz`,
+         quota_starts_at = $6::timestamptz, quota_windows = $7::jsonb`,
         [
           quota.usedPercent,
           quota.resetsAt?.toISOString() ?? null,
           quota.exhaustedUntil?.toISOString() ?? null,
           quota.plan ?? null,
           quota.startsAt?.toISOString() ?? null,
+          JSON.stringify(quota.windows),
         ],
       ),
 
@@ -379,6 +414,15 @@ function toRow(row: Record<string, unknown>): AccountRow {
     quotaUsedPercent: row.quota_used_percent as number | null,
     quotaStartsAt: toDate(row.quota_starts_at),
     quotaResetsAt: toDate(row.quota_resets_at),
+    // Missing until `accountsSql()` ran, so runs go on and `check()` reports it.
+    quotaWindows:
+      row.quota_windows == null
+        ? null
+        : (row.quota_windows as StoredWindow[]).map(window => ({
+            ...window,
+            startsAt: toDate(window.startsAt),
+            resetsAt: toDate(window.resetsAt),
+          })),
     exhaustedUntil: toDate(row.exhausted_until),
     pausedUntil: toDate(row.paused_until),
     loginLostAt: toDate(row.login_lost_at),

@@ -6,7 +6,10 @@ export type AccountStrategy =
   | 'round-robin'
   /** Use the first account of the list until it is out of quota. */
   | 'fill-first'
-  /** Use the quota that resets first, because what is left of it is lost. */
+  /**
+   * Use the quota that resets first, because what is left of it is lost. Of
+   * the longest window of each account: a short one refills by itself.
+   */
   | 'soonest-reset';
 
 const STRATEGIES: readonly AccountStrategy[] = [
@@ -21,8 +24,9 @@ const MIN_HEADROOM = 0.1;
 
 export interface Candidate {
   id: string;
+  /** Of the fullest quota window. */
   usedPercent: number | null;
-  /** `null` when the quota window is unknown or over. */
+  /** Of the longest window. `null` when it is unknown or over. */
   resetsAt: Date | null;
   /** Runs that use the account now. */
   demand: number;

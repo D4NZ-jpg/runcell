@@ -3,7 +3,9 @@ import {
   type AccountProvider,
   type OAuthCredential,
   type QuotaReading,
+  type QuotaWindow,
 } from './provider.js';
+import { blockingOf, sortByLength } from './quota.js';
 
 const CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 const AUTH_URL = 'https://auth.openai.com';
@@ -170,31 +172,44 @@ interface UsageWindow {
 }
 
 /**
- * Codex has a short and a weekly window. Report the full one that resets
- * last, because it blocks the account. Otherwise report the longest one.
+ * Codex has a short and a weekly window. The reading describes the one that
+ * blocks first, and `windows` both.
  */
 function readingOf(
   windows: UsageWindow[],
   limitReached: boolean,
   plan: string | undefined,
 ): QuotaReading | undefined {
-  const known = windows.filter(
-    (window): window is UsageWindow & { usedPercent: number } =>
-      window.usedPercent !== undefined,
+  const known = sortByLength(
+    windows
+      .filter(
+        (window): window is UsageWindow & { usedPercent: number } =>
+          window.usedPercent !== undefined,
+      )
+      .map(({ usedPercent, seconds, resetsAt }): QuotaWindow => ({
+        ...(seconds > 0 ? { windowSeconds: seconds } : {}),
+        usedPercent: Math.min(100, usedPercent),
+        resetsAt: resetsAt === undefined ? null : new Date(resetsAt * 1000),
+        ...(resetsAt !== undefined && seconds > 0
+          ? { startsAt: new Date((resetsAt - seconds) * 1000) }
+          : {}),
+      })),
   );
-  const [longest] = [...known].sort((a, b) => b.seconds - a.seconds);
+  const longest = known.at(-1);
   if (!longest) return undefined;
-  const [blocking] = known
-    .filter(window => window.usedPercent >= 100)
-    .sort((a, b) => (b.resetsAt ?? 0) - (a.resetsAt ?? 0));
-  const { usedPercent, seconds, resetsAt } = blocking ?? longest;
+  // The usage API can say that the limit is reached without a full window.
+  // Then the fullest one ran out, as for a run that fails without a reset.
+  const [fullest] = [...known].sort((a, b) => b.usedPercent - a.usedPercent);
+  if (limitReached && fullest && fullest.usedPercent < 100) {
+    fullest.usedPercent = 100;
+  }
+  const { usedPercent, startsAt, resetsAt } = blockingOf(known) ?? longest;
   return {
-    usedPercent: limitReached ? 100 : Math.min(100, usedPercent),
-    resetsAt: resetsAt === undefined ? null : new Date(resetsAt * 1000),
-    ...(resetsAt !== undefined && seconds > 0
-      ? { startsAt: new Date((resetsAt - seconds) * 1000) }
-      : {}),
+    usedPercent,
+    resetsAt,
+    ...(startsAt ? { startsAt } : {}),
     ...(plan ? { plan } : {}),
+    windows: known,
   };
 }
 

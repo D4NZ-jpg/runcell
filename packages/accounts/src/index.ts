@@ -19,6 +19,7 @@ export {
   type LoginPoll,
   type OAuthCredential,
   type QuotaReading,
+  type QuotaWindow,
 } from './provider.js';
 export type * from './protocol.js';
 export type { AccountStrategy } from './strategy.js';

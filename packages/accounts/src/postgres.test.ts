@@ -1,7 +1,8 @@
 import { createPostgresCredentialStore } from '@runcell/postgres-credentials';
 import { describe, expect, it } from 'vitest';
 import { createAccounts } from './accounts.js';
-import { createProvider, poolOf } from './testing.fixture.js';
+import { accountsSql } from './database.js';
+import { accountsSql010, createProvider, poolOf } from './testing.fixture.js';
 
 /** Opt in with `RUNCELL_PG_TEST_URL`, like the other Postgres suites. */
 const connectionString = process.env.RUNCELL_PG_TEST_URL;
@@ -32,6 +33,123 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
         );
       }
     } finally {
+      await pool.end();
+    }
+  }, 30_000);
+
+  it('upgrades the table of 0.1.0 when many processes start together', async () => {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString, max: 40 });
+    const table = `accounts_upgrade_${Date.now()}`;
+    const columns = () =>
+      pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_name = $1 AND column_name = 'quota_windows'`,
+        [table],
+      );
+    try {
+      await pool.query(accountsSql010(table));
+      await pool.query(
+        `INSERT INTO "${table}" (id, provider, name, identity, quota_used_percent)
+         VALUES ('a', 'fake', 'a', 'hash', 40)`,
+      );
+      expect((await columns()).rowCount).toBe(0);
+
+      const results = await Promise.allSettled(
+        Array.from({ length: 12 }, () =>
+          createAccounts({
+            pool,
+            encryptionKey: 'secret',
+            table,
+            credentialsTable: `${table}_c`,
+          }).list(),
+        ),
+      );
+      expect(results.filter(({ status }) => status === 'rejected')).toEqual([]);
+      expect((await columns()).rowCount).toBe(1);
+      await expect(
+        createAccounts({
+          pool,
+          encryptionKey: 'secret',
+          table,
+          credentialsTable: `${table}_c`,
+        }).list(),
+      ).resolves.toMatchObject({
+        accounts: [
+          { quota: { usedPercent: 40 }, quotas: [{ windowSeconds: null }] },
+        ],
+      });
+    } finally {
+      await pool.query(
+        `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state"`,
+      );
+      await pool.end();
+    }
+  }, 30_000);
+
+  it('starts on an upgraded table as a role that owns nothing', async () => {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString, max: 4 });
+    const table = `accounts_role_${Date.now()}`;
+    const role = `${table}_app`;
+    const tables = { table, credentialsTable: `${table}_c` };
+    const url = new URL(connectionString ?? '');
+    url.username = role;
+    url.password = '';
+    const appPool = new pg.Pool({ connectionString: url.href, max: 4 });
+    try {
+      await pool.query(accountsSql010(table));
+      await createAccounts({ pool, encryptionKey: 'secret', ...tables }).list();
+      // As on 0.1.0: the role may create tables, but owns none.
+      await pool.query(`CREATE ROLE "${role}" LOGIN`);
+      await pool.query(`GRANT CREATE ON SCHEMA public TO "${role}"`);
+      await pool.query(
+        `GRANT SELECT, INSERT, UPDATE, DELETE
+         ON "${table}", "${table}_c", "${table}_state" TO "${role}"`,
+      );
+      await expect(
+        createAccounts({
+          pool: appPool,
+          encryptionKey: 'secret',
+          ...tables,
+        }).list(),
+      ).resolves.toMatchObject({ accounts: [] });
+    } finally {
+      await appPool.end();
+      await pool.query(
+        `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state"`,
+      );
+      await pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
+      await pool.end();
+    }
+  }, 30_000);
+
+  it('upgrades the table of 0.1.0 with accountsSql()', async () => {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString, max: 4 });
+    const table = `accounts_sql_${Date.now()}`;
+    const options = {
+      table,
+      credentialsTable: `${table}_c`,
+      concurrencyTablePrefix: `${table}_l`,
+    };
+    try {
+      await pool.query(accountsSql010(table));
+      await pool.query(accountsSql(options));
+      // Running the migration again changes nothing.
+      await pool.query(accountsSql(options));
+      await expect(
+        createAccounts({
+          pool,
+          encryptionKey: 'secret',
+          ensureSchema: false,
+          ...options,
+        }).list(),
+      ).resolves.toMatchObject({ accounts: [] });
+    } finally {
+      await pool.query(
+        `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state", "${table}_l_limiters", "${table}_l_entries"`,
+      );
       await pool.end();
     }
   }, 30_000);

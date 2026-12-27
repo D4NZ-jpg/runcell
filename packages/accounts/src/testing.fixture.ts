@@ -64,6 +64,32 @@ export function poolOf(
 
 export const HOUR = 3_600_000;
 
+/** The accounts table as @runcell/accounts 0.1.0 creates it. */
+export const accountsSql010 = (table: string) => `CREATE TABLE "${table}" (
+  id text PRIMARY KEY,
+  provider text NOT NULL,
+  name text NOT NULL,
+  identity text NOT NULL,
+  plan text,
+  quota_used_percent double precision,
+  quota_starts_at timestamptz,
+  quota_resets_at timestamptz,
+  exhausted_until timestamptz,
+  paused_until timestamptz,
+  next_request_at timestamptz,
+  last_turn_at timestamptz,
+  login_lost_at timestamptz,
+  login_version integer NOT NULL DEFAULT 1,
+  unreadable_at timestamptz,
+  disabled_at timestamptz,
+  disabled_reason text,
+  announced text NOT NULL DEFAULT 'ready',
+  refreshed_at timestamptz,
+  checked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (provider, identity)
+)`;
+
 /** A provider that accepts only the newest token of each account. */
 export function createProvider(id = 'fake') {
   const live = new Map<string, OAuthCredential>();

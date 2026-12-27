@@ -20,6 +20,13 @@ export interface AccountQuota {
   resetsAt: string | null;
 }
 
+export interface AccountQuotaWindow extends AccountQuota {
+  /** Length of the window, in seconds. `null` when the provider did not say. */
+  windowSeconds: number | null;
+  /** This window keeps the account `exhausted` now. */
+  isBlocking: boolean;
+}
+
 /** An account without secrets. All dates are ISO 8601. */
 export interface Account {
   id: string;
@@ -27,7 +34,16 @@ export interface Account {
   provider: string;
   status: AccountStatus;
   plan: string | null;
+  /**
+   * The window of `quotas` that blocks first: the full one that blocks
+   * longest, or else the longest one.
+   */
   quota: AccountQuota | null;
+  /**
+   * Every window whose reset has not passed, shortest first. One window when
+   * the provider reports no more.
+   */
+  quotas: AccountQuotaWindow[];
   /** When the current status began, if the status has a start. */
   statusSince: string | null;
   /** When the current status ends by itself, if it does. */
