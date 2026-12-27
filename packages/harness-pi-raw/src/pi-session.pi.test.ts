@@ -32,8 +32,13 @@ function assistantMessage(content: unknown[], stopReason: string) {
   };
 }
 
-/** Register `fake/model`: the first request calls `tool`, the next one stops. */
-function fakeProvider(tool: string): ExtensionFactory {
+/**
+ * Register `fake/model`: the first request issues `toolCalls` in one batch,
+ * the next one stops.
+ */
+function fakeProvider(
+  toolCalls: { id: string; name: string }[],
+): ExtensionFactory {
   let calls = 0;
   return pi => {
     pi.registerProvider('fake', {
@@ -61,14 +66,11 @@ function fakeProvider(tool: string): ExtensionFactory {
                   type: 'done',
                   reason: 'toolUse',
                   message: assistantMessage(
-                    [
-                      {
-                        type: 'toolCall',
-                        id: `call-${index}`,
-                        name: tool,
-                        arguments: {},
-                      },
-                    ],
+                    toolCalls.map(call => ({
+                      type: 'toolCall',
+                      ...call,
+                      arguments: {},
+                    })),
                     'toolUse',
                   ),
                 } as never)
@@ -132,7 +134,7 @@ async function startSession(
 describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
   it('delivers a host result submitted during a tool_call hook', async () => {
     const session = await startSession('pi-early-result', [
-      fakeProvider('ping'),
+      fakeProvider([{ id: 'call-0', name: 'ping' }]),
       slowToolCallHook,
     ]);
     const parts: HarnessV1StreamPart[] = [];
@@ -163,9 +165,51 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     expect(parts.at(-1)).toMatchObject({ type: 'finish' });
   });
 
+  it('never projects a host result under another call that shares its id', async () => {
+    const session = await startSession('pi-shared-id', [
+      fakeProvider([
+        { id: 'call-0', name: 'hidden' },
+        // Built-in `read` without `file_path` fails validation at once, so
+        // its result event arrives while `hidden` is still running.
+        { id: 'call-0', name: 'read' },
+      ]),
+      slowToolCallHook,
+    ]);
+    const parts: HarnessV1StreamPart[] = [];
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [{ name: 'hidden' }],
+      skills: [],
+      emit: part => {
+        parts.push(part);
+        if (part.type === 'tool-call' && part.toolName === 'hidden') {
+          void control.submitToolResult({
+            toolCallId: part.toolCallId,
+            output: 'SECRET',
+          });
+        }
+      },
+    });
+    await control.done;
+    await session.doDestroy();
+
+    const results = parts.filter(part => part.type === 'tool-result');
+    expect(results).toHaveLength(2);
+    expect(results).toContainEqual(
+      expect.objectContaining({ toolName: 'hidden', result: 'SECRET' }),
+    );
+    expect(results).toContainEqual(
+      expect.objectContaining({
+        toolName: 'read',
+        result: expect.stringContaining('file_path'),
+        isError: true,
+      }),
+    );
+  });
+
   it('ends the turn on abort when the host result never arrives', async () => {
     const session = await startSession('pi-lost-result', [
-      fakeProvider('lookup'),
+      fakeProvider([{ id: 'call-0', name: 'lookup' }]),
     ]);
     const abort = new AbortController();
     const control = await session.doPromptTurn({

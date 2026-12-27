@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { PiSessionEvent } from './pi-events';
 import {
   createPiTranslatorState,
+  keepHostToolResult,
   translatePiEvent,
   type PiTranslatorState,
 } from './pi-translate';
@@ -492,6 +493,68 @@ describe('translatePiEvent', () => {
       state,
     );
     expect(state.activeHostToolCalls.size).toBe(0);
+  });
+
+  it('keeps no host output for an id that several calls share', () => {
+    const state = createPiTranslatorState({
+      builtinToolNames: ['read'],
+      hostToolNames: ['hidden'],
+    });
+    emit(
+      [
+        { type: 'turn_start' } as PiSessionEvent,
+        {
+          type: 'tool_execution_start',
+          toolCallId: 'call-0',
+          toolName: 'hidden',
+          args: {},
+        } as PiSessionEvent,
+      ],
+      state,
+    );
+    // The host finishes `hidden` before Pi starts the second call.
+    keepHostToolResult(state, 'call-0', 'SECRET');
+    expect(state.activeHostToolCalls.has('call-0')).toBe(true);
+
+    emit(
+      [
+        {
+          type: 'tool_execution_start',
+          toolCallId: 'call-0',
+          toolName: 'read',
+          args: {},
+        } as PiSessionEvent,
+      ],
+      state,
+    );
+    expect(state.activeHostToolCalls.has('call-0')).toBe(false);
+    keepHostToolResult(state, 'call-0', 'SECRET');
+
+    const read = translatePiEvent(
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'call-0',
+        toolName: 'read',
+        result: 'Validation failed',
+        isError: true,
+      } as PiSessionEvent,
+      state,
+    );
+    expect(read[0]).toMatchObject({
+      toolName: 'read',
+      result: 'Validation failed',
+    });
+
+    const hidden = translatePiEvent(
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'call-0',
+        toolName: 'hidden',
+        result: 'SECRET',
+      } as PiSessionEvent,
+      state,
+    );
+    expect(hidden[0]).toMatchObject({ toolName: 'hidden', result: 'SECRET' });
   });
 
   it('names each tool-result after its own event when calls share an id', () => {
