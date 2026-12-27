@@ -623,6 +623,8 @@ describe('installProviderRequestDefaults', () => {
       completeSimple(m: unknown, c: unknown, o?: RequestOptions) {
         return this.streamSimple(m, c, o).result();
       },
+      classify: unused,
+      generateImages: unused,
     };
     installProviderRequestDefaults(
       runtime as unknown as ModelRuntime,
@@ -736,6 +738,112 @@ describe('installProviderRequestDefaults', () => {
 
     expect(result.stopReason).toBe('stop');
     expect(requestOnResponse).toHaveBeenCalledOnce();
+  });
+
+  describe.each(['classify', 'generateImages'] as const)('%s', method => {
+    type ResultOptions = {
+      signal?: AbortSignal;
+      temperature?: number;
+      transport?: string;
+      onResponse?: (
+        response: { status: number; headers: Record<string, string> },
+        model: unknown,
+      ) => void;
+    };
+    const throttled = { status: 429, headers: { 'retry-after': '30' } };
+    const result = {
+      model: { id: 'm', provider: 'p', api: 'test-api' },
+      ...(method === 'classify' ? { answers: {} } : { output: [] }),
+    };
+
+    function resultRuntimeWithDefaults(
+      inner: (
+        model: unknown,
+        context: unknown,
+        options?: ResultOptions,
+      ) => Promise<unknown>,
+      defaults: PiProviderRequestDefaults,
+      gate?: PiProviderRequestGate,
+    ) {
+      const runtime = {
+        streamSimple: replying(),
+        stream: replying(),
+        classify: unused,
+        generateImages: unused,
+        [method]: inner,
+      };
+      installProviderRequestDefaults(
+        runtime as unknown as ModelRuntime,
+        () => defaults,
+      );
+      if (gate) {
+        installProviderRequestGate(
+          runtime as unknown as ModelRuntime,
+          () => gate,
+        );
+      }
+      return runtime as unknown as Record<
+        typeof method,
+        (
+          model: unknown,
+          context: unknown,
+          options?: ResultOptions,
+        ) => Promise<unknown>
+      >;
+    }
+
+    it('reports a throttled response once, after the per-request callback runs, and keeps the result', async () => {
+      const order: string[] = [];
+      const received: ResultOptions[] = [];
+      const runtime = resultRuntimeWithDefaults(
+        async (_m, _c, options) => {
+          received.push(options ?? {});
+          await options?.onResponse?.(throttled, model);
+          return result;
+        },
+        {
+          transport: 'sse',
+          onResponse: response => {
+            order.push(`session:${response.status}`);
+          },
+        },
+      );
+
+      const options: ResultOptions = {
+        temperature: 0.5,
+        onResponse: () => {
+          order.push('request');
+        },
+      };
+      await expect(runtime[method](model, {}, options)).resolves.toBe(result);
+
+      expect(order).toEqual(['session:429', 'request']);
+      expect(received[0]).toMatchObject({ temperature: 0.5 });
+      expect(received[0]).not.toHaveProperty('transport');
+    });
+
+    it('observes the response under the concurrency gate and keeps the error result', async () => {
+      const { gate, log } = recordingGate();
+      const onResponse = vi.fn();
+      const failure = {
+        ...result,
+        stopReason: 'error',
+        errorMessage: 'rate limited',
+      };
+      const runtime = resultRuntimeWithDefaults(
+        async (_m, _c, options) => {
+          await options?.onResponse?.(throttled, model);
+          return failure;
+        },
+        { onResponse },
+        gate,
+      );
+
+      await expect(runtime[method](model, {})).resolves.toBe(failure);
+
+      expect(onResponse).toHaveBeenCalledExactlyOnceWith(throttled);
+      expect(log).toEqual(['admit', 'release:failed']);
+    });
   });
 });
 
