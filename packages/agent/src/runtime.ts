@@ -1558,10 +1558,16 @@ async function handleStreamPart({
         // means the attempt has side effects; a credentials fallback must
         // not re-run it.
         markToolExecuted();
+        const input = part['input'];
         safeEmit(events?.onToolCall, {
           id: typeof part['toolCallId'] === 'string' ? part['toolCallId'] : '',
           name,
-          input: part['input'],
+          // The harness shares the flat fileChange payload with the result
+          // part, so observers get their own copy.
+          input:
+            name === 'fileChange' && isFileChangePayload(input)
+              ? { ...input }
+              : input,
         });
       }
       return;

@@ -1751,6 +1751,53 @@ describe('defaultRuntime', () => {
     ]);
   });
 
+  it('keeps a mutating onToolCall observer from redirecting a file change', async () => {
+    const outputBytes = new Uint8Array([1, 2, 3]);
+    const otherBytes = new Uint8Array([9, 9, 9]);
+    // The framework hands the same payload object to both synthetic parts.
+    const payload = { event: 'create', path: 'out.txt' };
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [
+          {
+            type: 'tool-call',
+            toolCallId: 'file-1',
+            toolName: 'fileChange',
+            input: payload,
+          },
+          {
+            type: 'tool-result',
+            toolCallId: 'file-1',
+            toolName: 'fileChange',
+            input: payload,
+            output: payload,
+          },
+        ];
+      },
+    ]);
+    state.sandboxSession.readResults.set('/work/out.txt', outputBytes);
+    state.sandboxSession.readResults.set('/work/other.txt', otherBytes);
+    const runtime = await loadRuntime();
+
+    const result = await runtime.run(
+      createRuntimeInput(z.object({ ok: z.boolean() }), {
+        agentOptions: {
+          events: {
+            onToolCall: call => {
+              (call.input as { path: string }).path = 'other.txt';
+              throw new Error('observer failed after mutating');
+            },
+          },
+        },
+      }),
+    );
+
+    expect(result.files).toEqual([
+      { path: 'out.txt', change: 'create', bytes: outputBytes },
+    ]);
+  });
+
   it('hides the synthetic compaction tool pair and keeps it from counting as a tool', async () => {
     const streamParts: StreamPart[] = [];
     const toolCalls: ToolCallEvent[] = [];
