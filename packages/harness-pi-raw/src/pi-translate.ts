@@ -41,6 +41,16 @@ export interface PiTranslatorState {
    */
   hostToolResults: Map<string, unknown>;
   /**
+   * Tool-call ids of host tools Pi has started (`tool_execution_start`) and
+   * not yet ended. The session only keeps a host result that arrives before
+   * Pi awaits the tool for calls in this set; the harness also submits
+   * denials for extension tools it does not know, and those must not shadow
+   * the extension's own result.
+   */
+  activeHostToolCalls: Set<string>;
+  /** Names of the host-executed tools registered for the turn. */
+  readonly hostToolNames: ReadonlySet<string>;
+  /**
    * Names of tools that Pi executes natively (read/write/edit/bash/grep/
    * find/ls). `tool-call` events for these get `providerExecuted: true`
    * so the harness host doesn't try to dispatch them. User-registered
@@ -57,6 +67,7 @@ export interface PiTranslatorState {
 
 export interface PiTranslatorStateOptions {
   readonly builtinToolNames?: ReadonlyArray<string>;
+  readonly hostToolNames?: ReadonlyArray<string>;
   readonly nativeToCommon?:
     | ReadonlyMap<string, string>
     | Record<string, string>;
@@ -77,6 +88,8 @@ export function createPiTranslatorState(
     reasoningStarted: false,
     observedToolNames: new Map(),
     hostToolResults: new Map(),
+    activeHostToolCalls: new Set(),
+    hostToolNames: new Set(options.hostToolNames ?? []),
     builtinToolNames: new Set(options.builtinToolNames ?? []),
     nativeToCommonNameMap: map,
   };
@@ -252,6 +265,9 @@ export function translatePiEvent(
       if (!event.toolCallId || !event.toolName) return [];
       const { wire, native } = resolveToolName(state, event.toolName);
       state.observedToolNames.set(event.toolCallId, wire);
+      if (state.hostToolNames.has(native)) {
+        state.activeHostToolCalls.add(event.toolCallId);
+      }
       const providerExecuted = state.builtinToolNames.has(native);
       const input = serializeToolOutput(event.args ?? event.input ?? {});
       return [
@@ -298,6 +314,7 @@ export function translatePiEvent(
             : stored
       ) as Extract<HarnessV1StreamPart, { type: 'tool-result' }>['result'];
       state.hostToolResults.delete(event.toolCallId);
+      state.activeHostToolCalls.delete(event.toolCallId);
       return [
         {
           type: 'tool-result',

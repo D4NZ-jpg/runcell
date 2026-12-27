@@ -420,6 +420,44 @@ describe('translatePiEvent', () => {
     expect(out[0]).toMatchObject({ type: 'tool-result', isError: true });
   });
 
+  it('tracks active calls for host tools only', () => {
+    const state = createPiTranslatorState({
+      builtinToolNames: ['bash'],
+      hostToolNames: ['weather'],
+    });
+    emit(
+      [
+        { type: 'turn_start' } as PiSessionEvent,
+        {
+          type: 'tool_execution_start',
+          toolCallId: 'c8',
+          toolName: 'weather',
+          args: {},
+        } as PiSessionEvent,
+        {
+          type: 'tool_execution_start',
+          toolCallId: 'c9',
+          toolName: 'slowEcho',
+          args: {},
+        } as PiSessionEvent,
+        {
+          type: 'tool_execution_start',
+          toolCallId: 'c10',
+          toolName: 'bash',
+          args: {},
+        } as PiSessionEvent,
+      ],
+      state,
+    );
+    expect([...state.activeHostToolCalls]).toEqual(['c8']);
+
+    translatePiEvent(
+      { type: 'tool_execution_end', toolCallId: 'c8', result: 'ok' } as PiSessionEvent,
+      state,
+    );
+    expect(state.activeHostToolCalls.size).toBe(0);
+  });
+
   it('drops unrecognised event types', () => {
     const state = createPiTranslatorState();
     emit([{ type: 'turn_start' } as PiSessionEvent], state);
