@@ -463,6 +463,9 @@ async function runAttemptWithHarness({
   const events = mergeEvents(agentOptions.events, runOptions.events);
   const threadInternals = getThreadInternals(runOptions.thread);
   let succeeded = false;
+  // The failure this run itself raised, if any; it keeps its identity when
+  // it reaches the caller, every other thrown value is wrapped.
+  let ownFailure: TurnError | IncompleteResultError | undefined;
   const emitConcurrency = (event: ConcurrencyEvent) => {
     safeEmit(events?.onConcurrency, event);
   };
@@ -762,7 +765,8 @@ async function runAttemptWithHarness({
       // the iterator closes cleanly.
       if (streamError) {
         const { cause } = streamError;
-        throw new TurnError(failureMessage(cause), { cause });
+        ownFailure = new TurnError(failureMessage(cause), { cause });
+        throw ownFailure;
       }
 
       // No schema: the turn's text is the output; return after one turn.
@@ -780,9 +784,10 @@ async function runAttemptWithHarness({
       }
     }
 
-    throw new IncompleteResultError(
+    ownFailure = new IncompleteResultError(
       'Agent finished without submitting a valid structured result.',
     );
+    throw ownFailure;
   } catch (error) {
     // Once caller cancellation is observable it is authoritative, even when
     // the harness or stream lost the race by throwing a different error. The
@@ -815,7 +820,7 @@ async function runAttemptWithHarness({
             cause: runError,
             usage: runUsage,
           })
-        : toRunFailure(runError, runUsage);
+        : toRunFailure(runError, runUsage, ownFailure);
     // A credential failure that the chain will retry on the next source is
     // reported through onCredentialFallback instead of onError.
     if (!(await runAttempt?.willRetry(failure))) {
@@ -856,28 +861,27 @@ function withUsage(error: ConcurrencyError, usage: RunUsage): ConcurrencyError {
 }
 
 /**
- * Turn a post-session failure into the error the run rejects with. Runcell's
- * own just-thrown errors (`IncompleteResultError`, `TurnError`) carry the
- * reconciled usage directly and keep their identity; every foreign value —
- * harness errors, tool errors, caller abort reasons — is wrapped in a
- * `TurnError` that carries the usage, with the original as `cause`. Foreign
- * objects are never mutated.
+ * Turn a post-session failure into the error the run rejects with. The error
+ * this run raised itself (`ownFailure`) carries the reconciled usage directly
+ * and keeps its identity; every other value — harness errors, tool errors,
+ * caller abort reasons, even instances of runcell's own error classes from
+ * elsewhere — is wrapped in a `TurnError` that carries the usage, with the
+ * original as `cause`. Foreign objects are never mutated or inspected.
  */
-function toRunFailure(error: unknown, usage: RunUsage): Error {
-  try {
-    if (error instanceof IncompleteResultError || error instanceof TurnError) {
-      if (error.usage === undefined) {
-        Object.defineProperty(error, 'usage', {
-          value: usage,
-          configurable: true,
-          enumerable: true,
-        });
-      }
-      return error;
+function toRunFailure(
+  error: unknown,
+  usage: RunUsage,
+  ownFailure: TurnError | IncompleteResultError | undefined,
+): Error {
+  if (ownFailure !== undefined && error === ownFailure) {
+    if (ownFailure.usage === undefined) {
+      Object.defineProperty(ownFailure, 'usage', {
+        value: usage,
+        configurable: true,
+        enumerable: true,
+      });
     }
-  } catch {
-    // Exotic values that resist inspection fall through to the wrap below,
-    // which never touches them again.
+    return ownFailure;
   }
   return new TurnError(failureMessage(error), { cause: error, usage });
 }
