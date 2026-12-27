@@ -178,7 +178,19 @@ export function createPostgresCredentialStore(
     ensured ??= (async () => {
       const client = await pool.connect();
       try {
+        // `IF NOT EXISTS` is not safe when several processes create the
+        // table at once. The transaction-scoped advisory lock serializes
+        // them and ends at commit, so it also works behind transaction-mode
+        // poolers.
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          `runcell-credentials-schema:${table}`,
+        ]);
         await client.query(postgresCredentialStoreSql(table));
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
       } finally {
         client.release();
       }
