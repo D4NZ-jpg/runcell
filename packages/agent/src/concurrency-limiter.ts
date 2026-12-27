@@ -275,7 +275,8 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
     },
 
     stats() {
-      purgeExpired(Date.now());
+      // Expired slots go to waiters, not just out of the count.
+      schedule();
       const workloads = {} as ConcurrencyStats<W>['workloads'];
       const entry = (workload: string) =>
         ((workloads as Record<string, { active: number; queued: number }>)[

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   ConcurrencyLease,
   ConcurrencyLimiter,
@@ -41,7 +41,31 @@ function request<W extends string>(
   };
 }
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe('createConcurrencyLimiter', () => {
+  it('grants waiters a slot that stats() found expired', async () => {
+    vi.useFakeTimers();
+    const limiter = createConcurrencyLimiter({
+      maxConcurrent: 1,
+      leaseTtlMs: 100,
+    });
+    await limiter.acquire(request(undefined));
+    const cancel = new AbortController();
+    const first = limiter.acquire(
+      request(undefined, { signal: cancel.signal }),
+    );
+    const second = limiter.acquire(request(undefined));
+    // The lease expires before its timer fires.
+    vi.setSystemTime(Date.now() + 150);
+    expect(await limiter.stats()).toMatchObject({ active: 1, queued: 1 });
+    cancel.abort(new Error('cancelled'));
+    await limiter.release(await first);
+    await expect(second).resolves.toMatchObject({ workload: 'default' });
+  });
+
   it('gives interactive work its reserved slots under a background backlog', async () => {
     const limiter = createConcurrencyLimiter({
       name: 'shared-model',
