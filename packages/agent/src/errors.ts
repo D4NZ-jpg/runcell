@@ -5,9 +5,25 @@ interface RunFailureOptions {
   usage?: RunUsage;
 }
 
+const RUN_USAGE_FIELDS = [
+  'inputTokens',
+  'outputTokens',
+  'cacheReadTokens',
+  'cacheWriteTokens',
+  'totalTokens',
+  'costUsd',
+  'costMeasured',
+] as const satisfies readonly (keyof RunUsage)[];
+
+function isValidTokenCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
 /**
  * Return reconciled run usage carried by an arbitrary thrown value, when it
- * has the complete runtime-produced shape.
+ * has the complete runtime-produced shape. Every field is read once; a
+ * record whose fields are plain data properties is returned as is, any other
+ * record (accessors, proxies) as the validated snapshot of those reads.
  */
 export function getRunUsage(value: unknown): RunUsage | undefined {
   if (
@@ -24,35 +40,49 @@ export function getRunUsage(value: unknown): RunUsage | undefined {
     }
 
     const candidate = usage as Partial<Record<keyof RunUsage, unknown>>;
-    const tokenFields = [
-      'inputTokens',
-      'outputTokens',
-      'cacheReadTokens',
-      'cacheWriteTokens',
-      'totalTokens',
-    ] as const;
+    const {
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      totalTokens,
+      costUsd,
+      costMeasured,
+    } = candidate;
     if (
-      tokenFields.some(
-        field =>
-          !Number.isSafeInteger(candidate[field]) ||
-          (candidate[field] as number) < 0,
-      ) ||
-      typeof candidate.costUsd !== 'number' ||
-      !Number.isFinite(candidate.costUsd) ||
-      candidate.costUsd < 0 ||
-      typeof candidate.costMeasured !== 'boolean'
+      !isValidTokenCount(inputTokens) ||
+      !isValidTokenCount(outputTokens) ||
+      !isValidTokenCount(cacheReadTokens) ||
+      !isValidTokenCount(cacheWriteTokens) ||
+      !isValidTokenCount(totalTokens) ||
+      typeof costUsd !== 'number' ||
+      !Number.isFinite(costUsd) ||
+      costUsd < 0 ||
+      typeof costMeasured !== 'boolean' ||
+      totalTokens !==
+        inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
     ) {
       return undefined;
     }
 
-    const bucketTotal =
-      (candidate.inputTokens as number) +
-      (candidate.outputTokens as number) +
-      (candidate.cacheReadTokens as number) +
-      (candidate.cacheWriteTokens as number);
-    return candidate.totalTokens === bucketTotal
-      ? (usage as RunUsage)
-      : undefined;
+    const snapshot: RunUsage = {
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      totalTokens,
+      costUsd,
+      costMeasured,
+    };
+    const isPlainRecord = RUN_USAGE_FIELDS.every(field => {
+      const descriptor = Object.getOwnPropertyDescriptor(usage, field);
+      return (
+        descriptor !== undefined &&
+        'value' in descriptor &&
+        Object.is(descriptor.value, snapshot[field])
+      );
+    });
+    return isPlainRecord ? (usage as RunUsage) : snapshot;
   } catch {
     return undefined;
   }

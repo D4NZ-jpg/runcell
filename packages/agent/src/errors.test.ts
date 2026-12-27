@@ -60,6 +60,33 @@ describe('getRunUsage', () => {
     expect(getRunUsage(value)).toBeUndefined();
   });
 
+  it('reads each field once and snapshots accessor-backed usage', () => {
+    const reads: string[] = [];
+    const record: Record<string, unknown> = {};
+    for (const field of Object.keys(usage) as (keyof RunUsage)[]) {
+      const value = usage[field];
+      Object.defineProperty(record, field, {
+        enumerable: true,
+        get() {
+          reads.push(field);
+          // The cost is valid during the three former validation reads and
+          // invalid afterwards.
+          return field === 'costUsd' &&
+            reads.filter(f => f === 'costUsd').length > 3
+            ? -1
+            : value;
+        },
+      });
+    }
+
+    const result = getRunUsage({ usage: record });
+    const readsDuringLookup = [...reads];
+
+    expect(result).toEqual(usage);
+    expect(result).not.toBe(record);
+    expect(new Set(readsDuringLookup).size).toBe(readsDuringLookup.length);
+  });
+
   it('does not propagate hostile Proxy traps while reading usage', () => {
     const throwingUsage = new Proxy(usage, {
       get() {
