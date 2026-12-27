@@ -18,7 +18,11 @@ export type AccountsEvent =
       account: Account;
     }
   | {
-      type: 'account.added' | 'account.reconnected' | 'account.enabled';
+      type:
+        | 'account.added'
+        | 'account.imported'
+        | 'account.reconnected'
+        | 'account.enabled';
       account: Account;
       actor: string;
     }

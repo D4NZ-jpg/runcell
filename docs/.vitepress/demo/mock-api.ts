@@ -14,6 +14,7 @@ const inHours = (hours: number) =>
 const base: Omit<Account, 'id' | 'name'> = {
   provider: 'openai-codex',
   status: 'ready',
+  externalId: null,
   plan: 'pro',
   quota: null,
   quotas: [],

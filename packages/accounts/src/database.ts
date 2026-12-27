@@ -234,17 +234,26 @@ export function openDatabase({
       return rows.map(toRow);
     },
 
+    /**
+     * Returns `false` when the provider account exists. Throws when
+     * `externalId` belongs to another account.
+     */
     async addAccount(account: {
       id: string;
       provider: string;
       name: string;
       identity: string;
       plan: string | null;
+      externalId?: string;
+      /** Start disabled, with this reason. */
+      disabled?: { reason: string | null };
     }): Promise<boolean> {
       const rows = await query(
         `INSERT INTO ${accounts}
-           (id, provider, name, identity, plan, refreshed_at)
-         VALUES ($1, $2, $3, $4, $5::text, now())
+           (id, provider, name, identity, plan, refreshed_at, external_id,
+            disabled_at, disabled_reason)
+         VALUES ($1, $2, $3, $4, $5::text, now(), $6::text,
+                 CASE WHEN $7::int = 1 THEN now() END, $8::text)
          ON CONFLICT (provider, identity) DO NOTHING RETURNING id`,
         [
           account.id,
@@ -252,10 +261,30 @@ export function openDatabase({
           account.name,
           account.identity,
           account.plan,
+          account.externalId ?? null,
+          account.disabled ? 1 : 0,
+          account.disabled?.reason ?? null,
         ],
       );
       return rows.length > 0;
     },
+
+    /** Whether `error` says that another account has the external id. */
+    isExternalIdTaken: (error: unknown): boolean =>
+      error instanceof Error &&
+      'code' in error &&
+      error.code === '23505' &&
+      'constraint' in error &&
+      error.constraint === indexNameOf(table, 'external_id'),
+
+    /** Returns `false` when the account has another external id. */
+    setExternalId: (id: string, externalId: string) =>
+      update(
+        id,
+        'external_id = $2',
+        [externalId],
+        'external_id IS NULL OR external_id = $2',
+      ),
 
     setQuota: (
       id: string,
@@ -418,6 +447,31 @@ export function openDatabase({
       query(
         `DELETE FROM ${credentials}
          WHERE key LIKE 'login:%' AND updated_at < now() - interval '1 hour'`,
+      ),
+
+    /** Remember that the account's login is saved before its row. */
+    setAdding: (id: string) =>
+      query(`INSERT INTO ${state} (key) VALUES ($1)`, [`adding:${id}`]),
+
+    clearAdding: (id: string) =>
+      query(`DELETE FROM ${state} WHERE key = $1`, [`adding:${id}`]),
+
+    /**
+     * Remove the logins that this table's accounts were never added for,
+     * because the process lost the database between the two writes. Other
+     * tables share the credentials table, so only `setAdding` names them. A
+     * recent one may belong to a process that is still adding.
+     */
+    deleteOrphanLogins: () =>
+      query(
+        `WITH abandoned AS (
+           DELETE FROM ${state}
+           WHERE key LIKE 'adding:%' AND at < now() - interval '1 hour'
+             AND substr(key, 8) NOT IN (SELECT id FROM ${accounts})
+           RETURNING substr(key, 8) AS id
+         )
+         DELETE FROM ${credentials}
+         WHERE key IN (SELECT 'account:' || id FROM abandoned)`,
       ),
   };
 }

@@ -1,11 +1,14 @@
 export {
   AccountNotFoundError,
   createAccounts,
+  ExternalIdConflictError,
   NoAccountAvailableError,
+  type AccountImport,
   type Accounts,
   type AccountsOptions,
   type ActionContext,
   type CheckResult,
+  type ImportResult,
 } from './accounts.js';
 export { codexAccounts } from './codex.js';
 export { accountsSql } from './database.js';
