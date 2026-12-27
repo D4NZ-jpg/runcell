@@ -25,6 +25,7 @@ import {
   PI_SILENT_TURN_ABORT_REASON,
   type PiCredentialStore,
   type PiHarnessSettings,
+  type PiPriorTurns,
   type PiProviderRequestGate,
   type PiSessionUsageTotals,
   type PiThinkingLevel,
@@ -103,6 +104,15 @@ import { leaseWorkDir } from './workdir-lease.js';
 type RuntimeRunOptions = RunOptionsBase & {
   prompt: string;
   schema?: AgentSchema;
+};
+
+/**
+ * What `createAgent` passes for a `messages` history. Kept out of
+ * {@link RuntimeRunInput}, which the published declarations include.
+ */
+export type MessagesRunOptions = RuntimeRunOptions & {
+  /** The history as real turns; `prompt` holds it as a transcript. */
+  priorTurns?: PiPriorTurns;
 };
 
 export interface RuntimeRunInput {
@@ -596,6 +606,7 @@ async function runAttemptInWorkDir({
         runOptions.conversationId ?? runOptions.thread?.id,
         events,
         runAttempt?.onProviderResponse,
+        (runOptions as MessagesRunOptions).priorTurns,
       ),
     ),
     permissionMode: 'allow-all',
@@ -1703,6 +1714,7 @@ function createPiSettings(
   conversationId?: string,
   events?: AgentEvents,
   onProviderResponse?: CredentialLease['onResponse'],
+  priorTurns?: PiPriorTurns,
 ): PiHarnessSettings {
   const { credentials, model, systemPrompt } = config;
   const extensions: readonly ExtensionFactory[] = onProviderResponse
@@ -1720,6 +1732,7 @@ function createPiSettings(
             .digest('hex'),
         }
       : {}),
+    ...(priorTurns ? { priorTurns } : {}),
     ...(providerRequestGate ? { providerRequestGate } : {}),
     ...(events?.onModelRequest
       ? {

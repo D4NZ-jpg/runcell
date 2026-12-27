@@ -58,6 +58,11 @@ import {
   translatePiEvent,
   type PiTranslatorState,
 } from './pi-translate';
+import {
+  insertPriorTurns,
+  priorTurnsFit,
+  type PiPriorTurns,
+} from './pi-prior-turns';
 import { toolSpecToTypeBoxParameters } from './pi-typebox-adapter';
 import { isToolContent, toPiToolResultContent } from './tool-content';
 import {
@@ -390,6 +395,14 @@ export interface PiSessionSettings {
   readonly thinkingLevel?: PiThinkingLevel;
   /** Cache/session identity for fresh Pi journals only; resumes retain their id. */
   readonly providerSessionId?: string;
+
+  /**
+   * An earlier conversation to send as real turns before the first prompt of a
+   * fresh session. The caller's prompt text must also contain that history: it
+   * is sent instead when the history is too long for the model (see
+   * {@link priorTurnsFit}). Resumed sessions ignore this.
+   */
+  readonly priorTurns?: PiPriorTurns;
 
   /**
    * Use a specific Pi agent directory instead of the adapter's isolated temp
@@ -1167,6 +1180,7 @@ export async function createPiSession(
     tools: ReadonlyArray<HarnessV1ToolSpec>;
     emit: (part: HarnessV1StreamPart) => void;
     abortSignal?: AbortSignal;
+    priorTurns?: PiPriorTurns['turns'];
   }): Promise<HarnessV1PromptControl> {
     if (stopped) {
       throw new Error('Pi session has been stopped.');
@@ -1268,8 +1282,19 @@ export async function createPiSession(
         });
       };
 
+      const priorTurns = turnOpts.priorTurns ?? [];
+      const stopInsertingPriorTurns =
+        priorTurns.length > 0
+          ? insertPriorTurns(session, priorTurns)
+          : undefined;
+
       try {
-        await session.prompt(turnOpts.text);
+        // With history, a message that starts with "/" stays plain text, as it
+        // does inside a transcript.
+        await session.prompt(
+          turnOpts.text,
+          priorTurns.length > 0 ? { expandPromptTemplates: false } : undefined,
+        );
 
         if (terminalError) {
           /*
@@ -1322,6 +1347,7 @@ export async function createPiSession(
         }
         currentEmit?.({ type: 'error', error: err });
       } finally {
+        stopInsertingPriorTurns?.();
         unsubErr();
         // Record the turn's stats delta regardless of how the turn ended
         // (natural stop, error, abort, suspend slice). This feeds the
@@ -1411,7 +1437,13 @@ export async function createPiSession(
     doPromptTurn: async (
       promptOpts: HarnessV1PromptTurnOptions,
     ): Promise<HarnessV1PromptControl> => {
-      let text = extractUserText(promptOpts.prompt);
+      const priorTurns =
+        !instructionsApplied &&
+        input.settings.priorTurns &&
+        priorTurnsFit(input.settings.priorTurns, resolvedModel?.contextWindow)
+          ? input.settings.priorTurns
+          : undefined;
+      let text = priorTurns?.prompt ?? extractUserText(promptOpts.prompt);
       if (!instructionsApplied && promptOpts.instructions) {
         text = frameInstructions(promptOpts.instructions, text);
       }
@@ -1422,6 +1454,7 @@ export async function createPiSession(
         tools: promptOpts.tools ?? [],
         emit: promptOpts.emit,
         abortSignal: promptOpts.abortSignal,
+        ...(priorTurns ? { priorTurns: priorTurns.turns } : {}),
       });
     },
 
