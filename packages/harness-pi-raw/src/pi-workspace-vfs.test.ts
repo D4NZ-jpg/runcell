@@ -128,7 +128,9 @@ describe('PiWorkspaceVfs', () => {
     );
 
     otherVfs.unmount();
-    expect(() => readFileSync(path.join(mountPoint, 'still-here.txt'))).toThrow();
+    expect(() =>
+      readFileSync(path.join(mountPoint, 'still-here.txt')),
+    ).toThrow();
   });
 
   it('rejects a shared mount point with a different backing root', () => {
