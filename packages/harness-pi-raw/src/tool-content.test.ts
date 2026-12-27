@@ -254,9 +254,7 @@ describe('isToolContent', () => {
     expect(isToolContent(envelope([{ type: 'text' }]))).toBe(false);
     expect(
       // Pi-style `mimeType` instead of `mediaType` is not a valid envelope.
-      isToolContent(
-        envelope([{ type: 'image', data: 'AAAA', mimeType: PNG }]),
-      ),
+      isToolContent(envelope([{ type: 'image', data: 'AAAA', mimeType: PNG }])),
     ).toBe(false);
     expect(
       isToolContent(

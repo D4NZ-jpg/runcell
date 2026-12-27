@@ -123,7 +123,10 @@ function assertWithinImageLimit(decodedBytes: number, index: number): void {
   }
 }
 
-function normalizeMediaType(raw: string, index: number): ToolContentImageMediaType {
+function normalizeMediaType(
+  raw: string,
+  index: number,
+): ToolContentImageMediaType {
   const lowered = raw.toLowerCase();
   const normalized = lowered === 'image/jpg' ? 'image/jpeg' : lowered;
   const match = IMAGE_MEDIA_TYPES.find(t => t === normalized);
@@ -199,10 +202,7 @@ function normalizePart(part: unknown, index: number): ToolContentPart {
         `toolContent: part ${index} image part requires a string \`mediaType\``,
       );
     }
-    return normalizeImagePart(
-      part as ToolContentImageInput,
-      index,
-    );
+    return normalizeImagePart(part as ToolContentImageInput, index);
   }
   throw new TypeError(
     `toolContent: part ${index} has unknown type ${JSON.stringify(type)}; ` +
