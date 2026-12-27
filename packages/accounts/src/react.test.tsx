@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountsPanel } from '../components/AccountsPanel.js';
 import { AccountsTile } from '../components/AccountsTile.js';
 import { ConnectAccountDialog } from '../components/ConnectAccountDialog.js';
+import { CopyableCode } from '../components/CopyableCode.js';
 import type { AccountsAction, DeviceLogin } from './protocol.js';
 import { useAccounts, useConnectAccount } from './react.js';
 import { setup } from './testing.fixture.js';
@@ -301,6 +302,25 @@ describe('AccountsPanel', () => {
     });
     await until(() => text().includes('No account is ready'));
     expect(text()).not.toContain('The change was not confirmed.');
+  });
+
+  it('copies the code, and keeps it selectable without a clipboard', async () => {
+    await render(setup(), <CopyableCode code="ABCD" />);
+    await click('Copy');
+    expect(text()).toBe('ABCDCopy');
+
+    const written: string[] = [];
+    vi.stubGlobal('navigator', {
+      clipboard: {
+        writeText: (code: string) => {
+          written.push(code);
+          return Promise.resolve();
+        },
+      },
+    });
+    await click('Copy');
+    expect(written).toEqual(['ABCD']);
+    expect(text()).toBe('ABCDCopied');
   });
 
   it('shows quota left, and a mark for even use', async () => {
