@@ -8,9 +8,11 @@ import { ConnectAccountDialog } from '../components/ConnectAccountDialog.js';
 import { CopyableCode } from '../components/CopyableCode.js';
 import { formatDate } from '../components/format.js';
 import type {
+  Account,
   AccountsAction,
   AccountsSnapshot,
   DeviceLogin,
+  LoginProgress,
 } from './protocol.js';
 import { useAccounts, useConnectAccount } from './react.js';
 import { setup } from './testing.fixture.js';
@@ -38,7 +40,7 @@ function Names({ endpoint }: { endpoint: string }) {
 let started: Promise<unknown> | undefined;
 
 /** A button that starts a login and shows the step. */
-function Connect({ onConnected }: { onConnected: () => void }) {
+function Connect({ onConnected }: { onConnected: (account: Account) => void }) {
   const { start, state } = useConnectAccount({
     endpoint: '/api/accounts',
     onConnected,
@@ -456,6 +458,28 @@ describe('AccountsPanel', () => {
     release();
     await act(() => new Promise(resolve => setTimeout(resolve, 100)));
     expect(names()).toBe('b');
+  });
+
+  it('hands on the quotas of an account that a server on 0.1.0 connected', async () => {
+    const context = setup();
+    context.fake.approve('a');
+    onAction = async (action, respond) => {
+      const response = await respond();
+      if (action !== 'poll_login') return response;
+      const progress = (await response.json()) as LoginProgress;
+      if (progress.status !== 'connected') return Response.json(progress);
+      const { quotas: _, ...account } = progress.account;
+      return Response.json({ ...progress, account });
+    };
+    const connected: Account[] = [];
+    await render(
+      context,
+      <Connect onConnected={account => connected.push(account)} />,
+    );
+    await click('idle');
+    await until(() => connected.length > 0);
+
+    expect(connected[0]?.quotas).toBeInstanceOf(Array);
   });
 
   it('stays connected when onConnected throws', async () => {

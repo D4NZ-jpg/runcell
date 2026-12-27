@@ -192,9 +192,10 @@ export function useConnectAccount({
       if (outcome.status === 'failed') {
         update({ step: 'failed', reason: outcome.reason });
       } else if (!signal.aborted) {
-        update({ step: 'connected', account: outcome.account });
+        const account = withQuotas(outcome.account);
+        update({ step: 'connected', account });
         // Outside the catch: a failing listener is not a failed login.
-        listener.current?.(outcome.account);
+        listener.current?.(account);
       }
     },
     [endpoint],
