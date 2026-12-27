@@ -72,6 +72,9 @@ const THINKING_LEVELS: readonly PiThinkingLevel[] = [
 
 const TRANSPORTS: readonly PiTransport[] = ['auto', 'sse', 'websocket'];
 
+/** Longest delay a Node timer accepts; Pi hands the idle timeout to timers. */
+const MAX_TIMER_MS = 2_147_483_647;
+
 function validateThinkingLevel(
   value: unknown,
   label: string,
@@ -145,8 +148,17 @@ export function resolveAgentConfig(
   }
 
   const httpIdleTimeoutMs = options.pi?.httpIdleTimeoutMs;
-  if (httpIdleTimeoutMs !== undefined) {
-    validatePositiveInt(httpIdleTimeoutMs, '"pi.httpIdleTimeoutMs"');
+  if (
+    httpIdleTimeoutMs !== undefined &&
+    (!Number.isSafeInteger(httpIdleTimeoutMs) ||
+      httpIdleTimeoutMs < 1 ||
+      httpIdleTimeoutMs > MAX_TIMER_MS)
+  ) {
+    throw new InvalidOptionError(
+      `"pi.httpIdleTimeoutMs" must be an integer between 1 and ${MAX_TIMER_MS}, received: ${describeReceived(
+        httpIdleTimeoutMs,
+      )}`,
+    );
   }
 
   validateConcurrencyOptions(options.concurrency);
