@@ -75,9 +75,13 @@ export function loadPdfPageRenderer(): Promise<PdfPageRenderer | undefined> {
       pdfjs =
         (await import('pdfjs-dist/legacy/build/pdf.mjs')) as unknown as PdfJsModule;
       const require = createRequire(import.meta.url);
-      const pdfjsRoot = path
-        .dirname(require.resolve('pdfjs-dist/package.json'))
-        .replaceAll('\\', '/');
+      const pdfjsDirectory = path.dirname(
+        require.resolve('pdfjs-dist/package.json'),
+      );
+      const pdfjsRoot =
+        path.sep === '\\'
+          ? pdfjsDirectory.replaceAll('\\', '/')
+          : pdfjsDirectory;
       standardFontDataUrl = `${pdfjsRoot}/standard_fonts/`;
       cMapUrl = `${pdfjsRoot}/cmaps/`;
       wasmUrl = `${pdfjsRoot}/wasm/`;
