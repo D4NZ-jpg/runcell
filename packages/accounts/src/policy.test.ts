@@ -178,3 +178,138 @@ describe('subagents', () => {
     }
   });
 });
+
+describe('failover', () => {
+  const exhausted = () => new Error('usage limit');
+
+  it('records the failure but keeps the run when the policy forbids a move', async () => {
+    const { accounts, add, statuses } = setup({
+      failover: { allowStreaming: false },
+    });
+    await add('a');
+    const pool = poolOf(accounts);
+    const streaming = await pool.acquire(request({ streaming: true }));
+    await add('b');
+    await expect(
+      streaming.release({ error: exhausted(), answered: true }),
+    ).resolves.toEqual({ retry: false });
+    await expect(statuses()).resolves.toEqual({ a: 'exhausted', b: 'ready' });
+
+    const plain = await pool.acquire(request({ streaming: false }));
+    await expect(
+      plain.release({ error: exhausted(), answered: true }),
+    ).resolves.toEqual({ retry: true });
+    await expect(statuses()).resolves.toEqual({
+      a: 'exhausted',
+      b: 'exhausted',
+    });
+  });
+
+  it('moves a run at most maxAttempts times', async () => {
+    const { accounts, add } = setup({ failover: { maxAttempts: 2 } });
+    await add('a');
+    await add('b');
+    await add('c');
+    const pool = poolOf(accounts);
+    const first = await pool.acquire(request({ attempt: 1 }));
+    await expect(first.release({ error: exhausted() })).resolves.toEqual({
+      retry: true,
+    });
+    const second = await pool.acquire(
+      request({ attempt: 2, triedKeys: [first.key] }),
+    );
+    await expect(second.release({ error: exhausted() })).resolves.toEqual({
+      retry: false,
+    });
+  });
+
+  it('moves a run only on the failures of "on"', async () => {
+    const { accounts, add, fake, statuses } = setup({
+      failover: { on: ['exhausted'] },
+    });
+    await add('a');
+    await add('b');
+    const pool = poolOf(accounts);
+    const lost = await pool.acquire(request());
+    await lost.store.withLock(lost.key, () =>
+      Promise.resolve({ result: undefined }),
+    );
+    fake.revoke('a');
+    fake.revoke('b');
+    await expect(
+      lost.release({ error: new Error('refused') }),
+    ).resolves.toEqual({ retry: false });
+    const used = await pool.acquire(request());
+    await expect(used.release({ error: exhausted() })).resolves.toEqual({
+      retry: true,
+    });
+    expect(Object.values(await statuses()).sort()).toEqual([
+      'exhausted',
+      'login_lost',
+    ]);
+  });
+
+  it.each([
+    ['a thread', { allowThreadContinuation: false }, { continuesThread: true }],
+    ['a child run', { allowSubagents: false }, { parentRunId: 'parent' }],
+    ['an answered run', { requireNoAnswer: true }, { answered: true }],
+  ] as const)(
+    'keeps %s on its account when the policy says so',
+    async (_, failover, facts) => {
+      const { accounts, add } = setup({ failover });
+      await add('a');
+      await add('b');
+      const pool = poolOf(accounts);
+      const { answered, ...requested } = { answered: false, ...facts };
+      const kept = await pool.acquire(request(requested));
+      await expect(
+        kept.release({ error: exhausted(), answered }),
+      ).resolves.toEqual({ retry: false });
+      const moved = await pool.acquire(request());
+      await expect(
+        moved.release({ error: exhausted(), answered: false }),
+      ).resolves.toEqual({ retry: true });
+    },
+  );
+
+  it('applies to a login that this process cannot read', async () => {
+    const { accounts, add, another } = setup();
+    await add('a');
+    const wrong = poolOf(
+      another({ encryptionKey: 'wrong', failover: { allowStreaming: false } }),
+    );
+    const lease = await wrong.acquire(request({ streaming: true }));
+    const error = await lease.store
+      .withLock(lease.key, () => Promise.resolve({ result: undefined }))
+      .catch((e: unknown) => e);
+    await expect(lease.release({ error })).resolves.toEqual({ retry: false });
+    await expect(poolOf(accounts).acquire(request())).resolves.toBeDefined();
+  });
+
+  it('reports wrong settings at once', () => {
+    const base = { ...createDatabase(), encryptionKey: 'secret' };
+    for (const maxAttempts of [0, 1.5, Infinity, '2']) {
+      expect(() =>
+        // @ts-expect-error -- A number is required.
+        createAccounts({ ...base, failover: { maxAttempts } }),
+      ).toThrow('"failover.maxAttempts"');
+    }
+    expect(() =>
+      // @ts-expect-error -- The values are types.
+      createAccounts({ ...base, failover: { on: ['paused'] } }),
+    ).toThrow('"failover.on"');
+    expect(() =>
+      // @ts-expect-error -- A boolean is required.
+      createAccounts({ ...base, failover: { allowSubagents: 'no' } }),
+    ).toThrow('"failover.allowSubagents"');
+    for (const failover of [false, null, [], 2]) {
+      expect(() =>
+        // @ts-expect-error -- An object is required.
+        createAccounts({ ...base, failover }),
+      ).toThrow('"failover" must be an object');
+    }
+    expect(() =>
+      createAccounts({ ...base, failover: { maxAttempts: 1, on: [] } }),
+    ).not.toThrow();
+  });
+});

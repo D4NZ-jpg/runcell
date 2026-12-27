@@ -20,7 +20,13 @@ import {
   type AccountLimits,
 } from './limits.js';
 import { createHandler, type AccountsHandlerOptions } from './handler.js';
-import { validateSubagentPolicy, type SubagentPolicy } from './policy.js';
+import {
+  allowsMove,
+  validateFailoverPolicy,
+  validateSubagentPolicy,
+  type FailoverPolicy,
+  type SubagentPolicy,
+} from './policy.js';
 import {
   LoginRejectedError,
   type AccountFailure,
@@ -87,6 +93,11 @@ export interface AccountsOptions<W extends string = string> {
    * default nothing: it selects its own account, with its own workload.
    */
   subagents?: SubagentPolicy;
+  /**
+   * When a run moves to another account after its account failed. By default
+   * always, unless the run produced text or executed a tool.
+   */
+  failover?: FailoverPolicy;
   /**
    * Limits for the requests of each account, across all processes. Without
    * them, any number of runs can use an account at once.
@@ -223,6 +234,7 @@ export function createAccounts<W extends string = string>(
   }
   validateStrategy(strategy);
   const subagents = validateSubagentPolicy(options.subagents);
+  const failover = validateFailoverPolicy(options.failover);
   const validateWorkload = limits && validateLimits(limits);
   const db = openDatabase({ ...options, ensureSchema });
   const store = createPostgresCredentialStore({
@@ -512,7 +524,7 @@ export function createAccounts<W extends string = string>(
           // The next check reads the quota again.
           .catch(() => undefined);
       },
-      async release({ error }) {
+      async release({ error, answered = false }) {
         const running = (inFlight.get(row.id) ?? 1) - 1;
         if (running > 0) inFlight.set(row.id, running);
         else inFlight.delete(row.id);
@@ -523,7 +535,7 @@ export function createAccounts<W extends string = string>(
         if (causes.some(cause => cause instanceof CredentialDecryptError)) {
           // Only this process is known to have the wrong key.
           excludedUntil.set(row.id, Date.now() + EXCLUSION_MS);
-          return { retry: true };
+          return { retry: allowsMove(failover, request, { answered }) };
         }
         const failure = causes
           .map(cause => provider.classifyFailure(cause.message))
@@ -532,7 +544,7 @@ export function createAccounts<W extends string = string>(
         await settle(failure).catch(() => {
           excludedUntil.set(row.id, Date.now() + EXCLUSION_MS);
         });
-        return { retry: true };
+        return { retry: allowsMove(failover, request, { answered, failure }) };
       },
     };
     return lease;
