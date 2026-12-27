@@ -761,13 +761,13 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
       collectText(proc.stderr),
       proc.wait(),
     ]);
-    const displayCwd = normalizeVirtualPath(
+    const displayRoot = this.virtualDisplayRoot(
       options.workingDirectory ?? HOST_VIRTUAL_ROOT,
     );
     return {
       exitCode: waitResult.exitCode,
-      stdout: this.toVirtualOutput(stdout, displayCwd),
-      stderr: this.toVirtualOutput(stderr, displayCwd),
+      stdout: this.toVirtualOutput(stdout, displayRoot),
+      stderr: this.toVirtualOutput(stderr, displayRoot),
     };
   };
 
@@ -901,6 +901,21 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
     return segment.endsWith(this.sessionWorkspaceSuffix);
   }
 
+  // The virtual path that rootDir shows as in output: the session workspace
+  // alias when the command ran under it, otherwise the virtual root.
+  private virtualDisplayRoot(workingDirectory: string): string {
+    const virtualPath = normalizeVirtualPath(workingDirectory);
+    const [first] = virtualPath.slice(HOST_VIRTUAL_ROOT.length + 1).split('/');
+    if (
+      virtualPath.startsWith(`${HOST_VIRTUAL_ROOT}/`) &&
+      first !== undefined &&
+      this.isSessionWorkspace(first)
+    ) {
+      return `${HOST_VIRTUAL_ROOT}/${first}`;
+    }
+    return HOST_VIRTUAL_ROOT;
+  }
+
   private resolveInsideRoot(relativePath: string): string {
     return this.assertInsideRoot(
       path.resolve(this.settings.rootDir, relativePath),
@@ -919,8 +934,8 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
     return target;
   }
 
-  private toVirtualOutput(output: string, displayCwd: string): string {
-    return output.split(this.settings.rootDir).join(displayCwd);
+  private toVirtualOutput(output: string, displayRoot: string): string {
+    return output.split(this.settings.rootDir).join(displayRoot);
   }
 }
 

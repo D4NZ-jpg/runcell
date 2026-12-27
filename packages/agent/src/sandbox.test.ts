@@ -650,6 +650,33 @@ describe('host sandbox provider', () => {
     await expect(closed.wait()).resolves.toEqual({ exitCode: 0 });
   });
 
+  it('shows the working directory under its virtual root in command output', async () => {
+    const rootDir = await createHostRoot();
+    await mkdir(path.join(rootDir, 'src'));
+    const session = await createHostSession(rootDir);
+
+    await expect(
+      session.run({
+        command: 'pwd; pwd >&2',
+        workingDirectory: '/workspace/src',
+      }),
+    ).resolves.toEqual({
+      exitCode: 0,
+      stdout: '/workspace/src\n',
+      stderr: '/workspace/src\n',
+    });
+    await expect(
+      session.run({
+        command: 'pwd; pwd >&2',
+        workingDirectory: '/workspace/pi-test-session/src',
+      }),
+    ).resolves.toEqual({
+      exitCode: 0,
+      stdout: '/workspace/pi-test-session/src\n',
+      stderr: '/workspace/pi-test-session/src\n',
+    });
+  });
+
   it.each([
     [
       'a0b7c8d9-1234-4e5f-8a9b-0c1d2e3f4a5b',
