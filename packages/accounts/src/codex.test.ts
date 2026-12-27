@@ -147,6 +147,27 @@ describe('codexAccounts', () => {
     expect(requests).toHaveLength(1);
   });
 
+  it('checks an imported login that has no account id without a refresh', async () => {
+    const requests = stubFetch({ [USAGE]: () => usage(10, 20) });
+    const accounts = createAccounts({
+      ...createDatabase(),
+      encryptionKey: 'secret',
+    });
+    const { accountId, ...bare } = login('acc');
+    expect(accountId).toBe('acc');
+    await accounts.importAccount(
+      { name: 'acc', credential: bare },
+      { actor: 'dan' },
+    );
+
+    await expect(accounts.check()).resolves.toMatchObject({
+      accounts: [{ name: 'acc', status: 'ready', quota: { usedPercent: 20 } }],
+      failures: [],
+    });
+    expect(requests.map(request => request.url)).toEqual([USAGE]);
+    expect(requests[0]?.headers.get('chatgpt-account-id')).toBe('acc');
+  });
+
   it('separates a refused refresh from a failed one', async () => {
     let status = 401;
     stubFetch({

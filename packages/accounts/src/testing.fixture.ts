@@ -51,6 +51,27 @@ export function createDatabase() {
   };
 }
 
+/** `pool`, except that a query fails when `fail` returns an error for it. */
+export function faultyPool(
+  pool: PostgresPool,
+  fail: (sql: string) => Error | undefined,
+): PostgresPool {
+  return {
+    connect: async () => {
+      const client = await pool.connect();
+      return {
+        query: (sql, params) => {
+          const error = fail(sql);
+          return error ? Promise.reject(error) : client.query(sql, params);
+        },
+        release: () => {
+          client.release();
+        },
+      };
+    },
+  };
+}
+
 export function poolOf(
   accounts: Accounts,
   options?: { workload?: string },

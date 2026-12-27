@@ -1,11 +1,14 @@
-import type { PostgresPool } from '@runcell/postgres-credentials';
 import { CredentialError } from 'runcell';
 import { describe, expect, it, vi } from 'vitest';
-import { NoAccountAvailableError } from './accounts.js';
+import {
+  ExternalIdConflictError,
+  NoAccountAvailableError,
+} from './accounts.js';
 import type { QuotaReading } from './provider.js';
 import {
   accountsSql010,
   createDatabase,
+  faultyPool,
   HOUR,
   poolOf,
   setup,
@@ -134,23 +137,10 @@ describe('device login', () => {
   });
 
   it('reports the failed insert, not a failed cleanup after it', async () => {
-    const { pool } = createDatabase();
     let fail: (sql: string) => Error | undefined = () => undefined;
-    const faulty: PostgresPool = {
-      connect: async () => {
-        const client = await pool.connect();
-        return {
-          query: (sql, params) => {
-            const error = fail(sql);
-            return error ? Promise.reject(error) : client.query(sql, params);
-          },
-          release: () => {
-            client.release();
-          },
-        };
-      },
-    };
-    const { accounts, actor, fake, sql, tables } = setup({ pool: faulty });
+    const { accounts, actor, fake, sql, tables } = setup({
+      pool: faultyPool(createDatabase().pool, text => fail(text)),
+    });
     const insertError = new Error('insert failed');
     const readError = new Error('read failed');
     fail = text => {
@@ -218,6 +208,314 @@ describe('device login', () => {
       status: 'connected',
       account: { status: 'ready' },
     });
+  });
+});
+
+describe('import', () => {
+  it('adds an account from a stored login and lends it to runs', async () => {
+    const { accounts, actor, eventTypes, fake, sql, tables } = setup();
+    const credential = fake.issue('a');
+    const result = await accounts.importAccount(
+      { name: 'a', credential, externalId: 'ext-a', plan: 'team' },
+      { actor },
+    );
+
+    expect(result).toMatchObject({
+      created: true,
+      account: {
+        name: 'a',
+        provider: 'fake',
+        externalId: 'ext-a',
+        plan: 'team',
+        status: 'ready',
+      },
+    });
+    expect(eventTypes()).toEqual(['account.imported']);
+    const { rows } = await sql.query(
+      `SELECT * FROM ${tables.credentialsTable}`,
+    );
+    expect(JSON.stringify(rows)).not.toMatch(/access-|refresh-/);
+    const lease = await poolOf(accounts).acquire(request());
+    expect(lease.key).toBe(`account:${result.account.id}`);
+    const login = await lease.store.withLock(lease.key, current =>
+      Promise.resolve({ result: current?.fake }),
+    );
+    expect(login).toEqual(credential);
+  });
+
+  it('finds the account of a device login and keeps its newer login', async () => {
+    const { accounts, actor, add, eventTypes, fake, statuses } = setup();
+    const older = fake.issue('a');
+    const { id } = await add('a');
+    eventTypes();
+    const stored = async () => {
+      const lease = await poolOf(accounts).acquire(request());
+      const login = await lease.store.withLock(lease.key, current =>
+        Promise.resolve({ result: current?.fake }),
+      );
+      await lease.release({});
+      return login;
+    };
+    const imported = { name: 'a (old system)', credential: older };
+
+    const again = await accounts.importAccount(
+      { ...imported, externalId: 'ext-a' },
+      { actor },
+    );
+    expect(again).toMatchObject({
+      created: false,
+      account: { id, name: 'a', externalId: 'ext-a' },
+    });
+    await expect(stored()).resolves.not.toEqual(older);
+    await expect(
+      accounts.importAccount({ ...imported, externalId: 'ext-a' }, { actor }),
+    ).resolves.toMatchObject({ created: false, account: { id } });
+    expect(eventTypes()).toEqual([]);
+
+    fake.revoke('a');
+    await accounts.check();
+    await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
+    await expect(
+      accounts.importAccount(imported, { actor }),
+    ).resolves.toMatchObject({ created: false, account: { id } });
+    await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
+
+    const fresh = fake.issue('a');
+    await expect(
+      accounts.importAccount(
+        { ...imported, credential: fresh },
+        { actor, replaceLogin: true },
+      ),
+    ).resolves.toMatchObject({
+      created: false,
+      account: { id, status: 'ready' },
+    });
+    await expect(stored()).resolves.toEqual(fresh);
+    expect(eventTypes()).toEqual([
+      'account.login_lost',
+      'pool.empty',
+      'account.recovered',
+      'pool.recovered',
+      'account.reconnected',
+    ]);
+  });
+
+  it('tells that the pool can serve runs again', async () => {
+    const { accounts, actor, add, eventTypes, fake } = setup();
+    await add('a');
+    fake.revoke('a');
+    await accounts.check();
+    expect(eventTypes()).toEqual([
+      'account.added',
+      'account.login_lost',
+      'pool.empty',
+    ]);
+
+    await accounts.importAccount(
+      { name: 'b', credential: fake.issue('b'), disabled: true },
+      { actor },
+    );
+    expect(eventTypes()).toEqual(['account.imported']);
+    await accounts.importAccount(
+      { name: 'c', credential: fake.issue('c') },
+      { actor },
+    );
+    expect(eventTypes()).toEqual(['pool.recovered', 'account.imported']);
+  });
+
+  it('refuses an external id that belongs to another account', async () => {
+    const { accounts, actor, fake, sql, tables } = setup();
+    await accounts.importAccount(
+      { name: 'a', credential: fake.issue('a'), externalId: 'ext-a' },
+      { actor },
+    );
+
+    const taken = accounts.importAccount(
+      { name: 'b', credential: fake.issue('b'), externalId: 'ext-a' },
+      { actor },
+    );
+    await expect(taken).rejects.toThrow(ExternalIdConflictError);
+    await expect(taken).rejects.toThrow(/"ext-a" belongs to account/);
+    const other = accounts.importAccount(
+      { name: 'a', credential: fake.issue('a'), externalId: 'ext-other' },
+      { actor },
+    );
+    await expect(other).rejects.toThrow(ExternalIdConflictError);
+    await expect(other).rejects.toThrow(/has another external id/);
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [{ name: 'a', externalId: 'ext-a' }],
+    });
+    const { rows } = await sql.query(
+      `SELECT key FROM ${tables.credentialsTable} WHERE key LIKE 'account:%'`,
+    );
+    expect(rows).toHaveLength(1);
+  });
+
+  it.each([
+    ['a new account', undefined],
+    ['an account that exists', 'a'],
+  ])(
+    'refuses an external id that a simultaneous import of %s takes',
+    async (_, existing) => {
+      const { accounts, actor, add, fake, sql, tables } = setup();
+      if (existing) await add(existing);
+      const results = await Promise.allSettled(
+        ['a', 'b'].map(identity =>
+          accounts.importAccount(
+            {
+              name: identity,
+              credential: fake.issue(identity),
+              externalId: 'x',
+            },
+            { actor },
+          ),
+        ),
+      );
+
+      const [rejected] = results.filter(
+        (result): result is PromiseRejectedResult =>
+          result.status === 'rejected',
+      );
+      expect(results.map(({ status }) => status).sort()).toEqual([
+        'fulfilled',
+        'rejected',
+      ]);
+      expect(rejected?.reason).toBeInstanceOf(ExternalIdConflictError);
+      const { accounts: all } = await accounts.list();
+      expect(all.filter(({ externalId }) => externalId === 'x')).toHaveLength(
+        1,
+      );
+      const { rows } = await sql.query(
+        `SELECT key FROM ${tables.credentialsTable} WHERE key LIKE 'account:%'`,
+      );
+      expect(rows).toHaveLength(all.length);
+    },
+  );
+
+  it('keeps an imported account disabled', async () => {
+    const { accounts, actor, eventTypes, fake } = setup();
+    const { account } = await accounts.importAccount(
+      {
+        name: 'a',
+        credential: fake.issue('a'),
+        disabled: true,
+        disabledReason: 'moved',
+      },
+      { actor },
+    );
+
+    expect(account).toMatchObject({
+      status: 'disabled',
+      disabledReason: 'moved',
+    });
+    expect(eventTypes()).toEqual(['account.imported']);
+    await expect(poolOf(accounts).acquire(request())).rejects.toThrow(
+      NoAccountAvailableError,
+    );
+    await expect(accounts.enable(account.id, { actor })).resolves.toMatchObject(
+      { status: 'ready' },
+    );
+  });
+
+  it('stores no login for an account that could not be imported', async () => {
+    const { accounts, actor, fake, sql, tables } = setup();
+    await expect(
+      accounts.importAccount(
+        { name: 'bad\0name', credential: fake.issue('a') },
+        { actor },
+      ),
+    ).rejects.toThrow();
+    const { rows } = await sql.query(
+      `SELECT key FROM ${tables.credentialsTable} WHERE key LIKE 'account:%'`,
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it('removes a login left by an import that lost the database', async () => {
+    let fail: (sql: string) => Error | undefined = () => undefined;
+    const { accounts, actor, fake, sql, tables } = setup({
+      pool: faultyPool(createDatabase().pool, text => fail(text)),
+    });
+    const stored = async () => {
+      const { rows } = await sql.query(
+        `SELECT key FROM ${tables.credentialsTable} WHERE key LIKE 'account:%'`,
+      );
+      return rows.length;
+    };
+    const down = new Error('database down');
+    fail = text =>
+      text.startsWith(`INSERT INTO "${tables.table}"`) ||
+      text.includes('WHERE id = $1')
+        ? down
+        : undefined;
+    await expect(
+      accounts.importAccount(
+        { name: 'a', credential: fake.issue('a') },
+        { actor },
+      ),
+    ).rejects.toBe(down);
+    await expect(stored()).resolves.toBe(1);
+
+    fail = () => undefined;
+    const imported = { name: 'b', credential: fake.issue('b') };
+    // The login may belong to an import that is still running.
+    await accounts.importAccount(imported, { actor });
+    await expect(stored()).resolves.toBe(2);
+    await sql.query(
+      `UPDATE "${tables.table}_state" SET at = now() - interval '2 hours'`,
+    );
+    await expect(
+      accounts.importAccount(imported, { actor }),
+    ).resolves.toMatchObject({ created: false });
+    await expect(stored()).resolves.toBe(1);
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [{ name: 'b', status: 'ready' }],
+    });
+    const { rows } = await sql.query(
+      `SELECT key FROM "${tables.table}_state" WHERE key LIKE 'adding:%'`,
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it('leaves the logins of another accounts table alone', async () => {
+    const { accounts, actor, add, another, fake, sql, tables } = setup();
+    await add('a');
+    await sql.query(
+      `UPDATE ${tables.credentialsTable} SET updated_at = now() - interval '2 hours'`,
+    );
+    const other = another({ table: `${tables.table}_other` });
+
+    await other.importAccount(
+      { name: 'b', credential: fake.issue('b') },
+      { actor },
+    );
+    await expect(accounts.check()).resolves.toMatchObject({
+      accounts: [{ name: 'a', status: 'ready' }],
+      failures: [],
+    });
+    const { rows } = await sql.query(
+      `SELECT key FROM ${tables.credentialsTable} WHERE key LIKE 'account:%'`,
+    );
+    expect(rows).toHaveLength(2);
+  });
+
+  it('needs a provider that names the account of a login', async () => {
+    const { accounts, actor, fake } = setup();
+    const provider = { ...fake.provider };
+    delete provider.identityOf;
+    const unable = setup({ providers: [provider] });
+    await expect(
+      unable.accounts.importAccount(
+        { name: 'a', credential: fake.issue('a') },
+        { actor },
+      ),
+    ).rejects.toThrow('Provider "fake" cannot import logins.');
+    await expect(
+      accounts.importAccount(
+        { name: 'a', credential: { ...fake.issue('a'), accountId: '' } },
+        { actor },
+      ),
+    ).rejects.toThrow('The login names no fake account.');
   });
 });
 

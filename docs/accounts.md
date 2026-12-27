@@ -176,6 +176,49 @@ A custom `AccountProvider` reports its windows in `QuotaReading.windows`. A
 reading without them is one window, whose length is known when the reading
 has both `startsAt` and `resetsAt`.
 
+## Import accounts
+
+To move accounts from another system, pass their logins to `importAccount`.
+It adds the account without a device login and sends `account.imported`. There
+is no HTTP route for it.
+
+```ts
+const { account, created } = await accounts.importAccount(
+  {
+    name: 'Team 3',
+    credential: { type: 'oauth', access, refresh, expires, accountId },
+    externalId: 'old-system:17',
+    disabled: false,
+    plan: 'pro',
+  },
+  { actor: 'migration' },
+);
+```
+
+`credential` is the stored login: `access`, `refresh`, `expires` in epoch
+milliseconds and, for Codex, `accountId`, the ChatGPT account id. When
+`accountId` is missing, it is read from the access token. `externalId` is your
+reference of the account, unique for each provider, and shown on the account.
+`disabled` and `disabledReason` keep the account out, as `disable()` does.
+`plan` is shown until the first check reads it. An import does not contact the
+provider: the account is `ready`, and the next `check()` reads its quota and
+finds logins that the provider refuses.
+
+The provider account is matched by its id, as for a device login, so an import
+can run again. An account that exists, whether imported or connected through
+the panel, is returned with `created: false`. Its stored login stays, because
+it may be newer than the one you pass, and so does its status. Pass
+`{ actor, replaceLogin: true }` to replace the login; that also reconnects an
+account whose login is lost. The external id is set on an account that has
+none. An external id that belongs to another account, or an account that has
+another external id, fails the import with `ExternalIdConflictError`.
+
+**Stop the old system first.** A refresh token works once: Codex refuses one
+that was used before. When the old system and this package hold copies of the
+same login, the first of them to refresh breaks the other, and the account
+ends up as `login_lost`. Stop the old system's use of an account before you
+import it, and do not copy the login back.
+
 ## Status
 
 | Status       | Meaning                                     | What to do                 |
@@ -192,13 +235,13 @@ the others. That process skips the account for five minutes.
 
 ## Events
 
-| Event                                                                         | When                                         |
-| ----------------------------------------------------------------------------- | -------------------------------------------- |
-| `account.quota_low`                                                           | The account used 90 % of its quota.          |
-| `account.exhausted`, `account.login_lost`, `account.unreadable`               | The account stopped working.                 |
-| `account.recovered`                                                           | It works again.                              |
-| `pool.empty`, `pool.recovered`                                                | No account can serve runs, or one can again. |
-| `account.added`, `account.reconnected`, `account.enabled`, `account.disabled` | Someone changed it. Has `actor`.             |
+| Event                                                                                             | When                                         |
+| ------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| `account.quota_low`                                                                               | The account used 90 % of its quota.          |
+| `account.exhausted`, `account.login_lost`, `account.unreadable`                                   | The account stopped working.                 |
+| `account.recovered`                                                                               | It works again.                              |
+| `pool.empty`, `pool.recovered`                                                                    | No account can serve runs, or one can again. |
+| `account.added`, `account.imported`, `account.reconnected`, `account.enabled`, `account.disabled` | Someone changed it. Has `actor`.             |
 
 State changes are sent once across all processes. If `onEvent` rejects, the
 next check sends the event again. Keep an audit log by storing the events that

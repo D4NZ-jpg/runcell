@@ -114,6 +114,25 @@ export interface CheckResult extends AccountsSnapshot {
   failures: { accountId: string; error: unknown }[];
 }
 
+/** A login that exists, with the account's details from the old system. */
+export interface AccountImport {
+  name: string;
+  /** Defaults to the first provider. */
+  provider?: string;
+  credential: OAuthCredential;
+  /** Reference of the old system. Unique for each provider. */
+  externalId?: string;
+  disabled?: boolean;
+  disabledReason?: string;
+  plan?: string;
+}
+
+export interface ImportResult {
+  account: Account;
+  /** `false` when the provider account was already there. */
+  created: boolean;
+}
+
 export interface Accounts<W extends string = string> {
   /**
    * Credential source for `createAgent`: picks an account for each run.
@@ -133,6 +152,19 @@ export interface Accounts<W extends string = string> {
   enable(accountId: string, options: ActionContext): Promise<Account>;
   startLogin(target: LoginTarget, options: ActionContext): Promise<DeviceLogin>;
   pollLogin(loginId: string, options: ActionContext): Promise<LoginProgress>;
+  /**
+   * Add an account whose login exists already. When the provider account is
+   * known, returns it and keeps its stored login, unless `replaceLogin` is
+   * set. Stop the old system from using the login first: a refresh token
+   * works once, so the first refresh of one copy breaks the other.
+   *
+   * @throws {ExternalIdConflictError} when the external id and the login
+   * name different accounts.
+   */
+  importAccount(
+    login: AccountImport,
+    options: ActionContext & { replaceLogin?: boolean },
+  ): Promise<ImportResult>;
   /** Route handlers for the React hooks. */
   handler(options: AccountsHandlerOptions): ReturnType<typeof createHandler>;
 }
@@ -156,6 +188,14 @@ export class AccountNotFoundError extends Error {
   constructor(accountId: string) {
     super(`Account ${JSON.stringify(accountId)} does not exist.`);
     this.name = 'AccountNotFoundError';
+  }
+}
+
+/** The external id and the login of an import name different accounts. */
+export class ExternalIdConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ExternalIdConflictError';
   }
 }
 
@@ -598,50 +638,151 @@ export function createAccounts<W extends string = string>(
     return { ...(await list()), failures };
   };
 
+  /** Replace the login of an account that exists. */
+  const reconnect = async (
+    row: AccountRow,
+    blob: AuthBlob,
+    plan: string | null,
+  ) => {
+    await store.replace(keyOf(row.id), blob, { overwriteUnreadable: true });
+    await db.setReconnected(row.id, plan);
+    excludedUntil.delete(row.id);
+  };
+
   const saveLogin = async (
     { target }: PendingLogin,
     provider: AccountProvider,
     login: Extract<LoginPoll, { status: 'complete' }>,
   ): Promise<{ accountId: string } | { reason: LoginFailure }> => {
-    const identity = createHash('sha256').update(login.identity).digest('hex');
+    const identity = hashOf(login.identity);
     const blob: AuthBlob = { [provider.id]: login.credential };
     const plan = login.plan ?? null;
     if ('accountId' in target) {
       const row = await find(target.accountId);
       if (row.identity !== identity) return { reason: 'different_account' };
-      await store.replace(keyOf(row.id), blob, { overwriteUnreadable: true });
-      await db.setReconnected(row.id, plan);
-      excludedUntil.delete(row.id);
+      await reconnect(row, blob, plan);
       return { accountId: row.id };
     }
-    const accountId = randomUUID();
     const isKnown = (await db.accounts()).some(
       row => row.provider === provider.id && row.identity === identity,
     );
     if (isKnown) return { reason: 'already_added' };
-    // Save the login first, so a listed account always has one.
-    await store.replace(keyOf(accountId), blob);
-    const isAdded = await db
-      .addAccount({
-        id: accountId,
+    const accountId = await createAccount(
+      {
         provider: provider.id,
         name: target.name ?? login.label ?? `Account ${identity.slice(0, 6)}`,
         identity,
         plan,
-      })
+      },
+      blob,
+    );
+    return accountId ? { accountId } : { reason: 'already_added' };
+  };
+
+  /**
+   * Save the login first, so a listed account always has one. Returns no id
+   * when the provider account was added meanwhile.
+   */
+  const createAccount = async (
+    account: Omit<Parameters<typeof db.addAccount>[0], 'id'>,
+    blob: AuthBlob,
+  ): Promise<string | undefined> => {
+    const accountId = randomUUID();
+    await db.setAdding(accountId);
+    await store.replace(keyOf(accountId), blob);
+    const isAdded = await db
+      .addAccount({ id: accountId, ...account })
       .catch(async (error: unknown) => {
         // The insert may have gone through before the connection failed.
-        // When that cannot be checked, the login stays.
+        // When that cannot be checked, the login stays until an import
+        // finds it abandoned.
         const forget = async () => {
           const [row] = await db.accounts(accountId);
           if (!row) await db.deleteCredentials(keyOf(accountId));
+          await db.clearAdding(accountId);
         };
         await forget().catch(() => undefined);
         throw error;
       });
-    if (isAdded) return { accountId };
-    await db.deleteCredentials(keyOf(accountId));
-    return { reason: 'already_added' };
+    if (!isAdded) await db.deleteCredentials(keyOf(accountId));
+    // A sweep drops a mark that stays, so it cannot fail the login.
+    await db.clearAdding(accountId).catch(() => undefined);
+    return isAdded ? accountId : undefined;
+  };
+
+  const importAccount: Accounts['importAccount'] = async (
+    login,
+    { actor, replaceLogin = false },
+  ) => {
+    const provider = providerOf(login.provider ?? providers[0]?.id ?? '');
+    if (!provider.identityOf) {
+      throw new Error(`Provider "${provider.id}" cannot import logins.`);
+    }
+    const named = provider.identityOf(login.credential);
+    if (!named) throw new Error(`The login names no ${provider.id} account.`);
+    const identity = hashOf(named);
+    const blob: AuthBlob = { [provider.id]: login.credential };
+    const plan = login.plan ?? null;
+    const { externalId } = login;
+    /** A simultaneous import took the external id. */
+    const orTaken = (error: unknown): never => {
+      if (!db.isExternalIdTaken(error)) throw error;
+      throw new ExternalIdConflictError(
+        `External id ${JSON.stringify(externalId)} belongs to another account.`,
+      );
+    };
+    await db.deleteOrphanLogins();
+    const rows = (await db.accounts()).filter(
+      row => row.provider === provider.id,
+    );
+    const known = rows.find(row => row.identity === identity);
+    const taken =
+      externalId === undefined
+        ? undefined
+        : rows.find(row => row.externalId === externalId);
+    if (taken && taken !== known) {
+      throw new ExternalIdConflictError(
+        `External id ${JSON.stringify(externalId)} belongs to account ${JSON.stringify(taken.id)}.`,
+      );
+    }
+    if (known) {
+      if (
+        externalId !== undefined &&
+        !(await db.setExternalId(known.id, externalId).catch(orTaken))
+      ) {
+        throw new ExternalIdConflictError(
+          `Account ${JSON.stringify(known.id)} has another external id.`,
+        );
+      }
+      if (replaceLogin) {
+        await reconnect(known, blob, plan);
+        await announce(known.id);
+      }
+      const account = toAccount(await find(known.id));
+      if (replaceLogin) {
+        await emit({ type: 'account.reconnected', account, actor });
+      }
+      return { account, created: false };
+    }
+    const accountId = await createAccount(
+      {
+        provider: provider.id,
+        name: login.name,
+        identity,
+        plan,
+        ...(externalId === undefined ? {} : { externalId }),
+        ...(login.disabled
+          ? { disabled: { reason: login.disabledReason ?? null } }
+          : {}),
+      },
+      blob,
+    ).catch(orTaken);
+    // Another import added the provider account first.
+    if (!accountId) return importAccount(login, { actor, replaceLogin });
+    await announce(accountId);
+    const account = toAccount(await find(accountId));
+    await emit({ type: 'account.imported', account, actor });
+    return { account, created: true };
   };
 
   /** Read and update a pending login under its lock. */
@@ -774,6 +915,7 @@ export function createAccounts<W extends string = string>(
     check,
     startLogin,
     pollLogin,
+    importAccount,
 
     async disable(accountId, { actor, reason }) {
       const isChanged = await db.setDisabled(accountId, reason);
@@ -827,6 +969,8 @@ function waiting(pollIntervalMs: number) {
 
 const keyOf = (accountId: string) => `account:${accountId}`;
 const loginKeyOf = (loginId: string) => `login:${loginId}`;
+const hashOf = (identity: string) =>
+  createHash('sha256').update(identity).digest('hex');
 
 function oauthOf(
   blob: AuthBlob | undefined,
@@ -961,6 +1105,7 @@ function toAccount(row: AccountRow): Account {
     name: row.name,
     provider: row.provider,
     status,
+    externalId: row.externalId,
     plan: row.plan,
     quota: quota ? toQuota(quota) : null,
     quotas: windows.map(window => ({

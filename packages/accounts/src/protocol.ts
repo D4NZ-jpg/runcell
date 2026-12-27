@@ -33,6 +33,8 @@ export interface Account {
   name: string;
   provider: string;
   status: AccountStatus;
+  /** Reference of the system the account was imported from. */
+  externalId: string | null;
   plan: string | null;
   /**
    * The window of `quotas` that blocks first: the full one that blocks
