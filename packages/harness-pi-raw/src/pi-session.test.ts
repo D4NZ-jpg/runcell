@@ -593,12 +593,15 @@ describe('createPiSession', () => {
       abortSignal: controller.signal,
     });
     let settled = false;
-    void control.done.then(() => {
+    const observeSettled = () => {
       settled = true;
-    });
+    };
+    control.done.then(observeSettled, observeSettled);
 
     controller.abort(PI_SILENT_TURN_ABORT_REASON);
     await vi.waitFor(() => expect(abort).toHaveBeenCalledTimes(1));
+    // Let any settlement queued by the abort run before checking.
+    await new Promise(resolve => setImmediate(resolve));
     expect(settled).toBe(false);
 
     prompt.reject(new DOMException('This operation was aborted', 'AbortError'));
