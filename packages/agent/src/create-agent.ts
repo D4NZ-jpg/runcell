@@ -95,9 +95,7 @@ export function resolveAgentConfig(
   const maxRepairs = options.maxRepairs ?? 1;
   if (!Number.isInteger(maxRepairs) || maxRepairs < 0) {
     throw new InvalidOptionError(
-      `"maxRepairs" must be a non-negative integer, received: ${String(
-        options.maxRepairs,
-      )}`,
+      `"maxRepairs" must be a non-negative integer, received: ${describeReceived(maxRepairs)}`,
     );
   }
 
@@ -233,15 +231,17 @@ export function validateRunOptions(
   }
 }
 
+function describeReceived(value: unknown): string {
+  return value !== null &&
+    (typeof value === 'object' || typeof value === 'function')
+    ? typeof value
+    : String(value);
+}
+
 function validatePositiveInt(value: unknown, label: string): void {
   if (!Number.isSafeInteger(value) || (value as number) < 1) {
-    const received =
-      value !== null &&
-      (typeof value === 'object' || typeof value === 'function')
-        ? typeof value
-        : String(value);
     throw new InvalidOptionError(
-      `${label} must be a positive integer, received: ${received}`,
+      `${label} must be a positive integer, received: ${describeReceived(value)}`,
     );
   }
 }

@@ -177,6 +177,20 @@ describe('resolveAgentConfig', () => {
 });
 
 describe('createAgent', () => {
+  it('rejects an uncoercible maxRepairs with InvalidOptionError', () => {
+    const runtime = createRuntimeMock();
+    const options = {
+      model: 'm',
+      maxRepairs: JSON.parse('{"toString": null}') as number,
+    };
+
+    expect(() => createAgent(options, { runtime })).toThrow(InvalidOptionError);
+    expect(() => createAgent(options, { runtime })).toThrow(
+      '"maxRepairs" must be a non-negative integer, received: object',
+    );
+    expect(runtime.calls).toHaveLength(0);
+  });
+
   it('validates run options before execution', async () => {
     const runtime = createRuntimeMock();
     const agent = createAgent(
