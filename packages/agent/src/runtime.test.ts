@@ -2066,6 +2066,55 @@ describe('defaultRuntime', () => {
       expect(released).toHaveLength(2);
       expect(errors).toHaveLength(1);
     });
+
+    describe('transport', () => {
+      function observingPool(observe: boolean): CredentialPool {
+        return {
+          acquire: () =>
+            Promise.resolve({
+              key: 'a',
+              store: { withLock: vi.fn() },
+              ...(observe ? { onResponse: vi.fn() } : {}),
+              release: () => Promise.resolve(undefined),
+            }),
+        };
+      }
+
+      async function settingsWithPool(
+        pool: CredentialPool,
+        pi: AgentOptions['pi'] = {},
+      ) {
+        const state = installRuntimeMocks([answer]);
+        const runtime = await loadRuntime();
+        await runtime.run(
+          createRuntimeInput(z.object({ ok: z.boolean() }), {
+            agentOptions: { pi },
+            config: { credentials: { mode: 'pool', pool } },
+          }),
+        );
+        return state.piSettings[0] as Record<string, unknown>;
+      }
+
+      it('uses sse when the lease observes responses', async () => {
+        const settings = await settingsWithPool(observingPool(true));
+
+        expect(settings).toMatchObject({ transport: 'sse' });
+      });
+
+      it('keeps the Pi default when the lease does not observe responses', async () => {
+        const settings = await settingsWithPool(observingPool(false));
+
+        expect('transport' in settings).toBe(false);
+      });
+
+      it('lets an explicit transport win over the observing default', async () => {
+        const settings = await settingsWithPool(observingPool(true), {
+          transport: 'websocket',
+        });
+
+        expect(settings).toMatchObject({ transport: 'websocket' });
+      });
+    });
   });
 
   it.each([

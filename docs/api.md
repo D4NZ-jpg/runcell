@@ -56,8 +56,12 @@ unset, Pi's default for that model applies. Invalid values make
 
 `transport` picks the provider transport for providers that have more than
 one; today that is OpenAI Codex, where `'auto'` tries a WebSocket first and
-falls back to SSE. Other providers ignore it. When unset, Pi's `'auto'`
-applies.
+falls back to SSE. Other providers ignore it. When unset, runs on a
+[credential pool](./credentials.md#credential-pool) whose lease has
+`onResponse` use `'sse'`, because a WebSocket reports no responses to the pool;
+all other runs use Pi's `'auto'`. An explicit value always wins, so `'auto'`
+and `'websocket'` hide the status, quota headers and `Retry-After` of Codex
+responses from the pool.
 
 `httpIdleTimeoutMs` is the number of milliseconds a provider HTTP request may
 stay idle before Pi aborts it, a positive integer. When unset, Pi's own idle
