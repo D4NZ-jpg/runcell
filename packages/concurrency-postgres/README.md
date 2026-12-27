@@ -58,7 +58,8 @@ takes these options:
 
 - Each allocation is one short transaction that holds the limiter's row
   lock. The transaction uses the allocation algorithm that all RunCell
-  limiters share. Two workers can never grant the same slot.
+  limiters share. It runs at `READ COMMITTED`, whatever the database's
+  default isolation level. Two workers can never grant the same slot.
 - The limiter holds no transaction or connection while a request waits or
   while a provider request runs.
 - Only one worker at a time allocates. The other workers use `SKIP LOCKED`

@@ -283,7 +283,10 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     const client = await db.connect();
     let discard: Error | undefined;
     try {
-      await client.query('BEGIN');
+      // Allocation must see the grants that other workers committed while
+      // this transaction waited for the row lock, whatever the database's
+      // default isolation level.
+      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
       const result = await fn(client);
       await client.query('COMMIT');
       return result;
