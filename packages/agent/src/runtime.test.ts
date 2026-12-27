@@ -23,6 +23,7 @@ import type {
   AgentOptions,
   AgentSchema,
   ChangedFile,
+  CredentialSelectedEvent,
   FinishEvent,
   ModelRequestEvent,
   RepairEvent,
@@ -2122,6 +2123,343 @@ describe('defaultRuntime', () => {
 
         expect(settings).toMatchObject({ transport: 'websocket' });
       });
+    });
+
+    const runFacts = ({
+      attempt,
+      parentRunId,
+      parent,
+      streaming,
+      continuesThread,
+    }: CredentialLeaseRequest) => ({
+      attempt,
+      parentRunId,
+      parent,
+      streaming,
+      continuesThread,
+    });
+
+    it('numbers the attempts and describes the run to the pool', async () => {
+      installRuntimeMocks([failWith('usage limit'), answer]);
+      const { pool, requests } = createPool(['a', 'b']);
+
+      const { outcome } = await runWithPool(pool);
+
+      expect(outcome).toEqual({ data: { ok: true } });
+      expect(requests.map(runFacts)).toEqual([
+        {
+          attempt: 1,
+          parent: undefined,
+          parentRunId: undefined,
+          streaming: false,
+          continuesThread: false,
+        },
+        {
+          attempt: 2,
+          parent: undefined,
+          parentRunId: undefined,
+          streaming: false,
+          continuesThread: false,
+        },
+      ]);
+    });
+
+    it('tells the pool that the run streams and continues a thread', async () => {
+      installRuntimeMocks([answer]);
+      const { pool, requests } = createPool(['a']);
+      const { threadFromJSON } = await import('./thread.js');
+      const thread = threadFromJSON({
+        version: 1,
+        id: 'chat',
+        messages: [
+          { role: 'user', content: 'hi', createdAt: '2026-01-01T00:00:00Z' },
+        ],
+      });
+      const runtime = await loadRuntime();
+
+      await runtime.run({
+        ...createRuntimeInput(z.object({ ok: z.boolean() }), {
+          config: { credentials: { mode: 'pool', pool } },
+          runOptions: { thread },
+        }),
+        onTextDelta: () => undefined,
+      });
+
+      expect(requests.map(runFacts)).toEqual([
+        {
+          attempt: 1,
+          parent: undefined,
+          parentRunId: undefined,
+          streaming: true,
+          continuesThread: true,
+        },
+      ]);
+    });
+
+    it('tells the pool whether the model answered on each login', async () => {
+      const modelAnswered = (agent: TestHarnessAgent) => {
+        const settings = agent.settings.harness.settings as {
+          onProviderRequest?: (event: unknown) => void;
+        };
+        settings.onProviderRequest?.({
+          requestId: 'r1',
+          model: { provider: 'anthropic', id: 'test' },
+          outcome: 'completed',
+          durationMs: 1,
+        });
+      };
+      installRuntimeMocks([
+        failWith('usage limit'),
+        agent => {
+          modelAnswered(agent);
+          return failWith('overloaded')();
+        },
+        agent => {
+          modelAnswered(agent);
+          return answer(agent);
+        },
+      ]);
+      const answered: (boolean | undefined)[] = [];
+      const pool: CredentialPool = {
+        acquire: ({ attempt }) =>
+          Promise.resolve({
+            key: `login-${attempt}`,
+            store: { withLock: vi.fn() },
+            release: outcome => {
+              answered.push(outcome.answered);
+              return Promise.resolve({ retry: true });
+            },
+          }),
+      };
+
+      const { outcome } = await runWithPool(pool);
+
+      expect(outcome).toEqual({ data: { ok: true } });
+      expect(answered).toEqual([false, true, true]);
+    });
+
+    const accountPool = (keys: string[], retry = true) => {
+      const requests: CredentialLeaseRequest[] = [];
+      const pool: CredentialPool = {
+        acquire: async request => {
+          requests.push(request);
+          const key = keys[requests.length - 1];
+          if (key === undefined) {
+            const { CredentialError } = await import('./errors.js');
+            throw new CredentialError('no login available');
+          }
+          return {
+            key,
+            store: { withLock: vi.fn() },
+            // Whatever else the pool puts on the account stays in the pool.
+            account: { id: `${key}-id`, name: key, token: 'secret' },
+            release: () => Promise.resolve({ retry }),
+          };
+        },
+      };
+      return { pool, requests };
+    };
+    /** The selection events with the cause reduced to its message. */
+    const selections = (selected: CredentialSelectedEvent[]) =>
+      selected.map(({ previous, ...event }) => ({
+        ...event,
+        previous: previous && {
+          account: previous.account,
+          cause: (previous.cause as Error).message,
+        },
+      }));
+
+    it('reports every selected login with its account', async () => {
+      installRuntimeMocks([failWith('usage limit'), answer]);
+      const { pool, requests } = accountPool(['a', 'b']);
+      const selected: CredentialSelectedEvent[] = [];
+      const runtime = await loadRuntime();
+
+      const result = await runtime.run(
+        createRuntimeInput(z.object({ ok: z.boolean() }), {
+          agentOptions: {
+            events: { onCredentialSelected: event => selected.push(event) },
+          },
+          config: { credentials: { mode: 'pool', pool } },
+          runOptions: {
+            events: { onCredentialSelected: event => selected.push(event) },
+          },
+        }),
+      );
+
+      const first = {
+        runId: requests[0]?.runId,
+        parentRunId: undefined,
+        provider: 'anthropic',
+        attempt: 1,
+        account: { id: 'a-id', name: 'a' },
+        previous: undefined,
+      };
+      const second = {
+        ...first,
+        attempt: 2,
+        account: { id: 'b-id', name: 'b' },
+        previous: { account: { id: 'a-id', name: 'a' }, cause: 'usage limit' },
+      };
+      // Agent-level and run-level listeners both hear each selection.
+      expect(selections(selected)).toEqual([first, first, second, second]);
+      expect(result.account).toEqual({ id: 'b-id', name: 'b' });
+    });
+
+    it.each([
+      {
+        move: 'the pool refuses a retry',
+        failure: '401 Unauthorized',
+        primary: () => accountPool(['a'], false),
+      },
+      {
+        move: 'the pool has no login left',
+        failure: 'usage limit',
+        primary: () => accountPool(['a']),
+      },
+    ])(
+      'keeps the selection history when $move and the chain moves to the next pool',
+      async ({ failure, primary }) => {
+        installRuntimeMocks([failWith(failure), answer]);
+        const first = primary();
+        const backup = accountPool(['b']);
+        const selected: CredentialSelectedEvent[] = [];
+        const runtime = await loadRuntime();
+
+        const result = await runtime.run(
+          createRuntimeInput(z.object({ ok: z.boolean() }), {
+            agentOptions: {
+              events: { onCredentialSelected: event => selected.push(event) },
+            },
+            config: {
+              credentials: {
+                mode: 'chain',
+                sources: [
+                  { mode: 'pool', pool: first.pool },
+                  { mode: 'pool', pool: backup.pool },
+                ],
+              },
+            },
+          }),
+        );
+
+        expect(result.account).toEqual({ id: 'b-id', name: 'b' });
+        // The second pool starts its own tried keys at a later attempt.
+        expect(backup.requests.map(r => [r.attempt, r.triedKeys])).toEqual([
+          [2, []],
+        ]);
+        expect(selections(selected)).toEqual([
+          {
+            runId: first.requests[0]?.runId,
+            parentRunId: undefined,
+            provider: 'anthropic',
+            attempt: 1,
+            account: { id: 'a-id', name: 'a' },
+            previous: undefined,
+          },
+          {
+            runId: first.requests[0]?.runId,
+            parentRunId: undefined,
+            provider: 'anthropic',
+            attempt: 2,
+            account: { id: 'b-id', name: 'b' },
+            previous: { account: { id: 'a-id', name: 'a' }, cause: failure },
+          },
+        ]);
+      },
+    );
+
+    it('names the account that served the final attempt on the failure', async () => {
+      installRuntimeMocks([
+        () => [
+          { type: 'text-delta', text: 'partial' },
+          { type: 'error', error: new Error('usage limit') },
+        ],
+      ]);
+      const { pool } = accountPool(['a']);
+      const runtime = await loadRuntime();
+
+      const failure = await runtime
+        .run(
+          createRuntimeInput(z.object({ ok: z.boolean() }), {
+            config: { credentials: { mode: 'pool', pool } },
+          }),
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error as Error & { account?: unknown },
+        );
+
+      expect(failure?.message).toBe('usage limit');
+      expect(failure?.account).toEqual({ id: 'a-id', name: 'a' });
+    });
+
+    it("gives a child the parent's lease of the same pool and provider", async () => {
+      installRuntimeMocks([answer, answer, answer]);
+      const { pool, requests } = accountPool(['a', 'b', 'c']);
+      const { createRunContext, runInContext } =
+        await import('./run-context.js');
+      const runtime = await loadRuntime();
+      const parent = createRunContext({
+        concurrency: undefined,
+        runConcurrency: undefined,
+        timeoutMs: undefined,
+        signal: undefined,
+      });
+      const runAsChild = (held: typeof parent.context.credentialLease) => {
+        parent.context.credentialLease = held;
+        return runInContext(parent.context, () =>
+          runtime.run(
+            createRuntimeInput(z.object({ ok: z.boolean() }), {
+              config: { credentials: { mode: 'pool', pool } },
+            }),
+          ),
+        );
+      };
+
+      await runAsChild({
+        pool,
+        provider: 'anthropic',
+        key: 'parent-login',
+        workload: 'background',
+      });
+      await runAsChild({
+        pool: { acquire: request => pool.acquire(request) },
+        provider: 'anthropic',
+        key: 'other-pool',
+        workload: undefined,
+      });
+      await runAsChild({
+        pool,
+        provider: 'openai',
+        key: 'other-provider',
+        workload: undefined,
+      });
+
+      expect(requests.map(runFacts)).toEqual([
+        {
+          attempt: 1,
+          parent: { key: 'parent-login', workload: 'background' },
+          parentRunId: parent.context.runId,
+          streaming: false,
+          continuesThread: false,
+        },
+        {
+          attempt: 1,
+          parent: undefined,
+          parentRunId: parent.context.runId,
+          streaming: false,
+          continuesThread: false,
+        },
+        {
+          attempt: 1,
+          parent: undefined,
+          parentRunId: parent.context.runId,
+          streaming: false,
+          continuesThread: false,
+        },
+      ]);
+      parent.dispose();
     });
   });
 

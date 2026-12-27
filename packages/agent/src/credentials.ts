@@ -36,14 +36,45 @@ export interface CredentialStore {
   ): Promise<T>;
 }
 
-/** What a {@link CredentialPool} needs to pick a login for a run. */
+/**
+ * What a {@link CredentialPool} needs to pick a login for a run. Runcell
+ * sets every field; the facts about the run are optional in the type so
+ * that code which calls a pool directly keeps compiling.
+ */
 export interface CredentialLeaseRequest {
   /** Provider id: the model prefix, for example `openai-codex`. */
   provider: string;
   runId: string;
-  /** Keys of the leases this run already tried. Do not return them again. */
+  /** The run whose tool started this run, when this run is a child. */
+  parentRunId?: string;
+  /**
+   * 1 for the run's first lease, one more for each later lease, also when
+   * a credentials chain moved the run from one pool to another.
+   */
+  attempt?: number;
+  /**
+   * Keys of the leases this run already tried from this pool. Do not return
+   * them again.
+   */
   triedKeys: readonly string[];
+  /**
+   * The lease of the parent run, when it holds a lease of this same `pool`
+   * object for the same provider right now. A pool that returns the same
+   * login keeps the child on its parent's account. A pool handed to the
+   * parent and the child as different objects gets `parentRunId` only.
+   */
+  parent?: { key: string; workload?: string };
+  /** Whether the run streams its output (`agent.stream`). */
+  streaming?: boolean;
+  /** Whether the run continues a thread that already has messages. */
+  continuesThread?: boolean;
   signal?: AbortSignal;
+}
+
+/** The account behind a lease, as applications may see it. Holds no secret. */
+export interface CredentialAccount {
+  id: string;
+  name?: string;
 }
 
 /** Status and headers of one provider response. */
@@ -57,6 +88,11 @@ export interface CredentialLease {
   /** Key of the credential blob in `store`. */
   key: string;
   store: CredentialStore;
+  /**
+   * The account behind the login. Reported by `onCredentialSelected` and
+   * on the run's result and error, so it must not contain a secret.
+   */
+  account?: CredentialAccount;
   /**
    * Limit for the requests that use this login. Applies on top of the
    * agent's own `concurrency`: each request takes a slot from both, the
@@ -73,10 +109,12 @@ export interface CredentialLease {
    * Called once when the run is done with the login. Return `{ retry: true }`
    * when the login caused `error` and another one can serve the run. Runcell
    * then acquires a new lease, unless the run already produced text or
-   * executed a tool.
+   * executed a tool. `answered`, always set by runcell, says whether at
+   * least one provider request of this attempt completed.
    */
   release(outcome: {
     error?: unknown;
+    answered?: boolean;
   }): Promise<{ retry: boolean } | undefined>;
 }
 

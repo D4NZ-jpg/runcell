@@ -139,14 +139,15 @@ keeps the text and file changes that it observed before the submission.
 
 ### `RunResult<TData>`
 
-| Field          | Type            | Description                                                            |
-| -------------- | --------------- | ---------------------------------------------------------------------- |
-| `data`         | `TData`         | Validated structured output, or `undefined` for runs without a schema. |
-| `text`         | `string`        | The model's prose and the output for plain turns.                      |
-| `files`        | `ChangedFile[]` | Files created/modified during this run (`{ path, change, bytes }`).    |
-| `finishReason` | `string`        | Why the final turn stopped, e.g. `"stop"`.                             |
-| `sessionId`    | `string`        | Identifier of the underlying run session.                              |
-| `usage`        | `RunUsage`      | Token usage and estimated cost for this run.                           |
+| Field          | Type                 | Description                                                                           |
+| -------------- | -------------------- | ------------------------------------------------------------------------------------- |
+| `data`         | `TData`              | Validated structured output, or `undefined` for runs without a schema.                |
+| `text`         | `string`             | The model's prose and the output for plain turns.                                     |
+| `files`        | `ChangedFile[]`      | Files created/modified during this run (`{ path, change, bytes }`).                   |
+| `finishReason` | `string`             | Why the final turn stopped, e.g. `"stop"`.                                            |
+| `sessionId`    | `string`             | Identifier of the underlying run session.                                             |
+| `usage`        | `RunUsage`           | Token usage and estimated cost for this run.                                          |
+| `account`      | `CredentialAccount?` | The account of the pool login that served the final attempt, when the pool names one. |
 
 ### `RunUsage`
 
@@ -430,7 +431,7 @@ through `onError` like other model errors.
 
 The optional callbacks are `onText`, `onToolCall`, `onToolResult`,
 `onFileChange`, `onRepair`, `onFinish`, `onError`, `onCredentialFallback`,
-`onModelRequest`, `onEngineEvent`, and `onConcurrency`
+`onCredentialSelected`, `onModelRequest`, `onEngineEvent`, and `onConcurrency`
 ([concurrency events](./concurrency.md#monitoring)). Callbacks registered at the agent and run levels both
 fire. See
 [Files, tools, and events](./files-tools-events.md).
@@ -492,6 +493,10 @@ defaults. Option failures, and preflight or initialization failures of a run
 that retried no attempt, happen outside the measurable run lifecycle and do
 not carry usage.
 
+The same classes have optional `account`: a failure after session startup
+on a [credential pool](./credentials.md#credential-pool) login names the
+lease's `account`, when the pool sets one.
+
 ## Schema typing helpers
 
 ```ts
@@ -539,7 +544,9 @@ compile time. `limiter.stats()` returns active and queued counts.
 
 `{ type: 'pool', pool }` takes a `CredentialPool`. Its `acquire` gets a
 `CredentialLeaseRequest` and returns a `CredentialLease`: one login for one
-run. See [Credential pool](./credentials.md#credential-pool), and
+run. The lease's optional `account` (`CredentialAccount`, `{ id, name? }`)
+is what `onCredentialSelected`, the result and run errors report. See
+[Credential pool](./credentials.md#credential-pool), and
 [Accounts](./accounts.md) for the ready-made pool.
 
 ## Utility exports

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   normalizeCredentials,
   type AuthBlob,
+  type CredentialPool,
   type CredentialSource,
   type CredentialStore,
 } from './credentials.js';
@@ -138,6 +139,24 @@ describe('normalizeCredentials', () => {
       store,
     });
     expect(plan).toEqual({ mode: 'shared', key: 'prod-agent', store });
+  });
+
+  it('resolves a pool written before leases carried run facts and accounts', () => {
+    const store: CredentialStore = { withLock: vi.fn() };
+    // Compiles against the 1.16 contract: only these request and outcome fields.
+    const pool: CredentialPool = {
+      acquire: ({ provider, runId, triedKeys, signal }) =>
+        Promise.resolve({
+          key: `${provider}:${runId}:${triedKeys.length}:${signal?.aborted}`,
+          store,
+          release: ({ error }) =>
+            Promise.resolve({ retry: error !== undefined }),
+        }),
+    };
+    expect(normalizeCredentials({ type: 'pool', pool })).toEqual({
+      mode: 'pool',
+      pool,
+    });
   });
 
   describe('chains', () => {
