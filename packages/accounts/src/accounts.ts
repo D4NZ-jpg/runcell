@@ -373,7 +373,12 @@ export function createAccounts<W extends string = string>(
         await confirmLogin(row, provider, accessToken);
         return;
       }
-      const known = isFuture(row.quotaResetsAt) ? row.quotaResetsAt : null;
+      // The run may have reported its quota since the account was picked.
+      const latest = await find(row.id);
+      if (!failure.resetsAt && isFuture(latest.exhaustedUntil)) return;
+      const known = isFuture(latest.quotaResetsAt)
+        ? latest.quotaResetsAt
+        : null;
       await recordQuota(row.id, {
         usedPercent: 100,
         resetsAt: failure.resetsAt ?? known,

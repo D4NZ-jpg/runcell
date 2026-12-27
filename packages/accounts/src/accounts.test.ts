@@ -282,6 +282,39 @@ describe('credentials', () => {
     expect(next.key).not.toBe(lease.key);
   });
 
+  it.each([
+    ['no known reset', null],
+    ['the weekly reset', 7 * 24],
+  ])('keeps the reset that the run reported over %s', async (_, knownHours) => {
+    const { accounts, add, fake } = setup();
+    if (knownHours !== null) {
+      fake.quota.set('a', {
+        usedPercent: 50,
+        resetsAt: new Date(Date.now() + knownHours * HOUR),
+      });
+    }
+    await add('a');
+    const resetsAt = new Date(Date.now() + 5 * HOUR);
+    fake.provider.quotaFromHeaders = () => ({ usedPercent: 100, resetsAt });
+    fake.provider.classifyFailure = () => ({
+      kind: 'exhausted',
+      resetsAt: null,
+    });
+    const lease = await poolOf(accounts).acquire(request());
+    lease.onResponse?.({ status: 429, headers: {} });
+    await lease.release({ error: new Error('usage limit') });
+
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [
+        {
+          status: 'exhausted',
+          statusUntil: resetsAt.toISOString(),
+          quota: { usedPercent: 100, resetsAt: resetsAt.toISOString() },
+        },
+      ],
+    });
+  });
+
   it('fails with a credential error when no account is left', async () => {
     const { accounts, add } = setup();
     await add('a');
