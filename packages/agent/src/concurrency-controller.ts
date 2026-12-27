@@ -267,6 +267,7 @@ export function createRunConcurrency(
     let current = granted;
     let localExpiry = acquiredAt + granted.ttlMs;
     let renewTimer: LongTimeout | undefined;
+    let renewing: AbortController | undefined;
     const state: { releasing: Promise<void> | undefined } = {
       releasing: undefined,
     };
@@ -309,6 +310,7 @@ export function createRunConcurrency(
         return;
       }
       const control = new AbortController();
+      renewing = control;
       const timeout = setLongTimeout(() => {
         control.abort(
           new Error('Renewal did not complete before lease expiry.'),
@@ -347,12 +349,14 @@ export function createRunConcurrency(
         scheduleRenew(RENEW_RETRY_MAX_MS);
       } finally {
         clearLongTimeout(timeout);
+        renewing = undefined;
       }
     };
 
     const release = (outcome: ConcurrencyReleaseOutcome): Promise<void> => {
       if (state.releasing) return state.releasing;
       clearLongTimeout(renewTimer);
+      renewing?.abort(new Error('The permit was released.'));
       permits.delete(handle);
       state.releasing = (async () => {
         await releaseQuietly(current, requestId);
