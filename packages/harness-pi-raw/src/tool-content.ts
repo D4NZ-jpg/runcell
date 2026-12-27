@@ -150,28 +150,29 @@ function normalizeImagePart(
    * Size is enforced before any decode/encode so a runaway payload fails
    * fast on the limit instead of allocating multiples of its input first.
    */
+  const input = part.data;
   let data: string;
-  if (part.data instanceof Uint8Array) {
-    if (part.data.byteLength === 0) {
+  if (input instanceof Uint8Array) {
+    if (input.byteLength === 0) {
       throw new TypeError(
         `toolContent: part ${index} image data must not be empty`,
       );
     }
-    assertWithinImageLimit(part.data.byteLength, index);
-    data = Buffer.from(part.data).toString('base64');
-  } else if (typeof part.data === 'string') {
-    if (!isStructuralBase64(part.data)) {
+    assertWithinImageLimit(input.byteLength, index);
+    data = Buffer.from(input).toString('base64');
+  } else if (typeof input === 'string') {
+    if (!isStructuralBase64(input)) {
       throw new TypeError(
         `toolContent: part ${index} image data string is not valid base64`,
       );
     }
-    assertWithinImageLimit(decodedBase64Size(part.data), index);
-    if (!isCanonicalBase64(part.data)) {
+    assertWithinImageLimit(decodedBase64Size(input), index);
+    if (!isCanonicalBase64(input)) {
       throw new TypeError(
         `toolContent: part ${index} image data string is not valid base64`,
       );
     }
-    data = part.data;
+    data = input;
   } else {
     throw new TypeError(
       `toolContent: part ${index} image data must be a Uint8Array or base64 string`,
@@ -232,7 +233,9 @@ export function toolContent(
   if (!Array.isArray(parts) || parts.length === 0) {
     throw new TypeError('toolContent: expected a non-empty array of parts');
   }
-  const content = Object.freeze(parts.map((p, i) => normalizePart(p, i)));
+  const content = Object.freeze(
+    Array.from(parts, (p, i) => normalizePart(p, i)),
+  );
   return Object.freeze({ type: TOOL_CONTENT_TYPE, version: 1, content });
 }
 
@@ -256,27 +259,32 @@ export function isToolContent(value: unknown): value is ToolContent {
   };
   if (v.type !== TOOL_CONTENT_TYPE || v.version !== 1) return false;
   if (!Array.isArray(v.content) || v.content.length === 0) return false;
-  return v.content.every(part => {
-    if (!part || typeof part !== 'object') return false;
-    const p = part as {
-      type?: unknown;
-      text?: unknown;
-      data?: unknown;
-      mediaType?: unknown;
-    };
-    if (p.type === 'text') return typeof p.text === 'string';
-    if (p.type === 'image') {
-      return (
-        typeof p.data === 'string' &&
-        typeof p.mediaType === 'string' &&
-        (IMAGE_MEDIA_TYPES as readonly string[]).includes(p.mediaType) &&
-        isStructuralBase64(p.data) &&
-        decodedBase64Size(p.data) <= MAX_IMAGE_BYTES &&
-        isCanonicalBase64(p.data)
-      );
-    }
-    return false;
-  });
+  for (let index = 0; index < v.content.length; index++) {
+    if (!isToolContentPart(v.content[index])) return false;
+  }
+  return true;
+}
+
+function isToolContentPart(part: unknown): boolean {
+  if (!part || typeof part !== 'object') return false;
+  const p = part as {
+    type?: unknown;
+    text?: unknown;
+    data?: unknown;
+    mediaType?: unknown;
+  };
+  if (p.type === 'text') return typeof p.text === 'string';
+  if (p.type === 'image') {
+    return (
+      typeof p.data === 'string' &&
+      typeof p.mediaType === 'string' &&
+      (IMAGE_MEDIA_TYPES as readonly string[]).includes(p.mediaType) &&
+      isStructuralBase64(p.data) &&
+      decodedBase64Size(p.data) <= MAX_IMAGE_BYTES &&
+      isCanonicalBase64(p.data)
+    );
+  }
+  return false;
 }
 
 /**
