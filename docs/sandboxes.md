@@ -209,6 +209,17 @@ environment, set `inheritHostEnv` explicitly:
 sandbox: { type: 'host', rootDir, isolation: 'external', inheritHostEnv: true }
 ```
 
+Cancelling a command (an abort signal, a tool timeout, or `kill()`) ends the
+shell and the processes it started: `SIGTERM` first, then `SIGKILL` two
+seconds later for anything still running; a process that exits right after
+cancelling waits for that. On Linux the descendants are read from `/proc`;
+on other POSIX hosts they are found with `ps`, and without it only the shell
+itself is ended. On Windows the tree is ended with `taskkill`. A command
+cancelled through its abort signal rejects with the abort reason at once, as
+in the other sandboxes, even if a background child it started is still
+shutting down. Commands stay in your process's group, so a terminal's
+`Ctrl+C` reaches them as before.
+
 ### Vercel Sandbox
 
 Cloud isolation via [Vercel Sandbox](https://vercel.com/docs/vercel-sandbox).

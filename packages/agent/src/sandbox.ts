@@ -9,7 +9,11 @@ import type {
   Experimental_SandboxSpawnOptions,
   Experimental_WritableSandboxProcess,
 } from '@ai-sdk/provider-utils';
-import { spawn as spawnChild } from 'node:child_process';
+import {
+  execFile,
+  spawn as spawnChild,
+  type ChildProcess,
+} from 'node:child_process';
 import {
   lstat,
   mkdir,
@@ -24,6 +28,7 @@ import { randomUUID } from 'node:crypto';
 import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { Writable, type Readable } from 'node:stream';
+import { promisify } from 'node:util';
 import { InvalidOptionError } from './errors.js';
 
 const HOST_VIRTUAL_ROOT = '/workspace';
@@ -43,6 +48,119 @@ const SAFE_SYSTEM_ENV_KEYS = new Set([
   'LANG',
   'TZ',
 ]);
+
+const PROCESS_TREE_KILL_GRACE_MS = 2_000;
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Ends a shell and everything it started: SIGTERM now, SIGKILL after the
+ * grace period for whatever is still running. The shell stays in this
+ * process's group, so terminal signals reach it as they always did, and
+ * only processes observed as live descendants are signalled, never a
+ * process group. The escalation timer keeps the process alive so a parent
+ * that exits right after cancelling still delivers it. Windows has no
+ * process tree signals; `taskkill /t` walks the tree instead.
+ */
+function terminateProcessTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (pid === undefined || child.exitCode !== null || child.signalCode) {
+    return;
+  }
+  if (process.platform === 'win32') {
+    spawnChild('taskkill', ['/pid', String(pid), '/t', '/f'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    }).once('error', () => child.kill());
+    return;
+  }
+  void (async () => {
+    const descendants = await listDescendants(pid);
+    child.kill('SIGTERM');
+    signalProcesses(descendants, 'SIGTERM');
+    setTimeout(() => {
+      void (async () => {
+        const survivors =
+          child.exitCode === null && !child.signalCode
+            ? await listDescendants(pid)
+            : [];
+        child.kill('SIGKILL');
+        signalProcesses(new Set([...descendants, ...survivors]), 'SIGKILL');
+      })();
+    }, PROCESS_TREE_KILL_GRACE_MS);
+  })();
+}
+
+async function listDescendants(rootPid: number): Promise<number[]> {
+  const parents = await listProcessParents();
+  const tree = [rootPid];
+  for (const parent of tree) {
+    for (const [pid, ppid] of parents) {
+      if (ppid === parent) {
+        tree.push(pid);
+      }
+    }
+  }
+  return tree.slice(1);
+}
+
+// Linux reads /proc, which needs no binary: common Node images ship no
+// `ps`. Elsewhere, without `ps`, only the shell itself can be ended.
+async function listProcessParents(): Promise<Map<number, number>> {
+  if (process.platform === 'linux') {
+    const parents = await readProcParents('/proc').catch(() => undefined);
+    if (parents) {
+      return parents;
+    }
+  }
+  const listing = await execFileAsync('ps', ['-A', '-o', 'pid=,ppid=']).catch(
+    () => ({ stdout: '' }),
+  );
+  const parents = new Map<number, number>();
+  for (const line of listing.stdout.split('\n')) {
+    const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+    if (pid && ppid) {
+      parents.set(pid, ppid);
+    }
+  }
+  return parents;
+}
+
+/**
+ * Parent pid by pid from `/proc/<pid>/stat`, whose line is
+ * `pid (comm) state ppid ...`; comm may contain spaces and parentheses,
+ * so fields are read after its closing one. Exported for tests.
+ */
+export async function readProcParents(
+  procDir: string,
+): Promise<Map<number, number>> {
+  const parents = new Map<number, number>();
+  for (const entry of await readdir(procDir)) {
+    if (!/^[1-9]\d*$/.test(entry)) {
+      continue;
+    }
+    // The process may have exited between readdir and this read.
+    const stat = await readFile(
+      path.join(procDir, entry, 'stat'),
+      'utf8',
+    ).catch(() => '');
+    const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+    if (ppid > 0) {
+      parents.set(Number(entry), ppid);
+    }
+  }
+  return parents;
+}
+
+function signalProcesses(pids: Iterable<number>, signal: NodeJS.Signals): void {
+  for (const pid of pids) {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Already gone.
+    }
+  }
+}
 
 function isSafeSystemEnvKey(key: string): boolean {
   return SAFE_SYSTEM_ENV_KEYS.has(key) || key.startsWith('LC_');
@@ -580,17 +698,26 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
       stdio: [options.stdin === true ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
 
-    const abort = () => child.kill();
-    options.abortSignal?.addEventListener('abort', abort, { once: true });
-
+    let rejectExit: (reason: Error) => void;
     const exit = new Promise<{ exitCode: number }>((resolve, reject) => {
-      child.once('error', reject);
+      rejectExit = reject;
+      // A failed signal (EPERM) is an 'error' event, and the tree is signalled
+      // twice; a second unlistened 'error' would throw.
+      child.on('error', reject);
       child.once('close', (code, signal) => {
         resolve({
           exitCode: code ?? 128 + (signal ? osConstants.signals[signal] : 0),
         });
       });
     });
+    // Rejects as soon as the signal fires: the tree is ended in the
+    // background, and children that outlive the shell must not keep the
+    // caller waiting.
+    const abort = () => {
+      terminateProcessTree(child);
+      rejectExit(options.abortSignal?.reason as Error);
+    };
+    options.abortSignal?.addEventListener('abort', abort, { once: true });
     exit
       .catch(() => undefined)
       .finally(() => options.abortSignal?.removeEventListener('abort', abort));
@@ -606,7 +733,7 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
       stderr: nodeReadableToWeb(child.stderr),
       wait: () => exit,
       kill: () => {
-        child.kill();
+        terminateProcessTree(child);
         return Promise.resolve();
       },
     };

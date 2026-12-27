@@ -1,19 +1,53 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { ChildProcess, spawn } from 'node:child_process';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { InvalidOptionError } from './errors.js';
-import { createSandboxProvider, resolveSandboxConfig } from './sandbox.js';
+import {
+  createSandboxProvider,
+  readProcParents,
+  resolveSandboxConfig,
+} from './sandbox.js';
 
 afterEach(() => {
   vi.doUnmock('@ai-sdk/sandbox-vercel');
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
 
 async function createHostRoot(): Promise<string> {
   const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
   onTestFinished(() => rm(rootDir, { recursive: true, force: true }));
   return rootDir;
+}
+
+function processIsGone(pid: number): boolean {
+  return !signalIfAlive(pid, 0);
+}
+
+function signalIfAlive(pid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    process.kill(pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readPid(stdout: ReadableStream<Uint8Array>): Promise<number> {
+  const reader = stdout.getReader();
+  const chunk = await reader.read();
+  reader.releaseLock();
+  return Number(new TextDecoder().decode(chunk.value));
 }
 
 describe('resolveSandboxConfig', () => {
@@ -278,6 +312,208 @@ describe('host sandbox provider', () => {
     await expect(readFile(path.join(rootDir, 'ran.txt'))).rejects.toThrow();
   });
 
+  it('ends the whole process tree when a running command is aborted', async () => {
+    const rootDir = await createHostRoot();
+    const provider = createSandboxProvider({
+      type: 'host',
+      rootDir,
+      isolation: 'external',
+    });
+    const session = await provider.createSession({ sessionId: 'test-session' });
+    const controller = new AbortController();
+    const reason = new Error('stop now');
+    const kill = vi.spyOn(process, 'kill');
+    const signalListeners = process.listenerCount('SIGINT');
+
+    // `sleep` inherits the output pipes; ending the shell alone would leave
+    // wait() open until the child exits on its own.
+    const proc = await session.spawn({
+      command: 'sleep 30 & echo $!; wait',
+      abortSignal: controller.signal,
+    });
+    const sleepPid = await readPid(proc.stdout);
+    controller.abort(reason);
+
+    await expect(proc.wait()).rejects.toBe(reason);
+    await expect.poll(() => processIsGone(sleepPid)).toBe(true);
+    // Only processes seen as descendants are signalled, never a group, and
+    // the parent's own signal handling is left alone.
+    expect(
+      kill.mock.calls.filter(([, signal]) => signal !== 0).map(([pid]) => pid),
+    ).toEqual([sleepPid]);
+    expect(process.listenerCount('SIGINT')).toBe(signalListeners);
+  });
+
+  it('rejects wait() at once when children outlive the shell', async () => {
+    const rootDir = await createHostRoot();
+    const provider = createSandboxProvider({
+      type: 'host',
+      rootDir,
+      isolation: 'external',
+    });
+    const session = await provider.createSession({ sessionId: 'test-session' });
+    const controller = new AbortController();
+
+    // The shell exits immediately; the orphaned `sleep` still holds stdout.
+    const proc = await session.spawn({
+      command: 'sleep 30 & echo $!',
+      abortSignal: controller.signal,
+    });
+    const sleepPid = await readPid(proc.stdout);
+    await vi.waitFor(() => {
+      expect(processIsGone(proc.pid ?? 0)).toBe(true);
+    });
+    controller.abort();
+
+    await expect(proc.wait()).rejects.toThrow('aborted');
+    process.kill(sleepPid, 'SIGKILL');
+  });
+
+  it('force-kills descendants that ignore SIGTERM after the shell is gone', async () => {
+    const rootDir = await createHostRoot();
+    const provider = createSandboxProvider({
+      type: 'host',
+      rootDir,
+      isolation: 'external',
+    });
+    const session = await provider.createSession({ sessionId: 'test-session' });
+    const controller = new AbortController();
+
+    // The worker holds no pipes, so the shell's exit closes the process
+    // while the worker is still running.
+    const proc = await session.spawn({
+      command:
+        "(trap '' TERM; : > ready; exec sleep 30) </dev/null >/dev/null 2>&1 & echo $!; wait",
+      abortSignal: controller.signal,
+    });
+    const workerPid = await readPid(proc.stdout);
+    await vi.waitFor(() => stat(path.join(rootDir, 'ready')));
+    controller.abort();
+
+    await expect(proc.wait()).rejects.toThrow('aborted');
+    await expect.poll(() => processIsGone(proc.pid ?? 0)).toBe(true);
+    expect(processIsGone(workerPid)).toBe(false);
+    await expect
+      .poll(() => processIsGone(workerPid), { timeout: 5_000 })
+      .toBe(true);
+  }, 15_000);
+
+  it('keeps escalating when the shell itself may not be signalled', async () => {
+    const rootDir = await createHostRoot();
+    const provider = createSandboxProvider({
+      type: 'host',
+      rootDir,
+      isolation: 'external',
+    });
+    const session = await provider.createSession({ sessionId: 'test-session' });
+    const controller = new AbortController();
+    // A shell running as another user (`sudo sleep 60`) answers every
+    // signal with EPERM, which Node reports as an 'error' event on the child.
+    vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(function (
+      this: ChildProcess,
+    ) {
+      this.emit('error', new Error('kill EPERM'));
+      return false;
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const proc = await session.spawn({
+      command:
+        "(trap '' TERM; : > ready; exec sleep 30) </dev/null >/dev/null 2>&1 & echo $!; wait",
+      abortSignal: controller.signal,
+    });
+    const workerPid = await readPid(proc.stdout);
+    onTestFinished(() => {
+      signalIfAlive(workerPid, 'SIGKILL');
+      signalIfAlive(proc.pid ?? 0, 'SIGKILL');
+    });
+    await vi.waitFor(() => stat(path.join(rootDir, 'ready')));
+    const reason = new Error('stop');
+    controller.abort(reason);
+
+    await expect(proc.wait()).rejects.toBe(reason);
+    await expect
+      .poll(() => processIsGone(workerPid), { timeout: 5_000 })
+      .toBe(true);
+    expect(unhandled).toEqual([]);
+  }, 15_000);
+
+  it('still force-kills descendants when the parent exits right after cancelling', async () => {
+    const rootDir = await createHostRoot();
+    // A separate Node process that aborts and then has nothing else to do,
+    // so only the escalation timer can keep it alive.
+    const app = spawn(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        [
+          `const { createSandboxProvider } = await import(${JSON.stringify(
+            pathToFileURL(path.join(import.meta.dirname, 'sandbox.ts')).href,
+          )});`,
+          `const { stat } = await import('node:fs/promises');`,
+          `const provider = createSandboxProvider({ type: 'host', rootDir: ${JSON.stringify(rootDir)}, isolation: 'external' });`,
+          `const session = await provider.createSession({ sessionId: 'test-session' });`,
+          `const controller = new AbortController();`,
+          `const proc = await session.spawn({ command: "(trap '' TERM; : > ready; exec sleep 30) </dev/null >/dev/null 2>&1 & echo $!; wait", abortSignal: controller.signal });`,
+          `const reader = proc.stdout.getReader();`,
+          `process.stdout.write(new TextDecoder().decode((await reader.read()).value));`,
+          `for (;;) { try { await stat(${JSON.stringify(path.join(rootDir, 'ready'))}); break; } catch { await new Promise(r => setTimeout(r, 20)); } }`,
+          `controller.abort();`,
+          `await proc.wait().catch(() => undefined);`,
+        ].join('\n'),
+      ],
+      { cwd: import.meta.dirname, stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    const workerPid = Number(
+      await new Promise<string>(resolve => {
+        app.stdout.once('data', (chunk: Buffer) => {
+          resolve(String(chunk));
+        });
+      }),
+    );
+    onTestFinished(() => {
+      signalIfAlive(workerPid, 'SIGKILL');
+    });
+
+    await expect(
+      new Promise(resolve => {
+        app.once('close', code => {
+          resolve(code);
+        });
+      }),
+    ).resolves.toBe(0);
+    await expect
+      .poll(() => processIsGone(workerPid), { timeout: 5_000 })
+      .toBe(true);
+  }, 30_000);
+
+  it('kill() ends the process tree and reports the signal exit', async () => {
+    const rootDir = await createHostRoot();
+    const provider = createSandboxProvider({
+      type: 'host',
+      rootDir,
+      isolation: 'external',
+    });
+    const session = await provider.createSession({ sessionId: 'test-session' });
+
+    const proc = await session.spawn({ command: 'sleep 30 & echo $!; wait' });
+    const sleepPid = await readPid(proc.stdout);
+    await proc.kill();
+
+    await expect(proc.wait()).resolves.toEqual({ exitCode: 143 });
+    await expect.poll(() => processIsGone(sleepPid)).toBe(true);
+  });
+
   it('rejects wait() when the shell cannot spawn', async () => {
     const rootDir = await createHostRoot();
     const provider = createSandboxProvider({
@@ -466,5 +702,32 @@ describe('vercel sandbox provider', () => {
     expect(resumeVercelNetworkSandboxSession).toHaveBeenCalledWith({
       sandboxId: 'ai-sdk-harness-session-test-session',
     });
+  });
+});
+
+describe('readProcParents', () => {
+  it('reads parent pids from /proc stat lines with awkward command names', async () => {
+    const procDir = await mkdtemp(path.join(tmpdir(), 'runcell-proc-'));
+    onTestFinished(() => rm(procDir, { recursive: true, force: true }));
+    const entries: Record<string, string | undefined> = {
+      '1': '1 (init) S 0 1 1 0 -1 4194560',
+      '40': '40 (my shell) worker) S 1 40 40 0 -1 4194560',
+      '41': '41 (sleep) S 40 40 40 0 -1 4194560',
+      '42': undefined,
+      self: '1 (init) S 0 1 1 0 -1 4194560',
+    };
+    for (const [entry, line] of Object.entries(entries)) {
+      await mkdir(path.join(procDir, entry));
+      if (line !== undefined) {
+        await writeFile(path.join(procDir, entry, 'stat'), `${line}\n`);
+      }
+    }
+
+    await expect(readProcParents(procDir)).resolves.toEqual(
+      new Map([
+        [40, 1],
+        [41, 40],
+      ]),
+    );
   });
 });
