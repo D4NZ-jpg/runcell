@@ -1485,6 +1485,27 @@ describe('createPiSession', () => {
     await session.doDestroy();
   });
 
+  it('rejects an extension tool named after the synthetic fileChange tool', async () => {
+    piMock.extensions = [{ tools: new Map([['fileChange', {}]]) }];
+    piMock.session = createPiAgentSession();
+
+    const session = await createPiSession({
+      sessionId: 'session-file-change-collision',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/file-change-collision',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+
+    await expect(
+      session.doPromptTurn({ prompt: 'go', tools: [], emit: vi.fn() }),
+    ).rejects.toThrow(PiExtensionError);
+    expect(piMock.session.prompt).not.toHaveBeenCalled();
+
+    await session.doDestroy();
+  });
+
   it('emits session_shutdown to extensions before disposing', async () => {
     const events: unknown[] = [];
     const dispose = vi.fn(() => {

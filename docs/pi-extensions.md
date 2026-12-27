@@ -128,9 +128,9 @@ createAgent({ model: 'corporate-ai/coder', pi: { extensions: [corp] } });
 - If a factory throws synchronously or asynchronously, the run rejects with
   `ExtensionError` before any model request. Extensions should catch their own
   recoverable errors if needed, as `pi-claude-auth` does.
-- If an extension tool shares a name with a Runcell tool or reserved sandbox
-  tool (`read`, `write`, `edit`, `bash`, …), the run rejects with
-  `ExtensionError`. Two extensions may shadow each other's tools; the last one
+- If an extension tool shares a name with a Runcell tool, a reserved sandbox
+  tool (`read`, `write`, `edit`, `bash`, …) or the internal `fileChange` name,
+  the run rejects with `ExtensionError`. Two extensions may shadow each other's tools; the last one
   wins, following Pi semantics.
 - Factories must be idempotent. Pi may rerun them under its reload semantics,
   and Runcell runs them for each run and thread resume. Use `session_start` and
