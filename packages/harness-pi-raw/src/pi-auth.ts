@@ -4,10 +4,11 @@ import { getAiGatewayAuthFromEnv } from '@ai-sdk/harness/utils';
 type ProviderConfigInput = Parameters<ModelRuntime['registerProvider']>[1];
 
 /**
- * Pi auth options. Exactly one of `gateway` or `customEnv` is honoured
- * (precedence: explicit `customEnv`, then explicit `gateway`, then ambient
- * gateway from `process.env`). To use multiple providers, use `customEnv`
- * with the standard `<PREFIX>_API_KEY` / `<PREFIX>_BASE_URL` pattern.
+ * Pi auth options. Exactly one of `apiKeys`, `customEnv` or `gateway` is
+ * honoured (precedence: explicit `apiKeys`, then explicit `customEnv`, then
+ * explicit `gateway`, then ambient gateway from `process.env`). To use
+ * multiple providers, use `apiKeys`, or `customEnv` with the standard
+ * `<PREFIX>_API_KEY` / `<PREFIX>_BASE_URL` pattern.
  */
 export type PiAuthOptions = {
   readonly gateway?: {
@@ -15,14 +16,23 @@ export type PiAuthOptions = {
     readonly baseUrl?: string;
   };
   /**
+   * API keys by Pi provider id (`openai`, `google`, `groq`, ...). Each key
+   * becomes the provider's runtime key, which wins over any ambient
+   * environment key. `vercel-ai-gateway` registers the default gateway
+   * endpoint.
+   */
+  readonly apiKeys?: Record<string, string>;
+  /**
    * Resolved environment-variable pairs of the form `<PREFIX>_API_KEY` and
    * (optionally) `<PREFIX>_BASE_URL`. Special-cased prefixes:
    *  - `AI_GATEWAY` → registers `vercel-ai-gateway`
    *  - `OPENAI`     → registers `openai`
    *  - `ANTHROPIC`  → registers `anthropic` (`ANTHROPIC_AUTH_TOKEN` adds a
    *                   bearer auth header)
-   * Any other `<PREFIX>_API_KEY` with a matching `<PREFIX>_BASE_URL` is
-   * registered as the lowercased, dash-separated prefix.
+   * Any other `<PREFIX>_API_KEY` whose lowercased, dash-separated prefix is
+   * a known provider id binds to it as a runtime key; with a matching
+   * `<PREFIX>_BASE_URL` it is registered as a provider at that endpoint
+   * instead.
    */
   readonly customEnv?: Record<string, string>;
 };
@@ -62,6 +72,10 @@ export async function resolvePiAuth(
   env: NodeJS.ProcessEnv,
   modelRuntime: ModelRuntime,
 ): Promise<PiResolverEnv> {
+  if (hasConfiguredValue(options?.apiKeys)) {
+    return applyApiKeys(options!.apiKeys ?? {}, modelRuntime);
+  }
+
   const customEnvConfigured = hasConfiguredValue(options?.customEnv);
   if (customEnvConfigured) {
     return applyCustomEnv(options!.customEnv ?? {}, modelRuntime);
@@ -97,6 +111,32 @@ export async function resolvePiAuth(
   }
 
   return {};
+}
+
+async function applyApiKeys(
+  apiKeys: Record<string, string>,
+  modelRuntime: ModelRuntime,
+): Promise<PiResolverEnv> {
+  const out: PiResolverEnv = {};
+
+  for (const [provider, apiKey] of Object.entries(apiKeys)) {
+    if (!apiKey) {
+      continue;
+    }
+    if (provider === 'vercel-ai-gateway') {
+      await register(modelRuntime, provider, apiKey, {
+        apiKey,
+        baseUrl: DEFAULT_GATEWAY_BASE_URL,
+        authHeader: true,
+      });
+      out.AI_GATEWAY_API_KEY = apiKey;
+      out.AI_GATEWAY_BASE_URL = DEFAULT_GATEWAY_BASE_URL;
+      continue;
+    }
+    await modelRuntime.setRuntimeApiKey(provider, apiKey);
+  }
+
+  return out;
 }
 
 async function applyCustomEnv(
@@ -156,6 +196,9 @@ async function applyCustomEnv(
     const provider = prefix.toLowerCase().replace(/_/g, '-');
     const baseUrl = customEnv[`${prefix}_BASE_URL`];
     if (!baseUrl) {
+      if (modelRuntime.getProvider(provider)) {
+        await modelRuntime.setRuntimeApiKey(provider, apiKey);
+      }
       continue;
     }
     await register(modelRuntime, provider, apiKey, {

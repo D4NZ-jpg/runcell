@@ -139,7 +139,8 @@ const agent = createAgent({
 ## Explicit API keys
 
 Use this when your application already loaded secrets from its own vault or
-configuration layer:
+configuration layer. Keys are by provider id (the model prefix, for example
+`google` or `groq`) and win over any `*_API_KEY` in the environment:
 
 ```ts
 const agent = createAgent({

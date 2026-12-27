@@ -86,7 +86,7 @@ describe('defaultRuntime', () => {
     expect(state.sandboxSession.destroyCount).toBe(1);
     expect(state.piSettings[0]).toMatchObject({
       model: 'anthropic/test',
-      auth: { customEnv: { ANTHROPIC_API_KEY: 'test-key' } },
+      auth: { apiKeys: { anthropic: 'test-key' } },
     });
     expect(state.instances[0]?.settings.instructions).toBe(
       'When the task is complete, call submitResult with the structured result.',
@@ -1031,7 +1031,8 @@ describe('defaultRuntime', () => {
     });
   });
 
-  it('maps API key credentials to provider env vars', async () => {
+  it('passes API key credentials to Pi auth by provider id', async () => {
+    vi.stubEnv('GROQ_API_KEY', 'env-groq');
     const state = installRuntimeMocks([
       agent => {
         agent.submit({ ok: true });
@@ -1047,7 +1048,8 @@ describe('defaultRuntime', () => {
             mode: 'apiKeys',
             keys: {
               anthropic: 'anthropic-key',
-              openai: 'openai-key',
+              google: 'google-key',
+              groq: 'groq-key',
               'vercel-ai-gateway': 'gateway-key',
             },
           },
@@ -1057,13 +1059,15 @@ describe('defaultRuntime', () => {
 
     expect(state.piSettings[0]).toMatchObject({
       auth: {
-        customEnv: {
-          ANTHROPIC_API_KEY: 'anthropic-key',
-          OPENAI_API_KEY: 'openai-key',
-          AI_GATEWAY_API_KEY: 'gateway-key',
+        apiKeys: {
+          anthropic: 'anthropic-key',
+          google: 'google-key',
+          groq: 'groq-key',
+          'vercel-ai-gateway': 'gateway-key',
         },
       },
     });
+    expect(state.piSettings[0]).not.toHaveProperty('auth.customEnv');
   });
 
   it('maps local and agentDir credentials to Pi agent dirs', async () => {
@@ -1213,7 +1217,7 @@ describe('defaultRuntime', () => {
       expect(state.piSettings).toHaveLength(2);
       expect(state.piSettings[0]).toHaveProperty('piCredentials');
       expect(state.piSettings[1]).toMatchObject({
-        auth: { customEnv: { ANTHROPIC_API_KEY: 'fallback-key' } },
+        auth: { apiKeys: { anthropic: 'fallback-key' } },
       });
       expect(fallbacks).toEqual([
         expect.objectContaining({ from: 'shared', to: 'apiKeys' }),
