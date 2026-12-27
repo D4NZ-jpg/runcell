@@ -19,7 +19,7 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
   });
   const [dialog, setDialog] = useState<OpenDialog>();
   const [enablingId, setEnablingId] = useState<string>();
-  const [hasActionFailed, setHasActionFailed] = useState(false);
+  const [failedEnableId, setFailedEnableId] = useState<string>();
   /** A request that ends late must not close the dialog that replaced it. */
   const close = (opened: OpenDialog) => {
     setDialog(current => (current === opened ? undefined : current));
@@ -29,13 +29,24 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
   };
 
   const enable = async (account: Account) => {
-    setHasActionFailed(false);
+    setFailedEnableId(undefined);
     setEnablingId(account.id);
     await actions.enable(account.id).catch(() => {
-      setHasActionFailed(true);
+      setFailedEnableId(account.id);
     });
     setEnablingId(undefined);
   };
+  const disable = async (account: Account, reason: string) => {
+    await actions.disable(account.id, reason);
+    setFailedEnableId(undefined);
+  };
+  const hasActionFailed = accounts.some(
+    account => account.id === failedEnableId && account.status === 'disabled',
+  );
+  // A list that shows the account as enabled settles the failed change.
+  if (failedEnableId !== undefined && !hasActionFailed) {
+    setFailedEnableId(undefined);
+  }
 
   if (status === 'loading') return <p className="rc-note">Loading accounts…</p>;
   if (status === 'error') {
@@ -140,7 +151,7 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
       {dialog?.type === 'disable' && (
         <DisableAccountDialog
           account={dialog.account}
-          onDisable={reason => actions.disable(dialog.account.id, reason)}
+          onDisable={reason => disable(dialog.account, reason)}
           onClose={() => {
             close(dialog);
           }}
