@@ -4,6 +4,117 @@ All notable changes to `runcell` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.16.1 - 2026-12-27
+
+### Fixed
+
+Tools:
+
+- A host tool that finished before Pi waited for it, for example because an
+  extension hook delayed the call, lost its result, and the run never ended.
+- A host tool that throws now reaches the model as a failed call, not as a
+  successful result with an error text.
+- Calls that share one tool call id at the same time now fail with
+  `duplicate tool call id`. Before, the output of one tool, even a hidden one,
+  could appear under the name of another.
+- A custom tool named `find` is rejected at `createAgent` time. Before, the
+  run hung when the model called it. An extension tool named `fileChange` is
+  rejected with `ExtensionError`.
+- Built-in tools with empty output report `''`, not an internal envelope.
+- `grep` uses extended regular expressions and works in the virtual sandbox.
+  A glob with a slash returns an error that explains how to use `path`. `ls`
+  works in the virtual sandbox and keeps unusual file names. A cancelled
+  `bash` call no longer starts.
+
+Usage, errors, and events:
+
+- A run no longer fails when Pi retried a failed provider request and the
+  retry worked. It still fails when the first attempt had already streamed
+  text, because that text cannot be taken back.
+- Failed runs report the usage and cost of the requests they made. Before,
+  they often reported zero. `ExtensionError` carries usage too, and a run that
+  moves to another login adds up all its attempts.
+- Context compaction no longer appears as a `compaction` tool call in
+  `onToolCall`, `onToolResult`, and UI message streams. Its summary could
+  contain the output of tools hidden with `sendTools`. `onEngineEvent` still
+  reports it.
+- An abort reason that is a `TurnError` is wrapped, not changed or returned
+  with the usage of another run.
+- An event callback can no longer change which file the run reads and reports.
+
+Threads and cancellation:
+
+- A thread run that you abort keeps its conversation, and the next run
+  continues it. The messages of the thread still hold completed turns only.
+- A failed save of the session no longer rolls a thread back to an older copy,
+  and a corrupt copy no longer fails the next run. Both replay the messages.
+- A run with a thread records both messages of a turn or none.
+- Cancelling a run while its turn is set up stops it before the next model
+  request or tool call.
+- Destroying a session releases its resources even when a sandbox write hangs.
+
+Credentials:
+
+- `{ type: 'apiKeys' }` works for every provider. Before, keys for providers
+  other than Anthropic, OpenAI, and the AI Gateway were ignored, and a key from
+  the environment could be used instead. An explicit key now always wins.
+- `GOOGLE_API_KEY` works as documented, and so does every
+  `<PROVIDER>_API_KEY` whose prefix is a provider id.
+- The default credentials accept `VERCEL_OIDC_TOKEN` for the AI Gateway when
+  the provider of the model has no key of its own.
+- An unknown or incomplete credential source fails at `createAgent` time with
+  a `CredentialError`. `allowInProduction` must be set on the source itself.
+- Concurrent reads of a shared credential store use one locked read.
+
+Sandboxes:
+
+- `snapshot()` keeps files with spaces at the end or newlines in their names,
+  and rejects when it cannot list the files. `remove()` rejects when a path
+  cannot be removed.
+- Host sandbox: a `rootDir` that contains `/workspace` works. Before,
+  `remove()` could miss the file or remove another one. Session ids such as
+  `user:42`, names that start with two dots, and output from a subdirectory
+  work too.
+- Host sandbox: cancelling a command ends the processes it started, and the
+  call rejects at once with the abort reason.
+- Virtual sandbox: values in `env` such as `~/abc` stay as they are.
+- Custom sandbox sessions with private fields or frozen members can be reused.
+- Project skills and prompts in `.pi` and `.agents`, and `AGENTS.md`, reach Pi
+  in the virtual sandbox and where `/bin/sh` is dash. `AGENTS.override.md` and
+  `CLAUDE.md` are read too. The virtual sandbox skips links in these
+  directories.
+- Workspaces whose path contains spaces keep their session.
+
+Concurrency:
+
+- Extension calls to `classify()` and `generateImages()` take a slot and are
+  reported to `onModelRequest`.
+- `timeoutMs`, `maxWaitMs`, and `leaseTtlMs` above 24.8 days no longer fire
+  after 1 ms.
+- `stats()` gives slots that it finds expired to waiting requests.
+- A caller's `AbortSignal.timeout()` is no longer reported as
+  `ConcurrencyTimeoutError`, and slow event callbacks can no longer let an
+  expired run or slot continue.
+
+Chat attachments, streams, and PDF:
+
+- Data URLs with media type parameters or percent-encoding are accepted.
+- Failed tools finish in UI message streams with `tool-output-error`.
+- Overlapping reads of `textStream` all settle.
+- Large PDF pages are scaled down to 1600 pixels. PDF.js gets its character
+  maps and WebAssembly files.
+
+Other:
+
+- Schemas that are functions, such as ArkType types, are accepted.
+- `UIMessageStreamOptions` is exported.
+- The repair prompt for structured output names the fields that failed.
+
+### Changed
+
+- Workspace files in `.pi/extensions` are never loaded, because an agent can
+  write them.
+
 ## 1.16.0 - 2026-12-24
 
 ### Added

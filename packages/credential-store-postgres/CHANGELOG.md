@@ -4,6 +4,19 @@ All notable changes to `@runcell/postgres-credentials` are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.3.1 - 2026-12-27
+
+### Fixed
+
+- Stores that start together on a new database no longer fail while they
+  create the table.
+- Two calls for one key in a process never refresh the same login at the same
+  time, also when the database fails during one of them. A positive
+  `lockTimeoutMs` limits this wait too, with the code `55P03`.
+- `cacheFallback` also covers connection failures that node-postgres reports
+  without an error code.
+- The cache of derived encryption keys no longer grows with every write.
+
 ## 0.3.0 - 2026-12-24
 
 ### Added
