@@ -161,6 +161,15 @@ function recordRetriedAttempt(
   }
 }
 
+/**
+ * The run's own usage records never leave it: an error, event or lease
+ * release gets a copy, so whatever its receiver does to it cannot change
+ * what a later attempt adds to.
+ */
+function copyUsage(usage: RunUsage | undefined): RunUsage | undefined {
+  return usage && { ...usage };
+}
+
 /** What an attempt already did that a retry would repeat. */
 interface AttemptProgress {
   /** Set once any tool other than submitResult has executed. */
@@ -261,7 +270,7 @@ async function runCredentialAttempts(
       if (extensionError) {
         throw new ExtensionError(extensionError.message, {
           cause: error,
-          usage: retried.usage,
+          usage: copyUsage(retried.usage),
         });
       }
       throw error;
@@ -366,7 +375,7 @@ async function acquireLease(
     await lease.release({});
     throw new CredentialError(
       `The credential pool returned "${lease.key}" again after it failed.`,
-      { usage: retriedUsage },
+      { usage: copyUsage(retriedUsage) },
     );
   }
   return lease;
@@ -852,7 +861,7 @@ async function runAttemptWithHarness({
         : findPiExtensionError(runError);
     const failureUsage = runUsage();
     if (runAttempt) {
-      runAttempt.progress.usage = failureUsage;
+      runAttempt.progress.usage = copyUsage(failureUsage);
     }
     const failure = useConcurrencyFailure
       ? withUsage(concurrencyFailure, failureUsage)
@@ -970,7 +979,7 @@ function assertFileCredentialsPresent(
       '/login once (interactive; an AI agent cannot do this step), or set ' +
       'a provider API key such as ANTHROPIC_API_KEY. ' +
       'See https://runcell.run/credentials',
-    { usage: retriedUsage },
+    { usage: copyUsage(retriedUsage) },
   );
 }
 
