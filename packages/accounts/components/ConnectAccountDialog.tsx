@@ -52,9 +52,12 @@ export function ConnectAccountDialog({
   };
   const begin = () => {
     const newName = name.trim();
-    void start(
+    start(
       account ? { accountId: account.id } : newName ? { name: newName } : {},
-    );
+    ).catch((error: unknown) => {
+      // Only onConnected can fail here: the login is done, the page is not.
+      reportError(error);
+    });
   };
   const cancelButton = (
     <button type="button" className="rc-button" onClick={close}>

@@ -4,8 +4,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountsPanel } from '../components/AccountsPanel.js';
 import { AccountsTile } from '../components/AccountsTile.js';
+import { ConnectAccountDialog } from '../components/ConnectAccountDialog.js';
 import type { AccountsAction } from './protocol.js';
-import { useAccounts } from './react.js';
+import { useAccounts, useConnectAccount } from './react.js';
 import { setup } from './testing.fixture.js';
 
 type Context = ReturnType<typeof setup>;
@@ -25,6 +26,26 @@ function Names({ endpoint }: { endpoint: string }) {
         Enable
       </button>
     </>
+  );
+}
+
+let started: Promise<unknown> | undefined;
+
+/** A button that starts a login and shows the step. */
+function Connect({ onConnected }: { onConnected: () => void }) {
+  const { start, state } = useConnectAccount({
+    endpoint: '/api/accounts',
+    onConnected,
+  });
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        started = start({}).catch((error: unknown) => error);
+      }}
+    >
+      {state.step}
+    </button>
   );
 }
 
@@ -249,6 +270,48 @@ describe('AccountsPanel', () => {
     release();
     await act(() => new Promise(resolve => setTimeout(resolve, 100)));
     expect(names()).toBe('b');
+  });
+
+  it('stays connected when onConnected throws', async () => {
+    const context = setup();
+    context.fake.approve('a');
+    await render(
+      context,
+      <Connect
+        onConnected={() => {
+          throw new Error('listener failed');
+        }}
+      />,
+    );
+    await click('idle');
+    await until(() => /connected|failed/.test(text()));
+
+    expect(text()).toBe('connected');
+    await expect(started).resolves.toMatchObject({
+      message: 'listener failed',
+    });
+  });
+
+  it('reports a failing onConnected as the page’s error', async () => {
+    const reported: unknown[] = [];
+    vi.stubGlobal('reportError', (error: unknown) => reported.push(error));
+    const context = setup();
+    context.fake.approve('a');
+    await render(
+      context,
+      <ConnectAccountDialog
+        endpoint="/api/accounts"
+        onConnected={() => {
+          throw new Error('listener failed');
+        }}
+        onClose={() => undefined}
+      />,
+    );
+    await click('Get code');
+    await until(() => /is connected|did not finish/.test(text()));
+
+    expect(text()).toContain('a@example.com is connected');
+    expect(reported).toMatchObject([{ message: 'listener failed' }]);
   });
 
   it('sums up the accounts in a tile', async () => {
