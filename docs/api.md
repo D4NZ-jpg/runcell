@@ -38,10 +38,13 @@ does not fall back to the agent directory's configured default model.
 
 ```ts
 type PiThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+type PiTransport = 'auto' | 'sse' | 'websocket';
 
 interface PiOptions {
   extensions?: readonly ExtensionFactory[];
   thinkingLevel?: PiThinkingLevel;
+  transport?: PiTransport;
+  httpIdleTimeoutMs?: number;
 }
 ```
 
@@ -51,7 +54,17 @@ such provider-native controls as Anthropic's thinking budget and OpenAI's
 unset, Pi's default for that model applies. Invalid values make
 `createAgent()` throw `InvalidOptionError`.
 
-`runcell` exports `PiThinkingLevel`. See
+`transport` picks the provider transport for providers that have more than
+one; today that is OpenAI Codex, where `'auto'` tries a WebSocket first and
+falls back to SSE. Other providers ignore it. When unset, Pi's `'auto'`
+applies.
+
+`httpIdleTimeoutMs` is the number of milliseconds a provider HTTP request may
+stay idle before Pi aborts it, a positive integer. When unset, Pi's own idle
+timeout applies. Invalid values of either option make `createAgent()` throw
+`InvalidOptionError`.
+
+`runcell` exports `PiThinkingLevel` and `PiTransport`. See
 [Pi options](./pi-extensions.md) for examples and extension semantics.
 
 ## `agent.run(options)`

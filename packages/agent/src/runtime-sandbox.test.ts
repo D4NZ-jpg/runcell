@@ -87,6 +87,8 @@ const config: ResolvedAgentConfig = {
   maxRepairs: 1,
   extensions: [],
   thinkingLevel: undefined,
+  transport: undefined,
+  httpIdleTimeoutMs: undefined,
 };
 
 const schema = z.object({ ok: z.boolean() });

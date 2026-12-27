@@ -1,4 +1,8 @@
-import type { ExtensionFactory, PiThinkingLevel } from '@local/harness-pi-raw';
+import type {
+  ExtensionFactory,
+  PiThinkingLevel,
+  PiTransport,
+} from '@local/harness-pi-raw';
 import { normalizeCredentials, type CredentialPlan } from './credentials.js';
 import type { ConcurrencyOptions } from './concurrency.js';
 import { InvalidOptionError } from './errors.js';
@@ -53,6 +57,8 @@ export interface ResolvedAgentConfig {
   maxRepairs: number;
   extensions: readonly ExtensionFactory[];
   thinkingLevel: PiThinkingLevel | undefined;
+  transport: PiTransport | undefined;
+  httpIdleTimeoutMs: number | undefined;
 }
 
 const THINKING_LEVELS: readonly PiThinkingLevel[] = [
@@ -63,6 +69,8 @@ const THINKING_LEVELS: readonly PiThinkingLevel[] = [
   'high',
   'xhigh',
 ];
+
+const TRANSPORTS: readonly PiTransport[] = ['auto', 'sse', 'websocket'];
 
 function validateThinkingLevel(
   value: unknown,
@@ -127,6 +135,20 @@ export function resolveAgentConfig(
     '"pi.thinkingLevel"',
   );
 
+  const transport = options.pi?.transport;
+  if (transport !== undefined && !TRANSPORTS.includes(transport)) {
+    throw new InvalidOptionError(
+      `"pi.transport" must be one of ${TRANSPORTS.join(', ')}, received: ${JSON.stringify(
+        transport,
+      )}`,
+    );
+  }
+
+  const httpIdleTimeoutMs = options.pi?.httpIdleTimeoutMs;
+  if (httpIdleTimeoutMs !== undefined) {
+    validatePositiveInt(httpIdleTimeoutMs, '"pi.httpIdleTimeoutMs"');
+  }
+
   validateConcurrencyOptions(options.concurrency);
 
   return {
@@ -138,6 +160,8 @@ export function resolveAgentConfig(
     maxRepairs,
     extensions,
     thinkingLevel,
+    transport,
+    httpIdleTimeoutMs,
   };
 }
 

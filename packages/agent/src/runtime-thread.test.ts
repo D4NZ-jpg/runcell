@@ -161,6 +161,8 @@ const config: ResolvedAgentConfig = {
   maxRepairs: 1,
   extensions: [],
   thinkingLevel: undefined,
+  transport: undefined,
+  httpIdleTimeoutMs: undefined,
 };
 
 function makeInput(
