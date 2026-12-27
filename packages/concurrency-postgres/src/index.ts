@@ -50,8 +50,9 @@ export interface PostgresConcurrencyLimiterOptions<
   name: string;
   /**
    * Prefix for the limiter's two tables (`<prefix>_limiters`,
-   * `<prefix>_entries`). May be schema-qualified. Defaults to
-   * `runcell_concurrency`.
+   * `<prefix>_entries`). May be schema-qualified. The prefix itself has at
+   * most 54 characters, so the table names fit PostgreSQL's 63-character
+   * identifier limit. Defaults to `runcell_concurrency`.
    */
   tablePrefix?: string;
   /**
@@ -103,6 +104,13 @@ interface Tables {
   entriesIndex: string;
 }
 
+// PostgreSQL truncates longer identifiers. The table names must fit: with
+// one more character the index name would also be cut down to the entries
+// table's name. The index name itself may be truncated, as it is in
+// deployments of 0.1.0 with a long prefix.
+const MAX_IDENTIFIER_LENGTH = 63;
+const MAX_PREFIX_LENGTH = MAX_IDENTIFIER_LENGTH - '_limiters'.length;
+
 function tables(prefix: string): Tables {
   const parts = prefix.split('.');
   if (
@@ -115,11 +123,29 @@ function tables(prefix: string): Tables {
     );
   }
   const name = parts.pop() ?? prefix;
-  const schema = parts.length > 0 ? `"${parts.join('')}".` : '';
+  const schema = parts[0];
+  if (schema !== undefined && schema.length > MAX_IDENTIFIER_LENGTH) {
+    throw new ConcurrencyConfigError(
+      `Invalid table prefix ${JSON.stringify(prefix)}: the schema name has ` +
+        `at most ${MAX_IDENTIFIER_LENGTH} characters.`,
+    );
+  }
+  if (name.length > MAX_PREFIX_LENGTH) {
+    throw new ConcurrencyConfigError(
+      `Invalid table prefix ${JSON.stringify(prefix)}: the prefix has at ` +
+        `most ${MAX_PREFIX_LENGTH} characters, so the table names fit ` +
+        `PostgreSQL's ${MAX_IDENTIFIER_LENGTH}-character limit.`,
+    );
+  }
+  const qualifier = schema === undefined ? '' : `"${schema}".`;
+  const entriesIndex = `${name}_entries_limiter_state_seq`.slice(
+    0,
+    MAX_IDENTIFIER_LENGTH,
+  );
   return {
-    limiters: `${schema}"${name}_limiters"`,
-    entries: `${schema}"${name}_entries"`,
-    entriesIndex: `"${name}_entries_limiter_state_seq"`,
+    limiters: `${qualifier}"${name}_limiters"`,
+    entries: `${qualifier}"${name}_entries"`,
+    entriesIndex: `"${entriesIndex}"`,
   };
 }
 

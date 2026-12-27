@@ -82,6 +82,14 @@ afterAll(async () => {
 
 const freshPrefix = () => `cc_${(prefixCounter += 1)}`;
 
+async function secondaryIndexes(table: string): Promise<string[]> {
+  const { rows } = await pg.query<{ relname: string }>(
+    `SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+     WHERE i.indrelid = '"${table}"'::regclass AND NOT i.indisprimary`,
+  );
+  return rows.map(row => row.relname);
+}
+
 function limiter<W extends string = 'default'>(
   limits: ConcurrencyLimits<W>,
   extra: Partial<PostgresConcurrencyLimiterOptions<W>> = {},
@@ -366,6 +374,54 @@ describe('createPostgresConcurrencyLimiter', () => {
         { pollIntervalMs: 1_000, queueEntryTtlMs: 1_500 },
       ),
     ).toThrow(ConcurrencyConfigError);
+  });
+
+  it('rejects table prefixes whose table names would be truncated', async () => {
+    // PostgreSQL truncates identifiers to 63 characters. One more character
+    // would truncate `<prefix>_limiters` and cut the index name down to
+    // `<prefix>_entries`.
+    const longest = 'p'.repeat(54);
+    const worker = limiter({ maxConcurrent: 1 }, { tablePrefix: longest });
+    await worker.release(await worker.acquire(request(undefined)));
+    expect(await secondaryIndexes(`${longest}_entries`)).toEqual([
+      `${longest}_entries_`,
+    ]);
+    expect(() =>
+      limiter({ maxConcurrent: 1 }, { tablePrefix: `${longest}p` }),
+    ).toThrow(ConcurrencyConfigError);
+    expect(() => postgresConcurrencySchemaSql(`${longest}p`)).toThrow(
+      /at most 54 characters/,
+    );
+    expect(() =>
+      postgresConcurrencySchemaSql(`${'s'.repeat(63)}.${longest}`),
+    ).not.toThrow();
+    expect(() =>
+      postgresConcurrencySchemaSql(`${'s'.repeat(64)}.${longest}`),
+    ).toThrow(ConcurrencyConfigError);
+  });
+
+  it('keeps the tables that 0.1.0 created for a long prefix', async () => {
+    // 0.1.0 named the index without shortening it and let PostgreSQL
+    // truncate the name.
+    const tablePrefix = 'tenant_acme_prod_runcell_concurrency_v2';
+    for (const statement of postgresConcurrencySchemaSql(tablePrefix)) {
+      await pg.query(
+        statement.replace(
+          /CREATE INDEX IF NOT EXISTS "[^"]+"/,
+          `CREATE INDEX IF NOT EXISTS "${tablePrefix}_entries_limiter_state_seq"`,
+        ),
+      );
+    }
+    const a = limiter({ maxConcurrent: 1 }, { tablePrefix });
+    const b = limiter({ maxConcurrent: 1 }, { tablePrefix });
+    const held = await a.acquire(request(undefined));
+    await expect(
+      b.acquire(request(undefined, { timeoutMs: 50 })),
+    ).rejects.toBeInstanceOf(ConcurrencyTimeoutError);
+    await a.release(held);
+    expect(await secondaryIndexes(`${tablePrefix}_entries`)).toEqual([
+      `${tablePrefix}_entries_limiter_state_seq`.slice(0, 63),
+    ]);
   });
 
   it('exposes an idempotent schema migration', async () => {
