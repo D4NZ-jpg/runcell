@@ -305,6 +305,78 @@ describe('createPiSession', () => {
     );
   });
 
+  it('releases the host resources when destroy runs while stop waits on the sandbox', async () => {
+    // The first subscription is the session's; each turn adds its own.
+    const subscribe = vi.fn(() => vi.fn());
+    const shutdown = vi.fn(async () => {});
+    piMock.session = createPiAgentSession({
+      subscribe,
+      extensionRunner: {
+        hasHandlers: vi.fn((name: string) => name === 'session_shutdown'),
+        emit: shutdown,
+      },
+    });
+    vi.mocked(SessionManager.open).mockReturnValueOnce({
+      getSessionFile: () => '/host/sessions/resumed.jsonl',
+    } as never);
+    const sandbox = createSandboxSession();
+    vi.mocked(sandbox.readBinaryFile).mockResolvedValue(Buffer.from('{}\n'));
+    const write = createDeferred<void>();
+    vi.mocked(sandbox.writeBinaryFile).mockReturnValue(write.promise);
+    const sessionWorkDir = '/sandbox/work-stop-hangs';
+    const hostRoot = path.join(
+      tmpdir(),
+      'ai-sdk-harness',
+      'pi',
+      'session-stop-hangs',
+    );
+    const session = await createPiSession({
+      sessionId: 'session-stop-hangs',
+      sandboxSession: sandbox,
+      sessionWorkDir,
+      skills: [],
+      settings: {},
+      isResume: true,
+      resumeSessionFileName: 'resumed.jsonl',
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'next',
+      tools: [],
+      emit: vi.fn(),
+    });
+    await control.done;
+    const unsubscribe = subscribe.mock.results[0]!.value;
+
+    const stopped = session.doStop();
+    await vi.waitFor(() => {
+      expect(sandbox.writeBinaryFile).toHaveBeenCalledTimes(1);
+    });
+    await session.doDestroy();
+
+    // Stop still waits on the sandbox write; destroy released everything
+    // this process holds for the session.
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(shutdown).toHaveBeenCalledTimes(1);
+    expect(piMock.session.dispose).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(hostRoot)).toBe(false);
+    fs.mkdirSync(path.join(hostRoot, 'workspace'), { recursive: true });
+    expect(fs.existsSync(sessionWorkDir)).toBe(false);
+    fs.rmSync(hostRoot, { recursive: true, force: true });
+
+    // The write completing later must not tear the session down again.
+    write.resolve();
+    await expect(stopped).resolves.toEqual({
+      type: 'resume-session',
+      harnessId: 'pi',
+      specificationVersion: 'harness-v1',
+      data: { sessionFileName: 'resumed.jsonl' },
+    });
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(shutdown).toHaveBeenCalledTimes(1);
+    expect(piMock.session.dispose).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(hostRoot)).toBe(false);
+  });
+
   it('wires engine telemetry without altering cache warming or the stream function', async () => {
     piMock.modelRuntimeCreate.mockResolvedValue({
       getModels: () => [],
