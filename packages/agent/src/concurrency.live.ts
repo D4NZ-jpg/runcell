@@ -19,9 +19,18 @@ const model =
 
 function credentials(): Credentials {
   const value = process.env['RUNCELL_LIVE_CREDENTIALS'] ?? 'local';
-  if (value === 'local') return 'local';
-  if (value === 'env') return { type: 'env' };
-  return { type: 'agentDir', path: value.replace(/^agentDir:/, '') };
+  if (value === 'local') {
+    return 'local';
+  }
+  if (value === 'env') {
+    return { type: 'env' };
+  }
+  if (value.startsWith('agentDir:')) {
+    return { type: 'agentDir', path: value.slice('agentDir:'.length) };
+  }
+  throw new Error(
+    'RUNCELL_LIVE_CREDENTIALS must be local, env, or agentDir:/path.',
+  );
 }
 
 /** A capacity-1 limiter that counts held slots, so tests can check the limit. */
@@ -125,14 +134,17 @@ describe('live concurrency limits', () => {
         prompt: 'Count from 1 to 20, one number per line.',
         timeoutMs,
       });
-      const activeDuringDeltas: number[] = [];
+      let deltas = 0;
       for await (const _delta of run.textStream) {
-        activeDuringDeltas.push(state.active);
+        deltas += 1;
       }
       const result = await run.result;
       expect(result.text).toContain('20');
-      expect(activeDuringDeltas.length).toBeGreaterThan(1);
-      expect(activeDuringDeltas.every(n => n === 1)).toBe(true);
+      expect(deltas).toBeGreaterThan(1);
+      // The slot is held at the provider boundary, which the offline gate
+      // tests check; buffered deltas can arrive after it was released.
+      expect(state.grants).toBe(1);
+      expect(state.peak).toBe(1);
       expect(state.active).toBe(0);
     },
     timeoutMs,
