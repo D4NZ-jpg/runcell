@@ -118,17 +118,16 @@ function unwrapPiToolResult(event: PiSessionEvent): never {
 
   for (const content of candidates) {
     if (!Array.isArray(content)) continue;
-    const text = content
-      .filter(
-        (p): p is { type: 'text'; text: string } =>
-          !!p &&
-          typeof p === 'object' &&
-          (p as { type?: unknown }).type === 'text' &&
-          typeof (p as { text?: unknown }).text === 'string',
-      )
-      .map(p => p.text)
-      .join('');
-    if (text) return text as never;
+    const textParts = content.filter(
+      (p): p is { type: 'text'; text: string } =>
+        !!p &&
+        typeof p === 'object' &&
+        (p as { type?: unknown }).type === 'text' &&
+        typeof (p as { text?: unknown }).text === 'string',
+    );
+    if (textParts.length > 0) {
+      return textParts.map(p => p.text).join('') as never;
+    }
   }
 
   if (typeof event.result === 'string') return event.result as never;
