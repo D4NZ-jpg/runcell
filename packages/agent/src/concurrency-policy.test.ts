@@ -66,6 +66,14 @@ describe('resolveConcurrencyLimits', () => {
     ],
     ['an unknown default workload', { maxConcurrent: 1, defaultWorkload: 'x' }],
     ['no workloads', { maxConcurrent: 1, workloads: {} }],
+    ['a bigint limit', { maxConcurrent: 1n as never }],
+    [
+      'a workload named __proto__',
+      {
+        maxConcurrent: 2,
+        workloads: { ['__proto__']: { reserved: 1 }, b: {} },
+      },
+    ],
   ])('rejects %s', (_name, value) => {
     expect(() => resolveConcurrencyLimits(value)).toThrow(
       ConcurrencyConfigError,

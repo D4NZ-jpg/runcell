@@ -36,9 +36,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function describe(value: unknown): string {
-  // `JSON.stringify` returns undefined for undefined and functions.
-  const text = JSON.stringify(value) as string | undefined;
-  return text ?? typeof value;
+  try {
+    // `JSON.stringify` returns undefined for undefined and functions.
+    const text = JSON.stringify(value) as string | undefined;
+    return text ?? typeof value;
+  } catch {
+    // Not serializable (a bigint, a cycle).
+    return typeof value;
+  }
 }
 
 function positiveInt(value: unknown, label: string, workload?: string): number {
@@ -101,6 +106,10 @@ export function resolveConcurrencyLimits<W extends string>(
     const label = `Workload "${name}"`;
     if (name.length === 0) {
       fail('Workload names must be non-empty.');
+    }
+    if (name === '__proto__') {
+      // Assigning that key would change the prototype, not add a workload.
+      fail(`${label} is not an allowed workload name.`, name);
     }
     if (!isRecord(raw)) {
       fail(`${label} must be an object.`, name);
