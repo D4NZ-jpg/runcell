@@ -235,8 +235,13 @@ export function validateRunOptions(
 
 function validatePositiveInt(value: unknown, label: string): void {
   if (!Number.isSafeInteger(value) || (value as number) < 1) {
+    const received =
+      value !== null &&
+      (typeof value === 'object' || typeof value === 'function')
+        ? typeof value
+        : String(value);
     throw new InvalidOptionError(
-      `${label} must be a positive integer, received: ${String(value)}`,
+      `${label} must be a positive integer, received: ${received}`,
     );
   }
 }
