@@ -3,7 +3,7 @@
  * extension registers a scripted in-process provider, so every provider
  * request goes through the same stream-function path production uses.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
@@ -34,6 +34,8 @@ interface ProviderProbe {
   calls: number;
   /** Called synchronously when a request starts; may throw to fail the test. */
   onRequest?: () => void;
+  /** Awaited after the text delta, before `done`, for text replies. */
+  beforeDone?: () => Promise<void>;
 }
 
 function message(
@@ -109,11 +111,18 @@ function fakeProvider(
               delta: reply.text,
               partial,
             } as never);
-            stream.push({
-              type: 'done',
-              reason: 'stop',
-              message: message([{ type: 'text', text: reply.text }], 'stop'),
-            } as never);
+            const done = () => {
+              stream.push({
+                type: 'done',
+                reason: 'stop',
+                message: message([{ type: 'text', text: reply.text }], 'stop'),
+              } as never);
+            };
+            if (probe.beforeDone) {
+              void probe.beforeDone().then(done);
+            } else {
+              done();
+            }
             return;
           }
           stream.push({
@@ -363,6 +372,55 @@ describe('concurrency limits (end to end)', { timeout: 30_000 }, () => {
     const result = await run.result;
     expect(result.text).toBe('streamed');
     expect(activeDuringDeltas.length).toBeGreaterThan(0);
+    expect(state.active).toBe(0);
+  });
+
+  it('keeps the permit while the provider stream is paused before done', async () => {
+    const { limiter, state } = trackedLimiter(1);
+    const events: ConcurrencyEvent[] = [];
+    let reachedPause!: () => void;
+    const paused = new Promise<void>(resolve => (reachedPause = resolve));
+    let resume!: () => void;
+    const resumed = new Promise<void>(resolve => (resume = resolve));
+    const probe: ProviderProbe = {
+      calls: 0,
+      onRequest: requirePermit(state),
+      beforeDone: () => {
+        reachedPause();
+        return resumed;
+      },
+    };
+    const agent = createAgent({
+      model: 'fake/model',
+      concurrency: { limiter },
+      events: { onConcurrency: e => events.push(e) },
+      pi: { extensions: [fakeProvider(() => ({ text: 'streamed' }), probe)] },
+    });
+    const first = agent.stream({ prompt: 'first' });
+    const firstDeltas: string[] = [];
+    for await (const delta of first.textStream) {
+      firstDeltas.push(delta);
+      if (firstDeltas.length === 1) break;
+    }
+    // A run that ends instead of pausing fails here rather than hanging.
+    await Promise.race([paused, first.result]);
+    // Text has been delivered, the response is still open: the slot is held.
+    expect(firstDeltas).toEqual(['streamed']);
+    expect(state.active).toBe(1);
+    const second = agent.run({ prompt: 'second' });
+    await vi.waitFor(() => {
+      expect(events.filter(e => e.type === 'wait-started')).toHaveLength(2);
+    });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(probe.calls).toBe(1);
+    expect(state.active).toBe(1);
+
+    resume();
+    expect((await first.result).text).toBe('streamed');
+    expect((await second).text).toBe('streamed');
+    expect(probe.calls).toBe(2);
+    // The second request got the slot only after the first released it.
+    expect(state.peak).toBe(1);
     expect(state.active).toBe(0);
   });
 
