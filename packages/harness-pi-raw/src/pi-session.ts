@@ -1027,7 +1027,9 @@ export async function createPiSession(
       silentAbort = input.abortSignal?.reason === PI_SILENT_TURN_ABORT_REASON;
       piSession?.abort().catch(() => {});
     };
-    if (input.abortSignal) {
+    if (input.abortSignal?.aborted) {
+      abortHandler();
+    } else if (input.abortSignal) {
       input.abortSignal.addEventListener('abort', abortHandler, {
         once: true,
       });
@@ -1274,9 +1276,24 @@ export async function createPiSession(
     tools: ReadonlyArray<HarnessV1ToolSpec>;
     emit: (part: HarnessV1StreamPart) => void;
     abortSignal?: AbortSignal;
+    /** Runs once Pi has the prompt; a cancelled setup never gets there. */
+    onPromptStart?: () => void;
   }): Promise<HarnessV1PromptControl> {
     if (stopped) {
       throw new Error('Pi session has been stopped.');
+    }
+    /*
+     * A cancelled turn settles like an aborted one — `error` part, clean
+     * close — rather than rejecting: the harness logs a failed turn start to
+     * stderr even for the caller's own signal, but not an in-stream error.
+     */
+    const settleCancelled = (signal: AbortSignal): HarnessV1PromptControl => {
+      turnOpts.emit({ type: 'stream-start' });
+      turnOpts.emit({ type: 'error', error: signal.reason });
+      return createPromptControl({ done: Promise.resolve() });
+    };
+    if (turnOpts.abortSignal?.aborted) {
+      return settleCancelled(turnOpts.abortSignal);
     }
 
     const userTools = turnOpts.tools;
@@ -1293,6 +1310,14 @@ export async function createPiSession(
       sandboxWorkDir: input.sessionWorkDir,
       hostWorkDir,
     });
+    /*
+     * The abort listener is installed on the prompt control, after setup. A
+     * signal aborted during the remote calls above would otherwise never
+     * reach Pi and the prompt would run to completion.
+     */
+    if (turnOpts.abortSignal?.aborted) {
+      return settleCancelled(turnOpts.abortSignal);
+    }
 
     currentEmit = turnOpts.emit;
     silentAbort = false;
@@ -1305,6 +1330,7 @@ export async function createPiSession(
     });
 
     turnOpts.emit({ type: 'stream-start' });
+    turnOpts.onPromptStart?.();
 
     const turnPromise = (async () => {
       let terminalError: string | undefined;
@@ -1564,13 +1590,17 @@ export async function createPiSession(
       if (!instructionsApplied && promptOpts.instructions) {
         text = frameInstructions(promptOpts.instructions, text);
       }
-      instructionsApplied = true;
 
       return runTurn({
         text,
         tools: promptOpts.tools ?? [],
         emit: promptOpts.emit,
         abortSignal: promptOpts.abortSignal,
+        // A turn cancelled before Pi saw the prompt sent no instructions, so
+        // the next prompt on this session must still carry them.
+        onPromptStart: () => {
+          instructionsApplied = true;
+        },
       });
     },
 
