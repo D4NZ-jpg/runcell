@@ -376,32 +376,48 @@ export function createPostgresCredentialStore(
     return call;
   };
 
-  return {
-    withLock<T>(key: string, fn: CredentialUpdate<T>): Promise<T> {
-      return queued(key, async () => {
-        const call: { started: boolean; finished?: { result: T } } = {
-          started: false,
-        };
-        try {
-          return await locked(key, async current => {
-            call.started = true;
-            const update = await fn(current);
-            call.finished = update;
-            return update;
-          });
-        } catch (err) {
-          const outage = cacheFallback && isUnavailableError(err);
-          if (call.finished !== undefined) {
-            // Only the save or the commit failed.
-            if ((await saveUnsaved(key)) || outage) {
-              return call.finished.result;
-            }
-            throw err;
-          }
-          if (call.started || !outage || !cache.has(key)) throw err;
-          return offline(key, fn);
-        }
+  const attempt = async <T>(
+    key: string,
+    fn: CredentialUpdate<T>,
+  ): Promise<T> => {
+    const call: { started: boolean; finished?: { result: T } } = {
+      started: false,
+    };
+    try {
+      return await locked(key, async current => {
+        call.started = true;
+        const update = await fn(current);
+        call.finished = update;
+        return update;
       });
+    } catch (err) {
+      const outage = cacheFallback && isUnavailableError(err);
+      if (call.finished !== undefined) {
+        // Only the save or the commit failed.
+        if ((await saveUnsaved(key)) || outage) return call.finished.result;
+        throw err;
+      }
+      if (call.started || !outage || !cache.has(key)) throw err;
+      return offline(key, fn);
+    }
+  };
+
+  return {
+    async withLock<T>(key: string, fn: CredentialUpdate<T>): Promise<T> {
+      try {
+        // Reach the database before joining the queue, so that calls during
+        // an outage fail together instead of one connect timeout each. The
+        // connection is not kept: a queued call must not hold one, or the
+        // retry of a failed save could wait for the pool forever.
+        await ensure();
+        (await pool.connect()).release();
+      } catch (err) {
+        if (!cacheFallback || !isUnavailableError(err) || !cache.has(key)) {
+          throw err;
+        }
+        return queued(key, () => offline(key, fn));
+      }
+      return queued(key, () => attempt(key, fn));
     },
 
     async replace(key, blob, { overwriteUnreadable = false } = {}) {

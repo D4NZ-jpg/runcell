@@ -33,8 +33,9 @@ across processes and machines, queue on the row lock rather than fail, which
 is what the runcell `CredentialStore` contract requires. A refresh in one
 deployment always sees the blob committed by the previous lock holder, so a
 rotated token is never overwritten with a stale one. Calls for a key from one
-process run one at a time in that process, whether they reach the database or
-not; a positive `lockTimeoutMs` bounds that wait too.
+process connect in parallel, then run one at a time in that process, whether
+they reached the database or not; a positive `lockTimeoutMs` bounds that wait
+too.
 
 When the database is unreachable, the store serves the last blob this process
 successfully read or wrote (per key), so agents keep running through an
