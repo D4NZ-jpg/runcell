@@ -496,6 +496,8 @@
 .rc-dialog {
   box-sizing: border-box;
   width: min(27rem, calc(100vw - 2rem));
+  /* Centered even where the host app resets every margin. */
+  margin: auto;
   padding: 1.375rem;
   border: 1px solid var(--rc-border);
   border-radius: calc(var(--rc-radius) + 4px);
