@@ -56,8 +56,9 @@ export interface PostgresCredentialStoreOptions {
    * Per-transaction `lock_timeout` in milliseconds. `0` (the default)
    * waits indefinitely: concurrent `withLock` calls queue on the row lock,
    * which is what the `CredentialStore` contract requires. Set a positive
-   * value only as a last-resort guard against a wedged holder; on expiry
-   * the call rejects with Postgres error `55P03`.
+   * value only as a last-resort guard against a wedged holder in another
+   * process; on expiry the call rejects with Postgres error `55P03`. Calls
+   * from the same process queue in memory before they take the row lock.
    */
   lockTimeoutMs?: number;
 
@@ -143,7 +144,8 @@ export function postgresCredentialStoreSql(
  * across processes and machines — queue on the row lock rather than fail,
  * so a token refresh in one deployment can never clobber a rotation
  * committed by another: whoever wins the lock sees the loser's committed
- * blob before deciding to refresh.
+ * blob before deciding to refresh. Calls for a key from one process run
+ * one at a time in that process, whether they reach the database or not.
  *
  * Failed saves: a refresh consumes the old refresh token, so a rotated blob
  * that fails to save is kept in memory and saved again as long as the row
@@ -168,7 +170,8 @@ export function createPostgresCredentialStore(
   const cache = new Map<string, Snapshot>();
   /** Rotated blobs that are not confirmed in the database yet. */
   const unsaved = new Map<string, Snapshot>();
-  const offlineQueues = new Map<string, Promise<unknown>>();
+  /** The last `withLock` call per key; the next one starts after it. */
+  const queues = new Map<string, Promise<unknown>>();
   let ensured: Promise<void> | undefined;
 
   const ensure = async (): Promise<void> => {
@@ -314,55 +317,64 @@ export function createPostgresCredentialStore(
     return !unsaved.has(key);
   };
 
+  /** Run `fn` on the cached blob. */
+  const offline = async <T>(
+    key: string,
+    fn: CredentialUpdate<T>,
+  ): Promise<T> => {
+    const cached = cache.get(key);
+    const { result, next } = await fn(cached?.blob);
+    if (next !== undefined) {
+      const rotated = { stored: cached?.stored ?? null, blob: next };
+      unsaved.set(key, rotated);
+      cache.set(key, rotated);
+    }
+    return result;
+  };
+
   /**
-   * Run `fn` on the cached blob. Calls for a key run one at a time, so two
-   * runs in this process never refresh with the same token.
+   * Run `task` after the previous call for `key` in this process has
+   * settled, so two calls never refresh with the same token: a call whose
+   * connection fails must not run on the cache while another call for the
+   * key is still inside its transaction.
    */
-  const offline = <T>(key: string, fn: CredentialUpdate<T>): Promise<T> => {
-    const call = (offlineQueues.get(key) ?? Promise.resolve()).then(
-      async () => {
-        const cached = cache.get(key);
-        const { result, next } = await fn(cached?.blob);
-        if (next !== undefined) {
-          const rotated = { stored: cached?.stored ?? null, blob: next };
-          unsaved.set(key, rotated);
-          cache.set(key, rotated);
-        }
-        return result;
-      },
-    );
+  const queued = <T>(key: string, task: () => Promise<T>): Promise<T> => {
+    const call = (queues.get(key) ?? Promise.resolve()).then(task);
     const tail = call
       .catch(() => undefined)
       .then(() => {
-        if (offlineQueues.get(key) === tail) offlineQueues.delete(key);
+        if (queues.get(key) === tail) queues.delete(key);
       });
-    offlineQueues.set(key, tail);
+    queues.set(key, tail);
     return call;
   };
 
   return {
-    async withLock<T>(key: string, fn: CredentialUpdate<T>): Promise<T> {
-      await offlineQueues.get(key);
-      const call: { started: boolean; finished?: { result: T } } = {
-        started: false,
-      };
-      try {
-        return await locked(key, async current => {
-          call.started = true;
-          const update = await fn(current);
-          call.finished = update;
-          return update;
-        });
-      } catch (err) {
-        const outage = cacheFallback && isUnavailableError(err);
-        if (call.finished !== undefined) {
-          // Only the save or the commit failed.
-          if ((await saveUnsaved(key)) || outage) return call.finished.result;
-          throw err;
+    withLock<T>(key: string, fn: CredentialUpdate<T>): Promise<T> {
+      return queued(key, async () => {
+        const call: { started: boolean; finished?: { result: T } } = {
+          started: false,
+        };
+        try {
+          return await locked(key, async current => {
+            call.started = true;
+            const update = await fn(current);
+            call.finished = update;
+            return update;
+          });
+        } catch (err) {
+          const outage = cacheFallback && isUnavailableError(err);
+          if (call.finished !== undefined) {
+            // Only the save or the commit failed.
+            if ((await saveUnsaved(key)) || outage) {
+              return call.finished.result;
+            }
+            throw err;
+          }
+          if (call.started || !outage || !cache.has(key)) throw err;
+          return offline(key, fn);
         }
-        if (call.started || !outage || !cache.has(key)) throw err;
-        return offline(key, fn);
-      }
+      });
     },
 
     async replace(key, blob, { overwriteUnreadable = false } = {}) {
