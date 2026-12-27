@@ -33,8 +33,10 @@ schema before returning. `result.data` contains the validated value, while
 ## Repair turns
 
 If the agent finishes without submitting a valid payload, runcell runs a
-repair turn asking it to correct the submission. Configure the budget with
-`maxRepairs` (default `1`):
+repair turn asking it to correct the submission. When a submission was
+rejected by the schema, the repair prompt quotes the validation issues (field
+path and message, cut after 4000 characters) so the agent corrects the right
+fields. Configure the budget with `maxRepairs` (default `1`):
 
 ```ts
 const agent = createAgent({ model, maxRepairs: 2 });
