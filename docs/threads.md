@@ -27,9 +27,9 @@ A thread has two parts:
   (`{ role, content, data?, createdAt }`). Use it to render a chat UI, inspect
   turns in tests, or write logs.
 - `continuation`, included in `toJSON()`, is an opaque, compressed capture of
-  the engine's conversation state. It is updated after each successful turn,
-  allowing the next run to restore the internal state rather than a summary.
-  Do not inspect or edit it.
+  the engine's conversation state. It is updated after each successful turn
+  and after a turn the caller aborted, allowing the next run to restore the
+  internal state rather than a summary. Do not inspect or edit it.
 
 If a continuation is missing or unusable, such as after an engine upgrade,
 runcell falls back to replaying `messages` as context. Some conversation state
@@ -90,10 +90,19 @@ A thread's continuation is portable across sandboxes. You can resume a
 conversation in a new sandbox, from a restored snapshot, or on another
 machine.
 
-## Failed runs
+## Failed and aborted runs
 
-A thread is updated only after a successful run. If a run throws, the thread
-remains unchanged and can be reused for a retry.
+A thread's `messages` are updated only after a successful run. If a run throws,
+the messages remain unchanged and the thread can be reused for a retry.
+
+A run that the caller aborts (through `signal` or `timeoutMs`) still keeps the
+conversation up to the interruption in the continuation, so the next run on
+the thread continues from there: the model sees the interrupted prompt and
+whatever it did before the stop. The interrupted turn is not added to
+`messages`. If that state cannot be captured, for example because the sandbox
+stops answering (an aborted run waits at most 10 seconds for the capture),
+the thread keeps the continuation it had before the run. Any other failure
+leaves the thread unchanged.
 
 A thread deep-copies every turn it records, so a run's `data` must be
 structured-cloneable (plain values; no functions or proxies). A result that
