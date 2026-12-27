@@ -544,6 +544,13 @@ async function runAttemptWithHarness({
       ? renderThreadContext(threadInternals.messages)
       : undefined;
 
+  // The framework wraps the adapter session it hands back from
+  // createSession, so Pi's per-session usage totals are read from the
+  // adapter session the harness reports at start.
+  let adapterSession: object | undefined;
+  const sessionUsageTotals = () =>
+    adapterSession ? getPiSessionUsageTotals(adapterSession) : undefined;
+
   const harnessAgent = new HarnessAgent({
     id: 'runcell',
     harness: createPi(
@@ -554,6 +561,9 @@ async function runAttemptWithHarness({
         runOptions.conversationId ?? runOptions.thread?.id,
         events,
         runAttempt?.onProviderResponse,
+        session => {
+          adapterSession = session;
+        },
       ),
     ),
     permissionMode: 'allow-all',
@@ -624,7 +634,7 @@ async function runAttemptWithHarness({
   // aborts, pauses); Pi's session stats pair tokens and cost atomically, so
   // the interval delta survives every completion path. The stream-accumulated
   // usage remains the fallback when no totals are recorded.
-  const usageBaseline = getPiSessionUsageTotals(session);
+  const usageBaseline = sessionUsageTotals();
 
   try {
     const maxAttempts = schema ? config.maxRepairs : 0;
@@ -722,11 +732,7 @@ async function runAttemptWithHarness({
           files: [...changedFiles.values()],
           finishReason,
           sessionId: session.sessionId,
-          usage: finalizeRunUsage(
-            usage,
-            usageBaseline,
-            getPiSessionUsageTotals(session),
-          ),
+          usage: finalizeRunUsage(usage, usageBaseline, sessionUsageTotals()),
         };
       }
 
@@ -763,11 +769,7 @@ async function runAttemptWithHarness({
           files: [...changedFiles.values()],
           finishReason,
           sessionId: session.sessionId,
-          usage: finalizeRunUsage(
-            usage,
-            usageBaseline,
-            getPiSessionUsageTotals(session),
-          ),
+          usage: finalizeRunUsage(usage, usageBaseline, sessionUsageTotals()),
         };
       }
     }
@@ -795,25 +797,19 @@ async function runAttemptWithHarness({
       callerAborted || useConcurrencyFailure
         ? undefined
         : findPiExtensionError(runError);
+    const runUsage = finalizeRunUsage(
+      usage,
+      usageBaseline,
+      sessionUsageTotals(),
+    );
     const failure = useConcurrencyFailure
-      ? withUsage(
-          concurrencyFailure,
-          finalizeRunUsage(
-            usage,
-            usageBaseline,
-            getPiSessionUsageTotals(session),
-          ),
-        )
+      ? withUsage(concurrencyFailure, runUsage)
       : extensionError
-        ? new ExtensionError(extensionError.message, { cause: runError })
-        : toRunFailure(
-            runError,
-            finalizeRunUsage(
-              usage,
-              usageBaseline,
-              getPiSessionUsageTotals(session),
-            ),
-          );
+        ? new ExtensionError(extensionError.message, {
+            cause: runError,
+            usage: runUsage,
+          })
+        : toRunFailure(runError, runUsage);
     // A credential failure that the chain will retry on the next source is
     // reported through onCredentialFallback instead of onError.
     if (!(await runAttempt?.willRetry(failure))) {
@@ -1660,6 +1656,7 @@ function createPiSettings(
   conversationId?: string,
   events?: AgentEvents,
   onProviderResponse?: CredentialLease['onResponse'],
+  onSessionStart?: PiHarnessSettings['onSessionStart'],
 ): PiHarnessSettings {
   const { credentials, model, systemPrompt } = config;
   const extensions: readonly ExtensionFactory[] = onProviderResponse
@@ -1715,6 +1712,7 @@ function createPiSettings(
         }
       : {}),
     ...(events?.onEngineEvent ? { onEngineEvent: events.onEngineEvent } : {}),
+    ...(onSessionStart ? { onSessionStart } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(systemPrompt
       ? {
