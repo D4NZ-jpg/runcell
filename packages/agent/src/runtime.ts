@@ -24,6 +24,7 @@ import {
   getPiSessionUsageTotals,
   PI_SILENT_TURN_ABORT_REASON,
   type PiCredentialStore,
+  type PiEngineEvent,
   type PiHarnessSettings,
   type PiProviderRequestGate,
   type PiSessionUsageTotals,
@@ -1811,7 +1812,13 @@ function createPiSettings(
           },
         }
       : {}),
-    ...(events?.onEngineEvent ? { onEngineEvent: events.onEngineEvent } : {}),
+    ...(events?.onEngineEvent
+      ? {
+          onEngineEvent: (event: PiEngineEvent) => {
+            safeEmit(events.onEngineEvent, event);
+          },
+        }
+      : {}),
     ...(onSessionStart ? { onSessionStart } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(systemPrompt
