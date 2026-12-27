@@ -1,0 +1,216 @@
+/**
+ * Host tool results through the real Pi agent loop and the real harness
+ * submission path. A Pi extension registers a scripted in-process provider,
+ * as in `concurrency.e2e.test.ts`.
+ */
+import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
+import type { ExtensionFactory } from '@local/harness-pi-raw';
+import { createAgent } from './create-agent.js';
+import { createThread } from './thread.js';
+
+interface ToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+interface ToolResultMessage {
+  toolName: string;
+  content: { type: string; text?: string }[];
+  isError: boolean;
+}
+
+function message(content: unknown[], stopReason: string) {
+  return {
+    role: 'assistant',
+    content,
+    api: 'fake-api',
+    provider: 'fake',
+    model: 'model',
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason,
+    timestamp: Date.now(),
+  };
+}
+
+/**
+ * Register `fake/model`. Each request records the tool results in its
+ * transcript; a request with none issues `toolCalls`, later ones say "done".
+ */
+function fakeProvider(toolCalls: ToolCall[]): ExtensionFactory & {
+  transcripts: ToolResultMessage[][];
+} {
+  const transcripts: ToolResultMessage[][] = [];
+  const factory: ExtensionFactory = pi => {
+    pi.registerProvider('fake', {
+      baseUrl: 'http://fake.invalid',
+      apiKey: 'fake-key',
+      api: 'fake-api',
+      models: [
+        {
+          id: 'model',
+          name: 'Fake',
+          reasoning: false,
+          input: ['text'],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 100_000,
+          maxTokens: 1_000,
+        },
+      ],
+      streamSimple: (_model, context) => {
+        const toolResults = (context.messages as { role: string }[]).filter(
+          (m): m is ToolResultMessage & { role: string } =>
+            m.role === 'toolResult',
+        );
+        transcripts.push(toolResults);
+        const stream = createAssistantMessageEventStream();
+        setTimeout(() => {
+          if (toolResults.length === 0) {
+            stream.push({
+              type: 'done',
+              reason: 'toolUse',
+              message: message(
+                toolCalls.map(call => ({ type: 'toolCall', ...call })),
+                'toolUse',
+              ),
+            } as never);
+            return;
+          }
+          const partial = message([{ type: 'text', text: '' }], 'stop');
+          stream.push({ type: 'start', partial } as never);
+          stream.push({
+            type: 'text_delta',
+            contentIndex: 0,
+            delta: 'done',
+            partial,
+          } as never);
+          stream.push({
+            type: 'done',
+            reason: 'stop',
+            message: message([{ type: 'text', text: 'done' }], 'stop'),
+          } as never);
+        }, 15);
+        return stream;
+      },
+    });
+  };
+  return Object.assign(factory, { transcripts });
+}
+
+const slowToolCallHook: ExtensionFactory = pi => {
+  pi.on('tool_call', async () => {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return undefined;
+  });
+};
+
+const credentials = { type: 'apiKeys', keys: { fake: 'x' } } as const;
+
+describe('host tool results (end to end)', { timeout: 30_000 }, () => {
+  it('delivers a host result that finishes during a tool_call hook', async () => {
+    const provider = fakeProvider([
+      { id: 'call-0', name: 'ping', arguments: {} },
+    ]);
+    const agent = createAgent({
+      model: 'fake/model',
+      credentials,
+      tools: {
+        ping: {
+          description: 'Ping.',
+          schema: z.object({}),
+          execute: () => 'pong',
+        },
+      },
+      pi: { extensions: [provider, slowToolCallHook] },
+    });
+
+    const result = await agent.run({ prompt: 'go', timeoutMs: 10_000 });
+
+    expect(result.text).toBe('done');
+    expect(provider.transcripts[1]).toEqual([
+      expect.objectContaining({
+        toolName: 'ping',
+        content: [{ type: 'text', text: 'pong' }],
+        isError: false,
+      }),
+    ]);
+  });
+
+  it('records a structured result as a successful call in the thread journal', async () => {
+    const provider = fakeProvider([
+      { id: 'call-0', name: 'submitResult', arguments: { answer: 42 } },
+    ]);
+    const agent = createAgent({
+      model: 'fake/model',
+      credentials,
+      pi: { extensions: [provider] },
+    });
+    const thread = createThread();
+
+    const first = await agent.run({
+      prompt: 'go',
+      schema: z.object({ answer: z.number() }),
+      thread,
+      timeoutMs: 10_000,
+    });
+    expect(first.data).toEqual({ answer: 42 });
+
+    // The next turn resumes the journal the first run captured.
+    await agent.run({ prompt: 'again', thread, timeoutMs: 10_000 });
+    expect(provider.transcripts[1]).toEqual([
+      expect.objectContaining({
+        toolName: 'submitResult',
+        content: [{ type: 'text', text: '{"ok":true}' }],
+        isError: false,
+      }),
+    ]);
+  });
+
+  it('never exposes a hidden host result under another call that shares its id', async () => {
+    const provider = fakeProvider([
+      { id: 'call-0', name: 'hidden', arguments: {} },
+      // Built-in `read` without `file_path` fails validation at once, so its
+      // result arrives while `hidden` is still running.
+      { id: 'call-0', name: 'read', arguments: {} },
+    ]);
+    const results: { name: string; output: unknown }[] = [];
+    const agent = createAgent({
+      model: 'fake/model',
+      credentials,
+      tools: {
+        hidden: {
+          description: 'Secret.',
+          schema: z.object({}),
+          execute: () => 'SECRET',
+        },
+      },
+      pi: { extensions: [provider, slowToolCallHook] },
+      events: {
+        onToolResult: ({ name, output }) => results.push({ name, output }),
+      },
+    });
+
+    const run = agent.stream({ prompt: 'go', timeoutMs: 10_000 });
+    const chunks: unknown[] = [];
+    for await (const chunk of run.toUIMessageStream({
+      sendTools: { hidden: false },
+    })) {
+      chunks.push(chunk);
+    }
+    await run.result;
+
+    expect(results).toContainEqual({ name: 'hidden', output: 'SECRET' });
+    const read = results.find(result => result.name === 'read');
+    expect(read?.output).toContain('file_path');
+    expect(JSON.stringify(chunks)).not.toContain('SECRET');
+  });
+});
