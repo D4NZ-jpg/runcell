@@ -973,7 +973,10 @@ export function createAccounts<W extends string = string>(
         await announcePool(provider);
       } catch (error) {
         const accountId = lastOfPool.get(provider);
-        if (accountId) failures.push({ accountId, error });
+        if (!accountId) continue;
+        failures.push({ accountId, error });
+        // Once more, so that a listener that failed once still gets it now.
+        await announcePool(provider).catch(() => undefined);
       }
     }
     await db.finishCheck();
