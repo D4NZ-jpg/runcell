@@ -50,7 +50,7 @@
     "@ai-sdk/sandbox-just-bash": "1.0.226",
     "@earendil-works/pi-coding-agent": "^1.11.0",
     "@standard-schema/spec": "^1.1.0",
-    "just-bash": "2.14.5",
+    "just-bash": "3.6.5",
     "zod": "^3.25.76 || ^4.1.8"
   },
   "devDependencies": {
