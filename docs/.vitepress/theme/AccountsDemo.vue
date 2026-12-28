@@ -55,7 +55,6 @@ onBeforeUnmount(() => {
 <style scoped>
 .accounts-demo {
   margin: 16px 0;
-  overflow: hidden;
   border: 1px solid var(--vp-c-divider);
   border-radius: 12px;
 }

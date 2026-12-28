@@ -39,7 +39,7 @@ export function AccountMenu({ name, items, isBusy }: AccountMenuProps) {
           if (isBusy) event.preventDefault();
         }}
       >
-        More <Icon name="chevron" />
+        <Icon name="more" />
       </summary>
       {/* Keeps the focus, so Safari does not close the menu before the click. */}
       <div

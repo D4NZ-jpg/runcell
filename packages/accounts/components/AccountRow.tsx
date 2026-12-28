@@ -87,9 +87,6 @@ export function AccountRow({
       </div>
       <AccountDetail account={account} />
       <div className="rc-actions">
-        {items.length > 0 && (
-          <AccountMenu name={name} items={items} isBusy={isBusy} />
-        )}
         {needsLogin && (
           <button
             type="button"
@@ -100,6 +97,9 @@ export function AccountRow({
           >
             Reconnect
           </button>
+        )}
+        {items.length > 0 && (
+          <AccountMenu name={name} items={items} isBusy={isBusy} />
         )}
         <AccountSwitch
           name={name}

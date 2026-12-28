@@ -285,6 +285,7 @@
 
 .rc-legend > span {
   gap: 0.4375rem;
+  white-space: nowrap;
 }
 
 .rc-swatch {
@@ -303,6 +304,7 @@
 
 .rc-account {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.125rem;
   min-width: 0;
 }
@@ -320,11 +322,12 @@
   white-space: nowrap;
 }
 
-.rc-account > .rc-status {
+.rc-account > :is(.rc-status, .rc-warning) {
   font-size: 0.875em;
 }
 
 .rc-plan {
+  flex: none;
   color: var(--rc-muted);
   font-size: 0.875em;
   text-transform: capitalize;
@@ -367,7 +370,12 @@
 }
 
 .rc-menu > summary {
+  padding-inline: 0.5rem;
   list-style: none;
+}
+
+.rc-menu > summary .rc-icon {
+  stroke-width: 2.25;
 }
 
 .rc-menu > summary::-webkit-details-marker {
@@ -392,6 +400,11 @@
   background: Canvas;
   color: CanvasText;
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.14);
+}
+
+/* The last row has no room below it when the page cuts the panel off. */
+.rc-row + .rc-row + .rc-row:last-child .rc-menu > div {
+  inset-block: auto calc(100% + 0.25rem);
 }
 
 .rc-menu > div > button {
@@ -702,7 +715,7 @@
   overflow-wrap: anywhere;
 }
 
-@container (max-width: 38rem) {
+@container (max-width: 44rem) {
   .rc-list {
     grid-template-columns: minmax(0, 1fr) auto;
   }
@@ -726,7 +739,8 @@
   }
 
   .rc-row {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    column-gap: 0.875rem;
   }
 
   .rc-actions {
@@ -735,19 +749,17 @@
 
   .rc-actions > .rc-button {
     grid-row: 3;
-    grid-column: 1;
+    grid-column: 1 / -1;
   }
 
   .rc-actions > .rc-menu {
-    grid-row: 3;
+    grid-row: 1;
     grid-column: 2;
-    justify-self: end;
   }
 
   .rc-actions > .rc-switch {
     grid-row: 1;
-    grid-column: 2;
-    justify-self: end;
+    grid-column: 3;
   }
 }
 
