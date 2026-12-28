@@ -376,16 +376,18 @@ describe('grep tool per sandbox type (end to end)', { timeout: 30_000 }, () => {
     ['search of the first files', 1],
     ['search of the whole tree', 2],
   ])(
-    'starts no further search when aborted during the %s',
+    'finishes and stores a grep when the caller aborts during the %s',
     async (_, abortedSearch) => {
       const sandbox = await createVirtualSandbox();
       const abort = new AbortController();
       const toolResults: string[] = [];
+      const outputs: unknown[] = [];
       let searches = 0;
       try {
         for (let index = 0; index < 120; index += 1) {
           await sandbox.writeFile(`src/f${index}.ts`, 'const value = 1;\n');
         }
+        await sandbox.writeFile('src/last.ts', 'const\n');
         beforeEachCall(JustBash.prototype, 'runCommand', args => {
           if (!JSON.stringify(args).includes("grep '-r'")) return;
           searches += 1;
@@ -403,21 +405,33 @@ describe('grep tool per sandbox type (end to end)', { timeout: 30_000 }, () => {
           pi: {
             extensions: [
               toolCallingProvider(
-                // The word is common, but the pattern matches nothing.
+                // The word is common, but only the last file matches.
                 [{ name: 'grep', arguments: { pattern: 'const$', limit: 10 } }],
                 toolResults,
               ),
             ],
           },
         });
+        const thread = createThread();
         await expect(
-          agent.run({ prompt: 'go', sandbox, signal: abort.signal }),
+          agent.run({
+            prompt: 'go',
+            sandbox,
+            thread,
+            signal: abort.signal,
+            events: { onToolResult: ({ output }) => outputs.push(output) },
+          }),
         ).rejects.toThrow('caller left');
-        expect(searches).toBe(abortedSearch);
+        expect(searches).toBe(2);
+        expect(outputs).toEqual(['src/last.ts:1:const']);
+
+        // The next turn resumes the stored thread.
         await expect(
-          agent.run({ prompt: 'again', sandbox }),
+          agent.run({ prompt: 'again', sandbox, thread }),
         ).resolves.toMatchObject({ finishReason: 'stop' });
-        expect(toolResults.at(-1)).toContain('No matches found');
+        expect(toolResults).toEqual([
+          JSON.stringify([{ type: 'text', text: 'src/last.ts:1:const' }]),
+        ]);
       } finally {
         vi.restoreAllMocks();
         await sandbox.destroy();

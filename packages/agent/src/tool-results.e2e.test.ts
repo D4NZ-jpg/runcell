@@ -188,6 +188,61 @@ describe('host tool results (end to end)', { timeout: 30_000 }, () => {
     ]);
   });
 
+  it.each([
+    ['before', ['grep', 'submitResult']],
+    ['after', ['submitResult', 'grep']],
+  ])(
+    'stores and reports the matches of a grep called %s submitResult in one message',
+    async (_, names) => {
+      const calls: Record<string, Record<string, unknown>> = {
+        grep: { pattern: 'const', limit: 2 },
+        submitResult: { answer: 42 },
+      };
+      const provider = fakeProvider(
+        names.map((name, index) => ({
+          id: `call-${index}`,
+          name,
+          arguments: calls[name] ?? {},
+        })),
+      );
+      const results: { name: string; output: unknown }[] = [];
+      const agent = createAgent({
+        model: 'fake/model',
+        credentials,
+        pi: { extensions: [provider] },
+      });
+      const thread = createThread();
+
+      const first = await agent.run({
+        prompt: 'go',
+        schema: z.object({ answer: z.number() }),
+        thread,
+        // Enough files for the virtual sandbox to stop the search early.
+        files: Array.from({ length: 120 }, (_file, index) => ({
+          path: `src/f${String(index).padStart(3, '0')}.ts`,
+          text: 'const value = 1;\n',
+        })),
+        events: {
+          onToolResult: ({ name, output }) => results.push({ name, output }),
+        },
+        timeoutMs: 10_000,
+      });
+      expect(first.data).toEqual({ answer: 42 });
+      const matches =
+        'src/f000.ts:1:const value = 1;\nsrc/f001.ts:1:const value = 1;';
+      expect(results).toEqual([{ name: 'grep', output: matches }]);
+
+      // The next turn resumes the journal the first run captured.
+      await agent.run({ prompt: 'again', thread, timeoutMs: 10_000 });
+      expect(
+        provider.transcripts[1]?.find(({ toolName }) => toolName === 'grep'),
+      ).toMatchObject({
+        content: [{ type: 'text', text: matches }],
+        isError: false,
+      });
+    },
+  );
+
   it('shows the model an image the built-in read tool reads, and only its summary to callbacks', async () => {
     const png = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),

@@ -39,7 +39,6 @@ export interface PiRemoteOps {
       literal?: boolean;
       context?: number;
       limit?: number;
-      signal?: AbortSignal;
     },
   ): Promise<string>;
   exec(
@@ -237,7 +236,6 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       literal?: boolean;
       context?: number;
       limit?: number;
-      signal?: AbortSignal;
     },
   ): Promise<string> => {
     const remotePath = options.paths.toSandboxPath(input.path ?? '.');
@@ -275,7 +273,6 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
           glob: input.glob,
           limit,
           search: async operands => {
-            input.signal?.throwIfAborted();
             // No /dev/null here: just-bash keeps what is written to it, and its
             // grep prints file names for `-r` even with a single file.
             const { stdout } = await runShell(
@@ -286,7 +283,6 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
           },
         })
       : undefined;
-    if (options.stopGrepEarly) input.signal?.throwIfAborted();
     // GNU grep omits the name of a single file; a second operand restores it.
     // The virtual sandbox's grep has no -H.
     const result =
