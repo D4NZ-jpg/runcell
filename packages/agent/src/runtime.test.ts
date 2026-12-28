@@ -102,11 +102,9 @@ describe('defaultRuntime', () => {
     );
     const appendSystemPrompt = (
       state.piSettings[0] as {
-        resourceLoaderOptions?: {
-          appendSystemPromptOverride?: (sections: string[]) => string[];
-        };
+        appendSystemPromptOverride?: (sections: string[]) => string[];
       }
-    ).resourceLoaderOptions?.appendSystemPromptOverride;
+    ).appendSystemPromptOverride;
     expect(appendSystemPrompt?.(['base'])).toEqual([
       'base',
       'Use concise answers.',

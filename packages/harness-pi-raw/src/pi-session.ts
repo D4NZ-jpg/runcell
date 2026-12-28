@@ -2,11 +2,9 @@ import type {
   AgentSession,
   AgentToolResult,
   CreateModelRuntimeOptions,
-  DefaultResourceLoader,
   ExtensionFactory,
   ModelRuntime,
   ResourceLoader,
-  SettingsManager,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { mkdir, rm } from 'node:fs/promises';
@@ -85,27 +83,6 @@ import {
  * error. Cross-process resume still falls back to the persisted session file.
  */
 const parkedPiSessions = new Map<string, PiHarnessSession>();
-
-/**
- * Raw `resourceLoaderOptions` a session may set and still use the shared
- * empty resource loader: the resource switches (checked by value where the
- * decision is made), plus the append-system-prompt override that the
- * session's loader view applies itself.
- */
-const SHAREABLE_RESOURCE_LOADER_OPTIONS: ReadonlySet<string> = new Set([
-  'appendSystemPromptOverride',
-  'noExtensions',
-  'noThemes',
-  'noPromptTemplates',
-]);
-
-/*
- * Extension runtimes already handed to a Pi session. Disposing that session
- * invalidates its runtime for good, and only `resourceLoader.reload()` makes a
- * new one, so a loader still holding one of these must reload before the next
- * build. Module-level because a caller-supplied loader can serve many sessions.
- */
-const boundExtensionRuntimes = new WeakSet<object>();
 
 /*
  * Parked sessions hold live resources (VFS mount, host tmpdir, live Pi
@@ -385,13 +362,6 @@ export type PiThinkingLevel =
 
 export type PiTransport = 'auto' | 'sse' | 'websocket';
 
-export type PiResourceLoaderOptions = Partial<
-  Omit<
-    ConstructorParameters<typeof DefaultResourceLoader>[0],
-    'cwd' | 'agentDir' | 'settingsManager'
-  >
->;
-
 export interface PiSessionSettings {
   readonly auth?: PiAuthOptions;
   readonly model?: string;
@@ -399,14 +369,10 @@ export interface PiSessionSettings {
   /**
    * Preferred provider transport, for providers that have more than one.
    * Applied to every request of the session's runtime, including compaction
-   * and summaries, so it needs an adapter-owned runtime. Pi's default is
-   * 'auto'.
+   * and summaries. Pi's default is 'auto'.
    */
   readonly transport?: PiTransport;
-  /**
-   * Milliseconds a provider HTTP request may stay idle before Pi aborts it.
-   * Applied to an adapter-owned settings manager only.
-   */
+  /** Milliseconds a provider HTTP request may stay idle before Pi aborts it. */
   readonly httpIdleTimeoutMs?: number;
   /** Cache/session identity for fresh Pi journals only; resumes retain their id. */
   readonly providerSessionId?: string;
@@ -418,66 +384,35 @@ export interface PiSessionSettings {
    */
   readonly agentDir?: string;
 
-  /** Bring your own raw Pi SDK services. */
-  readonly modelRuntime?: ModelRuntime;
-  readonly settingsManager?: SettingsManager;
-  readonly resourceLoader?: ResourceLoader;
-
   /**
-   * Credential storage backing the adapter-created `ModelRuntime`. Ignored
-   * when `modelRuntime` is supplied (a runtime carries its own store). Use
-   * this to keep secrets out of the agent-dir `auth.json` — e.g. runcell's
-   * shared credential store.
+   * Credential storage backing the adapter-created `ModelRuntime`. Use this
+   * to keep secrets out of the agent-dir `auth.json` — e.g. runcell's shared
+   * credential store.
    */
   readonly piCredentials?: PiCredentialStore;
 
-  /** Raw `DefaultResourceLoader` knobs for extensions, prompts, themes, etc. */
-  readonly resourceLoaderOptions?: PiResourceLoaderOptions;
+  /** Replaces the sections Pi appends to its system prompt; none by default. */
+  readonly appendSystemPromptOverride?: (sections: string[]) => string[];
 
-  /** Convenience extension knobs merged into `resourceLoaderOptions`. */
   readonly extensionFactories?: ReadonlyArray<ExtensionFactory>;
-  readonly additionalExtensionPaths?: ReadonlyArray<string>;
-
-  /**
-   * Extension-registered tool names to activate. The stock adapter only
-   * activates harness built-ins plus AI SDK user tools.
-   */
-  readonly extensionToolNames?: ReadonlyArray<string>;
 
   /** Activate every registered Pi tool after the raw SDK session starts. */
   readonly activateAllExtensionTools?: boolean;
 
   /**
-   * Admission gate for every provider request in the session. The gate wraps
-   * the session's own `ModelRuntime`, so it cannot be combined with a
-   * caller-supplied `modelRuntime`. Cache warming is turned off on an
-   * adapter-owned settings manager, so background requests take no slots.
+   * Admission gate for every provider request in the session. Cache warming
+   * is turned off, so background requests take no slots.
    */
   readonly providerRequestGate?: PiProviderRequestGate;
-  /** Content-free, best-effort observations. Requires an adapter-owned runtime. */
+  /** Content-free, best-effort observations. */
   readonly onProviderRequest?: (event: PiProviderRequestEvent) => void;
   readonly onEngineEvent?: (event: PiEngineEvent) => void;
   /**
    * Status and headers of every provider response of the session's runtime,
    * including compaction and summaries, before the body is read. Best-effort;
-   * not every transport reports responses. Requires an adapter-owned runtime.
+   * not every transport reports responses.
    */
   readonly onProviderResponse?: (response: PiProviderResponse) => void;
-
-  /**
-   * Opt-in resource discovery. Defaults keep the stock adapter's safe mode.
-   * Discovery covers `agentDir` and the project `.pi` directory, which is
-   * mirrored from the sandbox workspace on every sandbox type and which the
-   * agent can write to. The mirror never contains workspace
-   * `.pi/extensions`, so extension discovery reaches `agentDir` only;
-   * workspace themes and prompt templates are discovered with their flags.
-   * `.pi/SYSTEM.md`, `.pi/APPEND_SYSTEM.md` and project skills are read
-   * regardless of these flags.
-   */
-  readonly enableExtensions?: boolean;
-  readonly enableThemes?: boolean;
-  readonly enablePromptTemplates?: boolean;
-  readonly allowGlobalSkills?: boolean;
 }
 
 export interface CreatePiSessionInput {
@@ -776,36 +711,20 @@ export async function createPiSession(
 
     // Pi auth + model catalog are global to this Pi session. These live on the
     // real host filesystem (`hostAgentDir`), never in the sandbox/workspace.
-    if (
-      (input.settings.providerRequestGate ||
-        input.settings.onProviderRequest ||
-        input.settings.onProviderResponse ||
-        input.settings.transport ||
-        input.settings.httpIdleTimeoutMs !== undefined) &&
-      input.settings.modelRuntime
-    ) {
-      throw new Error(
-        'providerRequestGate/onProviderRequest/onProviderResponse/transport/' +
-          'httpIdleTimeoutMs cannot be combined with a caller-supplied modelRuntime: they wrap ' +
-          'the runtime, and a shared runtime would apply them to other sessions.',
-      );
-    }
-    const modelRuntime =
-      input.settings.modelRuntime ??
-      (await ModelRuntime.create({
-        authPath: path.join(hostAgentDir, 'auth.json'),
-        // The adapter's own agent dir never holds model files; `null` keeps Pi
-        // from reading and writing its model store there for every provider.
-        modelsPath: input.settings.agentDir
-          ? path.join(hostAgentDir, 'models.json')
-          : null,
-        // runcell is a server library: do not make unrequested network calls,
-        // mutate the caller's agentDir, or risk a 15-second startup stall.
-        allowModelNetwork: false,
-        ...(input.settings.piCredentials
-          ? { credentials: input.settings.piCredentials }
-          : {}),
-      }));
+    const modelRuntime = await ModelRuntime.create({
+      authPath: path.join(hostAgentDir, 'auth.json'),
+      // The adapter's own agent dir never holds model files; `null` keeps Pi
+      // from reading and writing its model store there for every provider.
+      modelsPath: input.settings.agentDir
+        ? path.join(hostAgentDir, 'models.json')
+        : null,
+      // runcell is a server library: do not make unrequested network calls,
+      // mutate the caller's agentDir, or risk a 15-second startup stall.
+      allowModelNetwork: false,
+      ...(input.settings.piCredentials
+        ? { credentials: input.settings.piCredentials }
+        : {}),
+    });
     if (
       input.settings.transport ||
       input.settings.httpIdleTimeoutMs !== undefined ||
@@ -827,15 +746,12 @@ export async function createPiSession(
         () => gateHolder.onRequest,
       );
     }
-    const settingsManager =
-      input.settings.settingsManager ?? SettingsManager.inMemory();
-    if (!input.settings.settingsManager) {
-      if (input.settings.providerRequestGate) {
-        disableCacheWarming(settingsManager);
-      }
-      if (input.settings.httpIdleTimeoutMs !== undefined) {
-        settingsManager.setHttpIdleTimeoutMs(input.settings.httpIdleTimeoutMs);
-      }
+    const settingsManager = SettingsManager.inMemory();
+    if (input.settings.providerRequestGate) {
+      disableCacheWarming(settingsManager);
+    }
+    if (input.settings.httpIdleTimeoutMs !== undefined) {
+      settingsManager.setHttpIdleTimeoutMs(input.settings.httpIdleTimeoutMs);
     }
 
     // Run-scoped env (for the model resolver's gateway fallback heuristic).
@@ -845,85 +761,41 @@ export async function createPiSession(
       modelRuntime,
     );
 
-    const resourceLoaderOptions = input.settings.resourceLoaderOptions ?? {};
-    const userSkillsOverride = resourceLoaderOptions.skillsOverride;
-    const extensionFactories = [
-      ...(resourceLoaderOptions.extensionFactories ?? []),
-      ...(input.settings.extensionFactories ?? []),
-    ];
-    const additionalExtensionPaths = [
-      ...(resourceLoaderOptions.additionalExtensionPaths ?? []),
-      ...(input.settings.additionalExtensionPaths ?? []),
-    ];
-    // Pi runs in the host process. Keep stock safe defaults unless callers
-    // explicitly opt into raw SDK resource loading.
-    const noExtensions =
-      resourceLoaderOptions.noExtensions ??
-      !(input.settings.enableExtensions ?? false);
-    const noThemes =
-      resourceLoaderOptions.noThemes ?? !(input.settings.enableThemes ?? false);
-    const noPromptTemplates =
-      resourceLoaderOptions.noPromptTemplates ??
-      !(input.settings.enablePromptTemplates ?? false);
+    const extensionFactories = [...(input.settings.extensionFactories ?? [])];
     const appendSystemPromptOverride =
-      resourceLoaderOptions.appendSystemPromptOverride ?? (() => []);
-
-    // Extensions bind a loader to their session, so they keep it private.
-    const extensionsPossible =
-      !noExtensions ||
-      extensionFactories.length > 0 ||
-      additionalExtensionPaths.length > 0;
-
-    const sessionSkillsOverride: NonNullable<
-      PiResourceLoaderOptions['skillsOverride']
-    > = base => {
-      const overridden = userSkillsOverride ? userSkillsOverride(base) : base;
-      return {
-        ...overridden,
-        skills: input.settings.allowGlobalSkills
-          ? overridden.skills
-          : overridden.skills.filter(skill =>
-              isWithinWorkspace(skill.filePath, sessionWorkDir, hostWorkDir),
-            ),
-      };
-    };
+      input.settings.appendSystemPromptOverride ?? (() => []);
+    // Pi runs in the host process: extensions, themes and prompt templates are
+    // never discovered. `.pi/SYSTEM.md` and workspace skills still are.
     const createResourceLoader = (
-      overrides: Pick<
-        PiResourceLoaderOptions,
-        'skillsOverride' | 'appendSystemPromptOverride'
-      >,
+      appendOverride: (sections: string[]) => string[],
     ) =>
       new DefaultResourceLoader({
-        ...resourceLoaderOptions,
         cwd: sessionWorkDir,
         agentDir: hostAgentDir,
         settingsManager,
         extensionFactories,
-        additionalExtensionPaths,
-        noExtensions,
-        noThemes,
-        noPromptTemplates,
-        ...overrides,
+        noExtensions: true,
+        noThemes: true,
+        noPromptTemplates: true,
+        skillsOverride: base => ({
+          ...base,
+          skills: base.skills.filter(skill =>
+            isWithinWorkspace(skill.filePath, sessionWorkDir, hostWorkDir),
+          ),
+        }),
+        appendSystemPromptOverride: appendOverride,
       });
 
     /*
      * The shared loader is empty, so a session may use it only when its own
      * would load nothing but context files from above the workspace: an
-     * adapter-owned (empty) agent dir, no Pi config in the workspace mirror,
-     * no global skills, themes and prompt templates off, and no
-     * other raw loader option.
+     * adapter-owned (empty) agent dir and no Pi config in the workspace
+     * mirror. Extensions bind a loader to their session, so they keep it
+     * private.
      */
     const useEmptyResourceLoader =
-      input.settings.resourceLoader === undefined &&
-      !extensionsPossible &&
-      noThemes &&
-      noPromptTemplates &&
+      extensionFactories.length === 0 &&
       input.settings.agentDir === undefined &&
-      input.settings.settingsManager === undefined &&
-      !(input.settings.allowGlobalSkills ?? false) &&
-      Object.keys(resourceLoaderOptions).every(key =>
-        SHAREABLE_RESOURCE_LOADER_OPTIONS.has(key),
-      ) &&
       !(await hostWorkspaceHasPiConfig(hostWorkDir));
 
     let resourceLoader: ResourceLoader;
@@ -936,21 +808,12 @@ export async function createPiSession(
           agentDir: hostAgentDir,
           appendSystemPromptOverride,
           // The view applies the append override on top of either loader.
-          createPrivateLoader: () =>
-            createResourceLoader({
-              skillsOverride: sessionSkillsOverride,
-              appendSystemPromptOverride: sections => sections,
-            }),
+          createPrivateLoader: () => createResourceLoader(sections => sections),
           workspaceHasPiConfig: () => hostWorkspaceHasPiConfig(hostWorkDir),
         },
       );
     } else {
-      resourceLoader =
-        input.settings.resourceLoader ??
-        createResourceLoader({
-          skillsOverride: sessionSkillsOverride,
-          appendSystemPromptOverride,
-        });
+      resourceLoader = createResourceLoader(appendSystemPromptOverride);
       await resourceLoader.reload();
     }
 
@@ -1026,6 +889,12 @@ export async function createPiSession(
   let piSession: AgentSession | undefined;
   let unsubscribe: (() => void) | undefined;
   let lastToolsSignature: string | undefined;
+  /*
+   * The extension runtime last handed to a Pi session. Disposing that session
+   * invalidates its runtime for good, and only `resourceLoader.reload()` makes
+   * a new one, so the loader must reload before the next build.
+   */
+  let boundExtensionRuntime: object | undefined;
   let sessionFileName: string | undefined;
   let stopped = false;
   /*
@@ -1321,10 +1190,7 @@ export async function createPiSession(
       }
     }
 
-    const explicitToolNames = [
-      ...customTools.map(t => t.name),
-      ...(input.settings.extensionToolNames ?? []),
-    ];
+    const explicitToolNames = customTools.map(t => t.name);
     const activateAllExtensionTools =
       input.settings.activateAllExtensionTools ?? false;
 
@@ -1345,7 +1211,7 @@ export async function createPiSession(
               : undefined,
           );
 
-    boundExtensionRuntimes.add(resourceLoader.getExtensions().runtime);
+    boundExtensionRuntime = resourceLoader.getExtensions().runtime;
     const { session } = await createAgentSession({
       cwd: sessionWorkDir,
       agentDir: hostAgentDir,
@@ -1456,7 +1322,7 @@ export async function createPiSession(
     if (
       mirrorVersion !== loadedMirrorVersion ||
       (needsRebuild &&
-        boundExtensionRuntimes.has(resourceLoader.getExtensions().runtime))
+        boundExtensionRuntime === resourceLoader.getExtensions().runtime)
     ) {
       await resourceLoader.reload();
       loadedMirrorVersion = mirrorVersion;

@@ -35,10 +35,9 @@ links: there, links inside `.pi` and `.agents` are skipped and only regular
 files and directories are mirrored. When `find` cannot list everything (an
 unreadable directory, a link loop), the sync copies what it found and deletes
 nothing. Workspace `.pi/extensions` is never mirrored:
-the agent can write it, and Pi would import it into the host process when
-extension discovery (`enableExtensions` in `PiSessionSettings`) is on.
-Extensions come from the host `agentDir`, `extensionFactories` and
-`additionalExtensionPaths` only.
+the agent can write it, and Pi would import it into the host process if
+extension discovery were on. The adapter keeps discovery off; extensions come
+from `extensionFactories` only.
 
 ## Pi upgrade review
 

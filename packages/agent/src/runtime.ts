@@ -2330,12 +2330,10 @@ async function createPiSettings(
       : {}),
     ...(systemPrompt
       ? {
-          resourceLoaderOptions: {
-            appendSystemPromptOverride: (sections: string[]) => [
-              ...sections,
-              systemPrompt,
-            ],
-          },
+          appendSystemPromptOverride: (sections: string[]) => [
+            ...sections,
+            systemPrompt,
+          ],
         }
       : {}),
     ...(extensions.length > 0
