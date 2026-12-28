@@ -238,6 +238,12 @@ export function openDatabase({
      * Returns `false` when the provider account exists. Throws when
      * `externalId` belongs to another account.
      */
+    /**
+     * Add the account that `setAdding` announced. Taking the mark and adding
+     * the row are one statement, so `deleteOrphanLogins` can never remove the
+     * login of an account that is added at the same time. Returns `false` when
+     * the provider account exists.
+     */
     async addAccount(account: {
       id: string;
       provider: string;
@@ -248,13 +254,20 @@ export function openDatabase({
       /** Start disabled, with this reason. */
       disabled?: { reason: string | null };
     }): Promise<boolean> {
-      const rows = await query(
-        `INSERT INTO ${accounts}
-           (id, provider, name, identity, plan, refreshed_at, external_id,
-            disabled_at, disabled_reason)
-         VALUES ($1, $2, $3, $4, $5::text, now(), $6::text,
-                 CASE WHEN $7::int = 1 THEN now() END, $8::text)
-         ON CONFLICT (provider, identity) DO NOTHING RETURNING id`,
+      const [counts] = await query(
+        `WITH mark AS (
+           DELETE FROM ${state} WHERE key = 'adding:' || $1::text RETURNING key
+         ), added AS (
+           INSERT INTO ${accounts}
+             (id, provider, name, identity, plan, refreshed_at, external_id,
+              disabled_at, disabled_reason)
+           SELECT $1::text, $2::text, $3::text, $4::text, $5::text, now(),
+                  $6::text, CASE WHEN $7::int = 1 THEN now() END, $8::text
+           FROM mark
+           ON CONFLICT (provider, identity) DO NOTHING RETURNING id
+         )
+         SELECT (SELECT count(*) FROM mark)::int AS marks,
+                (SELECT count(*) FROM added)::int AS added`,
         [
           account.id,
           account.provider,
@@ -266,7 +279,10 @@ export function openDatabase({
           account.disabled?.reason ?? null,
         ],
       );
-      return rows.length > 0;
+      if (counts?.marks !== 1) {
+        throw new Error('Adding the account took too long. Try again.');
+      }
+      return counts.added === 1;
     },
 
     /** Whether `error` says that another account has the external id. */
@@ -467,7 +483,6 @@ export function openDatabase({
         `WITH abandoned AS (
            DELETE FROM ${state}
            WHERE key LIKE 'adding:%' AND at < now() - interval '1 hour'
-             AND substr(key, 8) NOT IN (SELECT id FROM ${accounts})
            RETURNING substr(key, 8) AS id
          )
          DELETE FROM ${credentials}
