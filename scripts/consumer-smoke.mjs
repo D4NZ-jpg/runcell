@@ -8,7 +8,9 @@
  *   - against Zod 4 AND Zod 3 (the public schema surface is Standard Schema, so
  *     it must not lock consumers to one Zod major),
  *   - the optional `@ai-sdk/sandbox-vercel` peer is NOT pulled in,
- *   - the runtime works with no model: create sandbox, exec, snapshot, restore.
+ *   - the runtime works with no model: create sandbox, exec, snapshot, restore,
+ *   - readPdfPages renders in its packed worker, and still renders from an
+ *     esbuild bundle that ships without the worker file.
  *
  * Run: `npm run test:consumer`. Fails loud and non-zero on any regression.
  */
@@ -200,6 +202,129 @@ await sb2.destroy();
 console.log('runtime OK');
 `;
 
+// One agent run against a mock provider that calls readPdfPages twice, then
+// checks the page images reached the model. Prints the worker warnings raised.
+const PDF_MJS = `
+import { createServer } from 'node:http';
+import { createAgent } from 'runcell';
+import { defineExtension } from 'runcell/pi';
+
+const warnings = [];
+process.on('warning', warning => {
+  if (warning.code === 'RUNCELL_PDF_WORKER_UNAVAILABLE') warnings.push(warning);
+});
+
+const chunk = (delta, finish_reason = null) =>
+  'data: ' +
+  JSON.stringify({
+    id: 'x',
+    object: 'chat.completion.chunk',
+    created: 1,
+    model: 'm',
+    choices: [{ index: 0, delta, finish_reason }],
+  }) +
+  '\\n\\n';
+let images = 0;
+const server = createServer(async (request, response) => {
+  let body = '';
+  for await (const part of request) body += part;
+  const { messages } = JSON.parse(body);
+  const toolResults = messages.filter(m => m.role === 'tool').length;
+  images = body.split('data:image/png;base64,').length - 1;
+  response.writeHead(200, { 'content-type': 'text/event-stream' });
+  if (toolResults < 2) {
+    const call = {
+      index: 0,
+      id: 'call-' + toolResults,
+      type: 'function',
+      function: { name: 'readPdfPages', arguments: '{"path":"a.pdf"}' },
+    };
+    response.write(chunk({ role: 'assistant', tool_calls: [call] }));
+    response.write(chunk({}, 'tool_calls'));
+  } else {
+    response.write(chunk({ role: 'assistant', content: 'done' }));
+    response.write(chunk({}, 'stop'));
+  }
+  response.end('data: [DONE]\\n\\n');
+});
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+const provider = defineExtension(pi => {
+  pi.registerProvider('mock', {
+    baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
+    apiKey: 'mock-key',
+    api: 'openai-completions',
+    models: [
+      {
+        id: 'm',
+        name: 'm',
+        reasoning: false,
+        input: ['text', 'image'],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 1000000,
+        maxTokens: 1000,
+      },
+    ],
+  });
+});
+const pdf =
+  '%PDF-1.4\\n' +
+  '1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\\n' +
+  '2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\\n' +
+  '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]>>endobj\\n' +
+  'trailer<</Root 1 0 R>>';
+try {
+  await createAgent({
+    model: 'mock/m',
+    credentials: { type: 'apiKeys', keys: { mock: 'mock-key' } },
+    pi: { extensions: [provider] },
+  }).run({
+    prompt: 'read the pdf',
+    files: [
+      { path: 'a.pdf', bytes: Buffer.from(pdf), mediaType: 'application/pdf' },
+    ],
+  });
+} finally {
+  server.closeAllConnections();
+  server.close();
+}
+console.log('pdf images=' + images + ' warnings=' + warnings.length);
+`;
+
+function checkPdfRendering(app) {
+  run('npm install pdfjs-dist @napi-rs/canvas esbuild', app);
+  writeFileSync(path.join(app, 'pdf.mjs'), PDF_MJS);
+  const expectOutput = (command, expected) => {
+    const out = run(command, app);
+    if (!out.includes(expected)) {
+      throw new Error(`"${command}" printed:\n${out}\nexpected: ${expected}`);
+    }
+  };
+  expectOutput('node pdf.mjs', 'pdf images=2 warnings=0');
+  process.stdout.write('  readPdfPages in the packed worker ✓\n');
+
+  // Bundle runcell itself; its dependencies stay in node_modules. The worker
+  // file is deliberately not shipped next to the bundle.
+  const external = Object.keys(
+    JSON.parse(
+      readFileSync(
+        path.join(app, 'node_modules', 'runcell', 'package.json'),
+        'utf8',
+      ),
+    ).dependencies,
+  )
+    .concat('pdfjs-dist', '@napi-rs/canvas', '@ai-sdk/sandbox-vercel')
+    .map(name => `"--external:${name}"`)
+    .join(' ');
+  run(
+    './node_modules/.bin/esbuild pdf.mjs --bundle --platform=node ' +
+      `--format=esm --outfile=bundle/pdf.mjs ${external}`,
+    app,
+  );
+  expectOutput('node bundle/pdf.mjs', 'pdf images=2 warnings=1');
+  process.stdout.write('  readPdfPages bundled without the worker file ✓\n');
+}
+
 function main() {
   // Full build: runcell bundles the internal adapter, whose dist must exist.
   log('Building');
@@ -254,10 +379,16 @@ function smoke(workRoot) {
     }
     process.stdout.write('  optional vercel peer absent ✓\n');
 
+    // Spawned by path at runtime, so nothing else notices when it is missing.
+    const distDir = path.join(app, 'node_modules', 'runcell', 'dist');
+    if (!readdirSync(distDir).includes('pdf-pages.worker.js')) {
+      throw new Error('packed runcell is missing dist/pdf-pages.worker.js');
+    }
+    process.stdout.write('  PDF render worker packed ✓\n');
+
     // The packed declarations must never reference private workspace
     // specifiers: with skipLibCheck the imports would silently degrade to
     // `any`, so check the installed .d.ts directly.
-    const distDir = path.join(app, 'node_modules', 'runcell', 'dist');
     for (const file of readdirSync(distDir).filter(f => f.endsWith('.d.ts'))) {
       const dts = readFileSync(path.join(distDir, file), 'utf8');
       if (dts.includes("'@local/") || dts.includes('"@local/')) {
@@ -293,6 +424,11 @@ function smoke(workRoot) {
       throw new Error(`runtime smoke failed:\n${out}`);
     }
     process.stdout.write('  runtime ✓\n');
+
+    // Independent of the Zod major; once is enough.
+    if (zodSpec === zodSpecs[0]) {
+      checkPdfRendering(app);
+    }
   }
 
   process.stdout.write('\n✅ consumer smoke passed for all Zod versions\n');
