@@ -101,8 +101,6 @@ const PI_BUILTIN_TOOLS = {
   } as HarnessV1BuiltinTool,
 } as const satisfies Record<string, HarnessV1BuiltinTool<any, any>>;
 
-export { HARNESS_ID } from './pi-harness-id';
-
 export function createPi(
   settings: PiHarnessSettings = {},
 ): HarnessV1<typeof PI_BUILTIN_TOOLS> {

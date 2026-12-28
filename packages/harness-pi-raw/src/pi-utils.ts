@@ -2,8 +2,7 @@ import {
   HarnessCapabilityUnsupportedError,
   type HarnessV1Prompt,
 } from '@ai-sdk/harness';
-
-const HARNESS_ID = 'pi';
+import { HARNESS_ID } from './pi-harness-id';
 
 /**
  * Extract a single user text string from a `HarnessV1Prompt`. Pi's

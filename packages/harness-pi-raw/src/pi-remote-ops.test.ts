@@ -158,11 +158,7 @@ describe('createPiRemoteOps.writeFile', () => {
       });
       await ops.writeFile('a.txt', 'x');
       expect(readCalls).toEqual([`${sandboxWorkDir}/a.txt`]);
-      expect(onFileChange).toHaveBeenCalledWith(
-        event,
-        'a.txt',
-        expect.anything(),
-      );
+      expect(onFileChange).toHaveBeenCalledWith(event, 'a.txt');
     });
   });
 
@@ -175,11 +171,7 @@ describe('createPiRemoteOps.writeFile', () => {
       onFileChange,
     });
     await ops.writeFile('a.txt', 'x');
-    expect(onFileChange).toHaveBeenCalledWith(
-      'create',
-      'a.txt',
-      expect.anything(),
-    );
+    expect(onFileChange).toHaveBeenCalledWith('create', 'a.txt');
   });
 
   it('fires onFileChange with modify when the file exists', async () => {
@@ -191,17 +183,13 @@ describe('createPiRemoteOps.writeFile', () => {
       onFileChange,
     });
     await ops.writeFile('a.txt', 'x');
-    expect(onFileChange).toHaveBeenCalledWith(
-      'modify',
-      'a.txt',
-      expect.anything(),
-    );
+    expect(onFileChange).toHaveBeenCalledWith('modify', 'a.txt');
   });
 });
 
 describe('createPiRemoteOps.editFile', () => {
   it('replaces first occurrence and writes back', async () => {
-    let current = 'old text here, and old text again';
+    const current = 'old text here, and old text again';
     const sandboxEnv = makeMockSandbox({
       readBinary: () => new TextEncoder().encode(current),
     });
@@ -209,8 +197,13 @@ describe('createPiRemoteOps.editFile', () => {
       sandbox: sandboxEnv.sandbox,
       paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
     });
-    const result = await ops.editFile('a.txt', 'old text', 'new text');
-    expect(result).toBe('new text here, and old text again');
+    await ops.editFile('a.txt', 'old text', 'new text');
+    expect(sandboxEnv.writeCalls).toEqual([
+      {
+        path: `${sandboxWorkDir}/a.txt`,
+        content: 'new text here, and old text again',
+      },
+    ]);
   });
 
   it('throws if oldText not found', async () => {

@@ -51,7 +51,6 @@ import {
   translatePiEvent,
   type PiTranslatorState,
 } from './pi-translate';
-import { toolSpecToTypeBoxParameters } from './pi-typebox-adapter';
 import {
   isToolContent,
   MAX_IMAGE_BYTES,
@@ -2115,7 +2114,8 @@ function buildUserToolDefinition(
     name: spec.name,
     label: spec.name,
     description: spec.description ?? `User-registered tool ${spec.name}`,
-    parameters: toolSpecToTypeBoxParameters(schema),
+    // Pi treats `parameters` as opaque schema metadata at runtime.
+    parameters: Type.Unsafe(schema as object),
     async execute(toolCallId, _params, signal) {
       if (isDuplicate(toolCallId)) {
         return toPiUserToolResult(DUPLICATE_TOOL_CALL_RESULT);
