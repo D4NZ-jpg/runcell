@@ -10,6 +10,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   ConcurrencyConfigError,
+  ConcurrencyQueueFullError,
   ConcurrencyTimeoutError,
   type ConcurrencyRequest,
 } from 'runcell';
@@ -543,6 +544,104 @@ describe.runIf(Boolean(pgUrl))(
       },
       30_000,
     );
+
+    /** With `request(100)`, the wait limit passes before the allocation. */
+    const slow = () =>
+      observed(db, () => new Promise(resolve => setTimeout(resolve, 40)));
+
+    it('gives a free slot to a request whose wait limit is shorter than its round trips', async () => {
+      const worker = createPostgresConcurrencyLimiter({
+        db: slow(),
+        name: 'shared',
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 1,
+      });
+      const lease = await worker.acquire(request(100));
+      expect(await worker.stats()).toMatchObject({ active: 1, queued: 0 });
+      await worker.release(lease);
+    }, 30_000);
+
+    it('gives a free slot to a request that waited for the row lock longer than its wait limit', async () => {
+      const tablePrefix = freshPrefix();
+      const worker = createPostgresConcurrencyLimiter({
+        db,
+        name: 'shared',
+        tablePrefix,
+        maxConcurrent: 1,
+      });
+      await worker.release(await worker.acquire(request()));
+      const blocker = await db.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT fingerprint FROM "${tablePrefix}_limiters" FOR UPDATE`,
+        );
+        const pending = worker.acquire(request(200));
+        const settled = Promise.allSettled([pending]);
+        await new Promise(resolve => setTimeout(resolve, 600));
+        await blocker.query('COMMIT');
+        expect(await settled).toMatchObject([{ status: 'fulfilled' }]);
+        await worker.release(await pending);
+      } finally {
+        blocker.release(true);
+      }
+    }, 30_000);
+
+    it('reports a full queue to a request whose wait limit is shorter than its round trips', async () => {
+      const shared = {
+        name: 'shared',
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 1,
+        maxQueued: 1,
+      };
+      const other = createPostgresConcurrencyLimiter({ ...shared, db });
+      const worker = createPostgresConcurrencyLimiter({
+        ...shared,
+        db: slow(),
+      });
+      const held = await other.acquire(request());
+      const queued = other.acquire(request());
+      await expect.poll(async () => (await other.stats()).queued).toBe(1);
+      await expect(worker.acquire(request(100))).rejects.toBeInstanceOf(
+        ConcurrencyQueueFullError,
+      );
+      await other.release(held);
+      await other.release(await queued);
+    }, 30_000);
+
+    it('does not queue a request whose wait limit passed before the allocation', async () => {
+      const tablePrefix = freshPrefix();
+      const shared = {
+        name: 'shared',
+        tablePrefix,
+        maxConcurrent: 1,
+        maxQueued: 1,
+      };
+      const other = createPostgresConcurrencyLimiter({ ...shared, db });
+      const worker = createPostgresConcurrencyLimiter({
+        ...shared,
+        db: slow(),
+        pollIntervalMs: 1_000,
+      });
+      const held = await other.acquire(request());
+      const startedAt = performance.now();
+      const late = Promise.allSettled([worker.acquire(request(100))]);
+      const entries = async () =>
+        (await db.query(`SELECT id FROM "${tablePrefix}_entries"`)).rows.length;
+      await expect.poll(entries, { interval: 10, timeout: 5_000 }).toBe(2);
+      // `maxQueued` is 1, so this fails if the late request still counts.
+      const next = other.acquire(request());
+      const settled = Promise.allSettled([next]);
+      expect(await late).toMatchObject([
+        { reason: expect.any(ConcurrencyTimeoutError) as unknown },
+      ]);
+      // One check interval, not the wait for a database that hangs (5 s).
+      expect(performance.now() - startedAt).toBeLessThan(4_000);
+      await other.release(held);
+      expect(await settled).toMatchObject([{ status: 'fulfilled' }]);
+      await other.release(await next);
+      expect(await other.stats()).toMatchObject({ active: 0, queued: 0 });
+    }, 30_000);
 
     it('hangs at most one check for each request that waits', async () => {
       const hang = hanging();

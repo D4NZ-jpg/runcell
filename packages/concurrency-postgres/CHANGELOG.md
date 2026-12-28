@@ -31,8 +31,9 @@ the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   wait limit passes, also if the database does not answer. Until the database
   answers, each request can use up to two connections, including its
   cancellation.
-- A request whose wait limit passed does not get a slot, and does not count for
-  `maxQueued`, after another worker held the limiter's row lock for a long time.
+- A queued request whose wait limit passed does not get a slot, and does not
+  count for `maxQueued`, after another worker held the limiter's row lock for a
+  long time.
 - A new request is not lost when it waits for the limiter's row lock longer
   than `queueEntryTtlMs`.
 

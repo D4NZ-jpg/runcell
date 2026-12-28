@@ -369,8 +369,15 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     return true;
   };
 
-  /** Purge, expire, and grant. Requires the limiter's row lock. */
-  const allocate = async (client: PostgresClient): Promise<string[]> => {
+  /**
+   * Purge, expire, and grant. Requires the limiter's row lock. `newId` is the
+   * request that this transaction adds. It is still present, so it can take a
+   * free slot even if its wait limit passed before the allocation.
+   */
+  const allocate = async (
+    client: PostgresClient,
+    newId?: string,
+  ): Promise<string[]> => {
     await client.query(
       `DELETE FROM ${t.entries} WHERE limiter = $1 AND state = 'granted' AND lease_expires_at <= now()`,
       [name],
@@ -383,8 +390,8 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     // `clock_timestamp()`: after a long wait for the row lock, `now()` can be
     // earlier than the deadline of a request that has already left.
     await client.query(
-      `UPDATE ${t.entries} SET state = 'expired' WHERE limiter = $1 AND state = 'waiting' AND wait_deadline <= clock_timestamp()`,
-      [name],
+      `UPDATE ${t.entries} SET state = 'expired' WHERE limiter = $1 AND state = 'waiting' AND wait_deadline <= clock_timestamp() AND id IS DISTINCT FROM $2`,
+      [name, newId ?? null],
     );
 
     const counts = await client.query(
@@ -730,7 +737,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       );
       // The lease starts at the grant, after the wait for the row lock.
       started = performance.now();
-      if ((await allocate(client)).includes(id)) {
+      if ((await allocate(client, id)).includes(id)) {
         return 'granted' as const;
       }
       const { rows } = await client.query(
