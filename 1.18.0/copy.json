@@ -1,0 +1,43 @@
+{
+  "load": {
+    "title": "Importing runcell takes less time",
+    "subtitle": "Each bar shows the time to import 'runcell' in a new Node process (median of 5 tests).",
+    "note_old": "Importing runcell also loaded the engine",
+    "note_new": "The first run now loads the engine",
+    "alt": "Across 5 tests, the median time to import 'runcell' in a new Node process was 442 ms in 1.17.0 and 45 ms in 1.18.0."
+  },
+  "pdf": {
+    "title": "PDFs block the main thread for less time",
+    "subtitle": "Each bar shows the longest pause on the main thread while reading 8 PDF pages (median of 5 tests).",
+    "note_old": "The main thread drew the PDF pages",
+    "note_new": "A worker thread draws the PDF pages",
+    "alt": "While an agent read 8 PDF pages, the longest pause on the main thread was 736 ms in 1.17.0 and 156 ms in 1.18.0. Both times are medians of 5 tests."
+  },
+  "release": {
+    "intro": "`runcell` 1.18.0 waits until the first run to load the engine and draws PDF pages in a worker thread. It also reuses working directory names and limits how much text the built-in tools send to the model.",
+    "load_heading": "Importing runcell",
+    "load": "Pi, the engine inside `runcell`, used to load on import. The first run loads it instead. Importing `runcell` took 45 ms, down from 442 ms. This helps a web server or script that imports `runcell` but doesn’t start a run. Importing and doing one run took about the same CPU time as before: 789 ms in 1.17.0 and 777 ms in 1.18.0.",
+    "pdf_heading": "Reading PDFs",
+    "pdf": "While the main thread is blocked, other runs and web requests in the same process have to wait. Drawing PDF pages in a worker thread cut the longest pause from 736 ms to 156 ms in our test. We measured how long other work had to wait, not how fast the agent read the PDF. Cancelling the run stops the drawing.",
+    "table_heading": "CPU time for other tasks",
+    "table": "Each time is the median of 5 tests.",
+    "rows": [
+      "Run `find` over 5,000 files in the virtual sandbox",
+      "Start and finish a run with 300 files in 300 folders",
+      "Make 60 turns on one thread with a large tool result on each turn",
+      "Make one small run in a process that’s already warm"
+    ],
+    "prompts_heading": "Working directory names in prompts",
+    "prompts": "The prompt includes the working directory. In the built-in virtual sandbox without a `sessionId`, 30 runs sent 30 different prompts in 1.17.0 and identical prompts in 1.18.0. A thread keeps its directory name across turns. Providers can reuse the start of a prompt if the text matches. We tested locally and didn’t measure caching at a real provider.",
+    "output_heading": "How much text tools return",
+    "output": "The built-in `read` and `bash` tools return up to 2,000 lines or 50 KB per call, whichever comes first. A note tells the model what was cut. `read` takes `offset` and `limit` to get the rest. `bash` keeps the end of the output. `grep` cuts each line at 500 characters. Results from your own tools aren’t cut.",
+    "upgrade_heading": "Before you update",
+    "upgrade": [
+      "`onToolResult` and UI message streams get the same shortened text as the model. If your app takes a whole file from these events, read it from the sandbox or from the files the run returns.",
+      "Pi extensions can’t use `ctx.cwd` as a unique run ID. Runs reuse directory names, though runs that overlap in the same process get different names.",
+      "`just-bash` is a direct dependency. Another package already installed the same version."
+    ],
+    "changes_heading": "All changes",
+    "footnote": "We ran a script on a Mac with `runcell` 1.17.0 from npm, a local build of 1.18.0 and a local test server that stood in for the model. We didn’t use any real models or accounts."
+  }
+}

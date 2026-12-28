@@ -120,10 +120,13 @@ def usage(t):
     return c
 
 
-def durations(t, name, rows):
-    """Two bars for the time until something stopped: `(version, seconds, label)` of the old and the new version."""
+def durations(t, name, rows, room=62):
+    """Two bars for the time until something stopped: `(version, seconds, label)` of the old and the new version.
+
+    `room` is the space for the label of the longest bar.
+    """
     c = Chart(t, name, 190)
-    full = RIGHT - LABEL - 62
+    full = RIGHT - LABEL - room
     longest = rows[0][1]
     for i, (version, seconds, label) in enumerate(rows):
         y, is_new = 114 + i * 40, i == 1
@@ -326,10 +329,40 @@ def alerts(t):
     return c
 
 
+def middle_of(version, scenario, field):
+    return statistics.median(run[field] for run in measured(version)[scenario])
+
+
+def explained(t, name, rows, room):
+    """`durations` with a note after the new value that says what changed."""
+    c = durations(t, name, rows, room)
+    (_, longest, _), (_, value, label) = rows
+    bar = max((RIGHT - LABEL - room) * value / longest, 3)
+    c.text(LABEL + bar + 12 + len(label) * 8.6 + 12, 159, c.copy['note_new'], SMALL, t['mute'])
+    return c
+
+
+def load_time(t):
+    old, new = (middle_of(v, 'import', 'ms') for v in (OLD, NEW))
+    return explained(t, 'load', (('1.17.0', old, f'{old:.0f} ms'), ('1.18.0', new, f'{new:.0f} ms')), 74)
+
+
+def pdf(t):
+    old, new = (middle_of(v, 'pdf', 'longestBlockMs') for v in (OLD, NEW))
+    return explained(t, 'pdf', (('1.17.0', old, f'{old:.0f} ms'), ('1.18.0', new, f'{new:.0f} ms')), 74)
+
+
+def queries(t):
+    old, new = (middle_of(v, 'accounts', 'queriesPerRun') for v in (OLD, NEW))
+    return explained(t, 'queries', (('0.3.0', old, f'{old:.0f} queries'), ('0.3.1', new, f'{new:.0f} queries')), 106)
+
+
 # Distances of the two words of the dot key from the right margin.
 KEY_AT = {'accounts-0.2.0': (326, 255)}
 
 CHARTS = {
+    'accounts-0.3.1': (queries,),
+    '1.18.0': (load_time, pdf),
     'accounts-0.3.0': (chat, alerts),
     'accounts-0.2.0': (wait, picks),
     '1.16.1': (runs, usage, cancel, limit, startup),

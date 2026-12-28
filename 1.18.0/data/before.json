@@ -1,0 +1,181 @@
+{
+ "import": [
+  {
+   "cpuMs": 767,
+   "ms": 952
+  },
+  {
+   "cpuMs": 643,
+   "ms": 422
+  },
+  {
+   "cpuMs": 675,
+   "ms": 442
+  },
+  {
+   "cpuMs": 671,
+   "ms": 440
+  },
+  {
+   "cpuMs": 723,
+   "ms": 475
+  }
+ ],
+ "firstRun": [
+  {
+   "cpuMs": 769,
+   "ms": 865
+  },
+  {
+   "cpuMs": 803,
+   "ms": 872
+  },
+  {
+   "cpuMs": 761,
+   "ms": 853
+  },
+  {
+   "cpuMs": 800,
+   "ms": 863
+  },
+  {
+   "cpuMs": 789,
+   "ms": 861
+  }
+ ],
+ "runs": [
+  {
+   "cpuMsPerRun": 24.366666666666667,
+   "differentPrompts": 30,
+   "cwd": [
+    null
+   ]
+  },
+  {
+   "cpuMsPerRun": 24.1,
+   "differentPrompts": 30,
+   "cwd": [
+    null
+   ]
+  },
+  {
+   "cpuMsPerRun": 24.366666666666667,
+   "differentPrompts": 30,
+   "cwd": [
+    null
+   ]
+  },
+  {
+   "cpuMsPerRun": 24.3,
+   "differentPrompts": 30,
+   "cwd": [
+    null
+   ]
+  },
+  {
+   "cpuMsPerRun": 24.7,
+   "differentPrompts": 30,
+   "cwd": [
+    null
+   ]
+  }
+ ],
+ "seed": [
+  {
+   "cpuMs": 109
+  },
+  {
+   "cpuMs": 108
+  },
+  {
+   "cpuMs": 107
+  },
+  {
+   "cpuMs": 107
+  },
+  {
+   "cpuMs": 117
+  }
+ ],
+ "find": [
+  {
+   "files": "5000",
+   "cpuMs": 70
+  },
+  {
+   "files": "5000",
+   "cpuMs": 73
+  },
+  {
+   "files": "5000",
+   "cpuMs": 72
+  },
+  {
+   "files": "5000",
+   "cpuMs": 73
+  },
+  {
+   "files": "5000",
+   "cpuMs": 73
+  }
+ ],
+ "thread": [
+  {
+   "cpuMs": 4272,
+   "lastTurnCpuMs": 96,
+   "history": 240,
+   "storedKB": 373
+  },
+  {
+   "cpuMs": 3972,
+   "lastTurnCpuMs": 64,
+   "history": 240,
+   "storedKB": 373
+  },
+  {
+   "cpuMs": 4134,
+   "lastTurnCpuMs": 62,
+   "history": 240,
+   "storedKB": 373
+  },
+  {
+   "cpuMs": 3967,
+   "lastTurnCpuMs": 60,
+   "history": 240,
+   "storedKB": 373
+  },
+  {
+   "cpuMs": 3867,
+   "lastTurnCpuMs": 53,
+   "history": 240,
+   "storedKB": 373
+  }
+ ],
+ "pdf": [
+  {
+   "longestBlockMs": 741,
+   "answer": "done",
+   "sawPages": "rendered page(s) 1, 2, 3, 4, 5, 6, 7, 8 of 8"
+  },
+  {
+   "longestBlockMs": 736,
+   "answer": "done",
+   "sawPages": "rendered page(s) 1, 2, 3, 4, 5, 6, 7, 8 of 8"
+  },
+  {
+   "longestBlockMs": 734,
+   "answer": "done",
+   "sawPages": "rendered page(s) 1, 2, 3, 4, 5, 6, 7, 8 of 8"
+  },
+  {
+   "longestBlockMs": 729,
+   "answer": "done",
+   "sawPages": "rendered page(s) 1, 2, 3, 4, 5, 6, 7, 8 of 8"
+  },
+  {
+   "longestBlockMs": 740,
+   "answer": "done",
+   "sawPages": "rendered page(s) 1, 2, 3, 4, 5, 6, 7, 8 of 8"
+  }
+ ]
+}

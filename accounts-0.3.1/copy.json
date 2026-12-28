@@ -1,0 +1,28 @@
+{
+  "queries": {
+    "title": "The pool picks an account with fewer queries",
+    "subtitle": "Each bar shows database queries to pick and return an account, with 100 accounts and limits set.",
+    "note_old": "The pool checked each account in a separate transaction",
+    "note_new": "One query reads counts for all accounts",
+    "alt": "With 100 accounts and limits set, picking an account for a run and giving it back took 303 database queries in 0.3.0 and 4 in 0.3.1."
+  },
+  "release": {
+    "intro": "`@runcell/accounts` keeps provider accounts in PostgreSQL and picks one for each run. Version 0.3.1 uses fewer queries to pick an account when you set `limits`. It adds no database columns.",
+    "queries_heading": "Picking an account with request limits",
+    "queries": "The pool used to count running requests in a separate transaction for each account. One query gets all the counts. With 100 accounts, picking one and giving it back took 4 queries instead of 303. On a local PostgreSQL database, the median time over 5 tests went from 6.7 ms to 1.6 ms.",
+    "other_heading": "Other changes",
+    "other": [
+      "`check()` reports each group once, after all the accounts in that group.",
+      "With `limits` set, runs could fail if the database user didn’t own the tables, even when the owner had created them with `accountsSql()`. Those runs work in 0.3.1."
+    ],
+    "changes_heading": "All changes",
+    "footnote": "We ran a script on a Mac with `@runcell/accounts` 0.3.0 from npm, a local build of 0.3.1, a local PostgreSQL 17 database and a stand-in for the model. We didn’t use real accounts. With a database on another machine, each query also takes a trip over the network. We didn’t measure that here."
+  },
+  "credentials": {
+    "release": {
+      "intro": "`@runcell/postgres-credentials` stores encrypted provider logins in PostgreSQL. Saving a login took 1 ms of CPU time in 0.3.2, down from 29 ms in 0.3.1.",
+      "body": "The store used to derive a new encryption key for each save. It now uses one derived key for up to 10,000 saves. Each save still gets its own random IV, a value that makes the encrypted text different each time. The stored format hasn’t changed. Older versions can still read it.",
+      "footnote": "We ran a script on a Mac with `@runcell/postgres-credentials` 0.3.1 from npm, a local build of 0.3.2 and a local PostgreSQL 17 database. We didn’t use any real accounts."
+    }
+  }
+}

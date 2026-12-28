@@ -1,0 +1,46 @@
+{
+ "accounts": [
+  {
+   "queriesPerRun": 303,
+   "msPerRun": 6.25,
+   "cpuMsPerRun": 10.7
+  },
+  {
+   "queriesPerRun": 303,
+   "msPerRun": 6.4,
+   "cpuMsPerRun": 10.8
+  },
+  {
+   "queriesPerRun": 303,
+   "msPerRun": 7.35,
+   "cpuMsPerRun": 11.9
+  },
+  {
+   "queriesPerRun": 303,
+   "msPerRun": 6.7,
+   "cpuMsPerRun": 11.15
+  },
+  {
+   "queriesPerRun": 303,
+   "msPerRun": 9.15,
+   "cpuMsPerRun": 13.6
+  }
+ ],
+ "credentials": [
+  {
+   "cpuMsPerSave": 28.65
+  },
+  {
+   "cpuMsPerSave": 29
+  },
+  {
+   "cpuMsPerSave": 28.3
+  },
+  {
+   "cpuMsPerSave": 29.5
+  },
+  {
+   "cpuMsPerSave": 30.5
+  }
+ ]
+}
