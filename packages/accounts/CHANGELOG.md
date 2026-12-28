@@ -4,20 +4,48 @@ This file records all notable changes to `@runcell/accounts`. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.2.0 - 2026-12-27
+
+This version needs `runcell` 1.17.0 or later.
+
+**Upgrade the database.** The accounts table gets new columns. With
+`ensureSchema` (the default) this happens at the first use. If you create the
+tables yourself, run the new output of `accountsSql()` before you deploy. It is
+safe on an existing table, and processes on 0.1.0 keep working meanwhile.
 
 ### Added
 
+- `Account.quotas`: every quota window, for example 5 hours and weekly, with
+  the one that blocks the account. The panel shows a meter for each. `quota`
+  stays. A provider reports its windows in `QuotaReading.windows`.
+- `accounts.importAccount()` adds an account whose login exists, with an
+  `externalId` and its disabled status. You can repeat an import: it returns
+  the existing account and keeps its login, unless you set `replaceLogin`. Stop
+  the old system from using a login before you import it, because a refresh
+  token works only once.
+- `subagents`: a run that a tool starts can use the account and the workload
+  of its parent.
+- `failover` decides when a failed run moves to another account: the number of
+  attempts, the reasons, and whether streaming runs, continued threads, and
+  subagents may move.
+- Each run reports its account, in `onCredentialSelected`, on its result, and
+  on its error.
 - `DeviceLogin.expiresInMs`, the remaining time by the clock of the server.
 - `AccountFailure` has the kind `paused`, for a provider that asks to slow
   down without a sign that the quota is used up.
 
 ### Changed
 
+- `balanced` compares the fullest window of each account. `soonest-reset` uses
+  the longest one.
+- Quotas and rate limits are read from the responses of Codex runs, not only
+  in `check()`. Runs on accounts use server-sent events for this.
 - `message` of a failed `LoginPoll` is optional.
 
 ### Fixed
 
+- An account that used up its short quota window is available again when that
+  window resets. Before, it could wait for the weekly reset.
 - A Codex 429 without a reset time pauses the account. Before, it was marked
   as exhausted until its next quota reset.
 - An exhausted account keeps the reset time that the run itself saw.

@@ -1,6 +1,6 @@
 {
   "name": "@runcell/accounts",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Provider accounts for runcell: pooled subscription logins, quota tracking, device login, and an admin API with React hooks.",
   "type": "module",
   "license": "MIT",
@@ -53,7 +53,7 @@
   },
   "peerDependencies": {
     "react": ">=18",
-    "runcell": "^1.16.0"
+    "runcell": "^1.17.0"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.4",
@@ -83,8 +83,8 @@
     "credentials"
   ],
   "dependencies": {
-    "@runcell/postgres-concurrency": "^0.1.0",
-    "@runcell/postgres-credentials": "^0.3.0"
+    "@runcell/postgres-concurrency": "^0.1.1",
+    "@runcell/postgres-credentials": "^0.3.1"
   },
   "peerDependenciesMeta": {
     "react": {
