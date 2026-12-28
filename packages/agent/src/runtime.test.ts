@@ -4546,6 +4546,7 @@ function installRuntimeMocks(scripts: StreamScript[] = []): TestState {
       state.piSettings.push(settings);
       return { settings };
     },
+    getUnfinishedPiTurn: () => undefined,
     getPiSessionUsageTotals(session: TestHarnessSession) {
       return state.sessionUsageTotals.get(session);
     },

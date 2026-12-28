@@ -17,6 +17,7 @@ import type {
 import {
   createPi,
   getPiSessionUsageTotals,
+  getUnfinishedPiTurn,
   loadPiCodingAgent,
   PI_SILENT_TURN_ABORT_REASON,
   type PiCredentialStore,
@@ -589,15 +590,30 @@ async function runAttemptWithHarness(
     return runAttemptInWorkDir(input);
   }
   // Released here, after the attempt has disposed its session and sandbox, so
-  // every failure path frees the name.
+  // every failure path frees the name. A run can end while an extension tool
+  // still runs, and that tool reaches whichever run holds the name, so the name
+  // stays leased until the tool returns.
   const { thread, conversationId } = input.runOptions;
   const lease = thread
     ? leaseThreadWorkDir(getThreadInternals(thread)?.continuation?.workDir)
     : leaseWorkDir(conversationId);
+  let adapterSession: object | undefined;
   try {
-    return await runAttemptInWorkDir({ ...input, workDirName: lease.name });
+    return await runAttemptInWorkDir({
+      ...input,
+      workDirName: lease.name,
+      onAdapterSession: session => {
+        adapterSession = session;
+      },
+    });
   } finally {
-    lease.release();
+    const unfinishedTurn =
+      adapterSession && getUnfinishedPiTurn(adapterSession);
+    if (unfinishedTurn) {
+      void unfinishedTurn.then(lease.release, lease.release);
+    } else {
+      lease.release();
+    }
   }
 }
 
@@ -630,10 +646,12 @@ async function runAttemptInWorkDir({
   attempt: runAttempt,
   context: runContext,
   workDirName,
+  onAdapterSession,
 }: RuntimeRunInput & {
   context: RunContext;
   /** Leased directory name. The harness derives one from the session if unset. */
   workDirName?: string;
+  onAdapterSession?: (session: object) => void;
 }): Promise<RunResult<unknown>> {
   // The run signal also carries parent cancellation and the run deadline.
   const runOptions: RuntimeRunOptions = runContext.signal
@@ -780,6 +798,7 @@ async function runAttemptInWorkDir({
         runAttempt?.onAnswered,
         session => {
           adapterSession = session;
+          onAdapterSession?.(session);
         },
       ),
     ),

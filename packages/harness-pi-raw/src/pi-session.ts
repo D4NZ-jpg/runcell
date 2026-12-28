@@ -199,7 +199,23 @@ interface PiProviderGateTarget {
   ) => boolean;
 }
 
+const PI_UNFINISHED_TURN: unique symbol = Symbol('runcell.pi.unfinished-turn');
+
+interface PiTurnSource {
+  readonly [PI_UNFINISHED_TURN]: () => Promise<void> | undefined;
+}
+
+/**
+ * Settles when the Pi turn of this session ends; undefined when no turn is
+ * running. Destroying a session does not end its turn: an extension tool that
+ * ignores the abort keeps running in this process.
+ */
+export function getUnfinishedPiTurn(session: object): Promise<void> | undefined {
+  return (session as Partial<PiTurnSource>)[PI_UNFINISHED_TURN]?.();
+}
+
 type PiHarnessSession = HarnessV1Session &
+  PiTurnSource &
   PiSessionUsageSource &
   PiProviderGateTarget;
 
@@ -1826,6 +1842,7 @@ export async function createPiSession(
   const sessionImpl: PiHarnessSession = {
     sessionId: input.sessionId,
     [PI_SESSION_USAGE_TOTALS]: () => ({ ...sessionUsageTotals }),
+    [PI_UNFINISHED_TURN]: () => activeTurn?.done,
     [PI_REPLACE_PROVIDER_GATE]: (
       gate,
       onRequest,

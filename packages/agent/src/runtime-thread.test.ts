@@ -189,6 +189,7 @@ function installMocks(): void {
     PI_SILENT_TURN_ABORT_REASON: Symbol.for('runcell.pi.silent-turn-abort'),
     createPi: (settings: unknown) => ({ settings }),
     getPiSessionUsageTotals: () => undefined,
+    getUnfinishedPiTurn: () => undefined,
     loadPiCodingAgent: () => import('@earendil-works/pi-coding-agent'),
   }));
   vi.doMock('@earendil-works/pi-coding-agent', () => ({
