@@ -8,7 +8,6 @@ export default tseslint.config(
     // excluded from the strict gate; it is still type-checked and built.
     ignores: [
       '**/dist/**',
-      '**/node_modules/**',
       '.local/**',
       '**/coverage/**',
       'packages/harness-pi-raw/**',
