@@ -732,6 +732,9 @@ async function runAttemptInWorkDir({
     },
   });
 
+  // Read before the engine loads, so that the run keeps the keys it started with.
+  const providerEnv =
+    credentials.mode === 'env' ? collectProviderEnv(process.env) : {};
   await assertFileCredentialsPresent(credentials, runAttempt?.priorUsage);
 
   const {
@@ -768,6 +771,7 @@ async function runAttemptInWorkDir({
     harness: createPi(
       await createPiSettings(
         { ...config, credentials },
+        providerEnv,
         runOptions.pi?.thinkingLevel,
         concurrency?.gate,
         runOptions.conversationId ?? runOptions.thread?.id,
@@ -2274,6 +2278,7 @@ async function createPiSettings(
   config: Omit<ResolvedAgentConfig, 'credentials'> & {
     credentials: SessionCredentials;
   },
+  providerEnv: Record<string, string>,
   runThinkingLevel?: PiThinkingLevel,
   providerRequestGate?: PiProviderRequestGate,
   conversationId?: string,
@@ -2380,7 +2385,7 @@ async function createPiSettings(
 
   switch (credentials.mode) {
     case 'env':
-      return { ...base, auth: { customEnv: collectProviderEnv(process.env) } };
+      return { ...base, auth: { customEnv: providerEnv } };
 
     case 'apiKeys':
       return { ...base, auth: { apiKeys: credentials.keys } };

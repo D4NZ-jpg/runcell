@@ -3,7 +3,9 @@
  * extension registers a scripted in-process provider, so usage accounting
  * and stream normalization follow the same path production uses.
  */
-import { describe, expect, it } from 'vitest';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
@@ -167,6 +169,41 @@ function until(condition: () => boolean): Promise<void> {
 }
 
 describe('runtime through the real harness agent', { timeout: 30_000 }, () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('ignores provider keys the caller changes after its next await', async () => {
+    const authorizations: (string | undefined)[] = [];
+    const server = createServer((req, res) => {
+      authorizations.push(req.headers.authorization);
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end('{"error":{"message":"rejected by the test server"}}');
+    });
+    await new Promise<void>(resolve => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+      const { port } = server.address() as AddressInfo;
+      vi.stubEnv('OPENAI_BASE_URL', `http://127.0.0.1:${port}/v1`);
+      vi.stubEnv('OPENAI_API_KEY', 'key-at-call');
+      const run = createAgent({
+        model: 'openai/gpt-5.1',
+        credentials: { type: 'env' },
+      })
+        .run({ prompt: 'go' })
+        .catch((error: unknown) => error);
+      await Promise.resolve();
+      vi.stubEnv('OPENAI_API_KEY', 'key-after-await');
+
+      expect(await run).toBeInstanceOf(TurnError);
+      expect(authorizations).toEqual(['Bearer key-at-call']);
+    } finally {
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
   it('reports the usage of a priced tool round on a failed run', async () => {
     const agent = createAgent({
       model: 'fake/model',
