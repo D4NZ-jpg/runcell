@@ -2553,6 +2553,76 @@ describe('createPiSession', () => {
     expect(text).not.toContain(lines[firstShown - 2]!);
   });
 
+  describe('bash output over the cap on both streams', () => {
+    const run = async (stdout: string, stderr: string): Promise<string> => {
+      const sandbox = createSandboxSession();
+      vi.mocked(sandbox.run).mockImplementation(async ({ command }) =>
+        command === 'migrate'
+          ? { stdout, stderr, exitCode: 0 }
+          : { stdout: '', stderr: '', exitCode: 0 },
+      );
+      return executeBuiltinTool({
+        sandbox,
+        name: 'bash',
+        params: { command: 'migrate' },
+      });
+    };
+    const linesOf = (name: string, count: number) =>
+      Array.from({ length: count }, (_, index) =>
+        `${name} ${String(index + 1)}`.padEnd(39, '.'),
+      );
+    const textOf = (lines: string[]) => `${lines.join('\n')}\n`;
+
+    it('keeps a short stdout whole when stderr is noisy', async () => {
+      const progress = linesOf('progress', 1700); // 66 KB
+      const text = await run('created id 4711\n', textOf(progress));
+      expect(text).toMatch(
+        /^created id 4711\n\n\n\[stdout: complete\.\]\n\nprogress \d+/,
+      );
+      expect(text).toContain(progress.at(-1));
+      expect(text).toMatch(
+        /\n\n\[stderr: showing lines \d+-1700 of 1700 \(50\.0KB limit\)\. Output was 66\.4KB; if the command is safe to repeat, rerun with head\/tail\/grep to see other parts\.\]\n\n\(exit 0\)$/,
+      );
+      expect(Buffer.byteLength(text)).toBeLessThan(51_200 + 250);
+    });
+
+    it('keeps the end of each stream when both are long', async () => {
+      const results = linesOf('result', 1500);
+      const progress = linesOf('progress', 1500);
+      const text = await run(textOf(results), textOf(progress));
+      expect(text).toContain(`${results.at(-1)}\n\n[stdout: showing lines `);
+      expect(text).toContain(`${progress.at(-1)}\n\n[stderr: showing lines `);
+      expect(text).toContain('of 1500 (25.0KB limit)');
+      expect(Buffer.byteLength(text)).toBeLessThan(51_200 + 350);
+    });
+
+    it('applies the line cap to both streams together', async () => {
+      const text = await run('o\n'.repeat(500), 'e\n'.repeat(3000));
+      expect(text.match(/^o$/gm)).toHaveLength(500);
+      expect(text.match(/^e$/gm)).toHaveLength(1500);
+      expect(text).toContain('[stderr: showing lines 1501-3000 of 3000. ');
+    });
+
+    it('keeps the end of a single long stdout line before a short stderr', async () => {
+      const text = await run(`${'x'.repeat(60_000)}END`, 'warning: slow\n');
+      expect(text).toMatch(
+        /^x+END\n\n\[stdout: showing last 50\.0KB of line 1 \(line is 58\.6KB\)\.\]\n\nwarning: slow\n\n\n\[stderr: complete\. Output was 58\.6KB; /,
+      );
+    });
+
+    it('returns both streams unchanged up to the cap', async () => {
+      const stdout = 'o'.repeat(20 * 1024);
+      const stderr = 'e'.repeat(30 * 1024);
+      expect(await run(stdout, stderr)).toBe(`${stdout}${stderr}\n\n(exit 0)`);
+    });
+
+    it('does not name the streams when one is blank', async () => {
+      const text = await run('\n', textOf(linesOf('progress', 1700)));
+      expect(text).toMatch(/\[Showing lines \d+-1701 of 1701 \(50\.0KB limit\)/);
+      expect(text).not.toContain('[stdout');
+    });
+  });
+
   it('leaves bash output under the cap unchanged', async () => {
     const sandbox = createSandboxSession();
     vi.mocked(sandbox.run).mockImplementation(async ({ command }) =>

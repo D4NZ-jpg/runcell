@@ -2160,30 +2160,67 @@ function formatReadOutput(input: {
   return truncation.content;
 }
 
+type TailTruncation = ReturnType<PiTruncation['truncateTail']>;
+
+/** Which part of `output` its cut tail shows. */
+function describeTail(
+  { formatSize }: PiTruncation,
+  output: string,
+  truncation: TailTruncation,
+): string {
+  const firstShown = truncation.totalLines - truncation.outputLines + 1;
+  if (truncation.lastLinePartial) {
+    // Blank lines may follow the cut line, so look it up by number.
+    const cutLine = output.split('\n')[firstShown - 1] ?? '';
+    return `last ${formatSize(truncation.outputBytes)} of line ${firstShown} (line is ${formatSize(Buffer.byteLength(cutLine, 'utf8'))})`;
+  }
+  const lines = `lines ${firstShown}-${truncation.totalLines} of ${truncation.totalLines}`;
+  return truncation.truncatedBy === 'lines'
+    ? lines
+    : `${lines} (${formatSize(truncation.maxBytes)} limit)`;
+}
+
 /*
  * Pi's stock `bash` contract: keep the tail (errors and final results live
- * there) and tell the model what was cut. The exit-code suffix stays after the
- * notice so it is never truncated away.
+ * there) and tell the model what was cut. Stderr comes after stdout, so a
+ * common tail could be all progress output and lose the result: when both
+ * have text, each keeps its own tail, of half the caps or what the other
+ * leaves. The exit-code suffix stays after the notice so it is never
+ * truncated away.
  */
 function formatBashOutput(
-  { DEFAULT_MAX_BYTES, formatSize, truncateTail }: PiTruncation,
-  output: string,
+  pi: PiTruncation,
+  { stdout, stderr }: { stdout: string; stderr: string },
   exitCode: number | null,
 ): string {
-  const truncation = truncateTail(output);
-  let text = truncation.content;
-  if (truncation.truncated) {
-    const firstShown = truncation.totalLines - truncation.outputLines + 1;
-    const lastShown = truncation.totalLines;
-    const summary = `Output was ${formatSize(truncation.totalBytes)}; if the command is safe to repeat, rerun with head/tail/grep to see other parts.`;
-    if (truncation.lastLinePartial) {
-      // Blank lines may follow the cut line, so look it up by number.
-      const cutLine = output.split('\n')[firstShown - 1] ?? '';
-      text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${firstShown} (line is ${formatSize(Buffer.byteLength(cutLine, 'utf8'))}). ${summary}]`;
-    } else if (truncation.truncatedBy === 'lines') {
-      text += `\n\n[Showing lines ${firstShown}-${lastShown} of ${truncation.totalLines}. ${summary}]`;
+  const output = `${stdout}${stderr}`;
+  const whole = pi.truncateTail(output);
+  let text = whole.content;
+  if (whole.truncated) {
+    const summary = `Output was ${pi.formatSize(whole.totalBytes)}; if the command is safe to repeat, rerun with head/tail/grep to see other parts.`;
+    if (stdout.trim() === '' || stderr.trim() === '') {
+      text += `\n\n[Showing ${describeTail(pi, output, whole)}. ${summary}]`;
     } else {
-      text += `\n\n[Showing lines ${firstShown}-${lastShown} of ${truncation.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). ${summary}]`;
+      const tailBeside = (own: string, other: string) => {
+        const { totalBytes, totalLines } = pi.truncateTail(other);
+        const tail = pi.truncateTail(own, {
+          maxBytes: Math.max(
+            pi.DEFAULT_MAX_BYTES / 2,
+            pi.DEFAULT_MAX_BYTES - totalBytes,
+          ),
+          maxLines: Math.max(
+            pi.DEFAULT_MAX_LINES / 2,
+            pi.DEFAULT_MAX_LINES - totalLines,
+          ),
+        });
+        const shown = tail.truncated
+          ? `showing ${describeTail(pi, own, tail)}`
+          : 'complete';
+        return { content: tail.content, shown };
+      };
+      const out = tailBeside(stdout, stderr);
+      const err = tailBeside(stderr, stdout);
+      text = `${out.content}\n\n[stdout: ${out.shown}.]\n\n${err.content}\n\n[stderr: ${err.shown}. ${summary}]`;
     }
   }
   return `${text}${exitCode != null ? `\n\n(exit ${exitCode})` : ''}`.trim();
@@ -2361,7 +2398,7 @@ function buildBuiltinToolDefinition(input: {
       return defineTool({
         name: 'bash',
         label: 'bash',
-        description: `Execute a shell command. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If you will need all of a long output, redirect it to a file under /tmp and page through that with head/tail/sed.`,
+        description: `Execute a shell command. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first); when both are long, the end of each is kept. If you will need all of a long output, redirect it to a file under /tmp and page through that with head/tail/sed.`,
         parameters: Type.Object({
           command: Type.String(),
           timeout: Type.Optional(
@@ -2375,18 +2412,19 @@ function buildBuiltinToolDefinition(input: {
             requestApproval: input.requestApproval,
           });
           if (denied) return denied;
-          const chunks: Buffer[] = [];
+          const output = { stdout: '', stderr: '' };
           const result = await input.remoteOps.exec(params.command, '.', {
-            onData(data) {
-              chunks.push(data);
+            onData(data, stream) {
+              output[stream] = data.toString('utf8');
             },
             ...(signal ? { signal } : {}),
             ...(typeof params.timeout === 'number'
               ? { timeout: params.timeout }
               : {}),
           });
-          const out = Buffer.concat(chunks).toString('utf8');
-          return asPiToolResult(formatBashOutput(input.pi, out, result.exitCode));
+          return asPiToolResult(
+            formatBashOutput(input.pi, output, result.exitCode),
+          );
         },
       });
     case 'grep':

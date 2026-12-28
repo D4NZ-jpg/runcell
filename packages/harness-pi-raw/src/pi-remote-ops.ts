@@ -50,7 +50,8 @@ export interface PiRemoteOps {
     command: string,
     cwd: string,
     input: {
-      onData: (data: Buffer) => void;
+      /** Called with all of stdout, then all of stderr, unless empty. */
+      onData: (data: Buffer, stream: 'stdout' | 'stderr') => void;
       signal?: AbortSignal;
       timeout?: number;
     },
@@ -60,7 +61,7 @@ export interface PiRemoteOps {
 interface RunShellInput {
   cwd?: string;
   signal?: AbortSignal;
-  onData?: (data: Buffer) => void;
+  onData?: (data: Buffer, stream: 'stdout' | 'stderr') => void;
 }
 
 interface RunShellResult {
@@ -112,10 +113,9 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       ...(input.signal ? { abortSignal: input.signal } : {}),
     });
 
-    const combined = `${result.stdout}${result.stderr}`;
-    const output = Buffer.from(combined, 'utf8');
-    if (output.length > 0) {
-      input.onData?.(output);
+    for (const stream of ['stdout', 'stderr'] as const) {
+      const output = Buffer.from(result[stream], 'utf8');
+      if (output.length > 0) input.onData?.(output, stream);
     }
 
     return {

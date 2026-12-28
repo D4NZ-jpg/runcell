@@ -205,8 +205,9 @@ const agent = createAgent({
 
 The builtin `read` and `bash` tools return at most 2000 lines or 50 KB per call,
 whichever comes first. `read` keeps the start and accepts `offset` and `limit`
-to page through the rest. `bash` keeps the end. `grep` cuts each match line at
-500 characters. A trailing notice tells the model what was cut.
+to page through the rest. `bash` keeps the end, of stdout and of stderr when
+both have text. `grep` cuts each match line at 500 characters. A trailing notice
+tells the model what was cut.
 
 `onToolResult`, `result.toUIMessageStream()`, and other tool-output consumers
 receive the same cut text as the model, not the full output. To get a whole file
