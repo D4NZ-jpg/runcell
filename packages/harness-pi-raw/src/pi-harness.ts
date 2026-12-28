@@ -110,7 +110,6 @@ export function createPi(
     specificationVersion: 'harness-v1',
     harnessId: HARNESS_ID,
     builtinTools: PI_BUILTIN_TOOLS,
-    supportsBuiltinToolApprovals: true,
     lifecycleStateSchema: piResumeStateSchema,
     doStart: async startOpts => {
       const lifecycleState = startOpts.continueFrom ?? startOpts.resumeFrom;
@@ -125,7 +124,6 @@ export function createPi(
         // Per-turn harness skills are not supported; Pi loads `.pi`/`.agents`.
         settings,
         isResume: lifecycleState != null,
-        permissionMode: startOpts.permissionMode,
         ...(resumeData?.sessionFileName
           ? { resumeSessionFileName: resumeData.sessionFileName }
           : {}),
