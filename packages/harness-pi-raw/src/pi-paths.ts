@@ -31,23 +31,17 @@ export interface CreatePiPathMapperOptions {
   readonly readableRoots?: ReadonlyArray<PiReadablePathRoot>;
 }
 
-function isInsidePath(parent: string, candidate: string): boolean {
-  const relative = path.relative(parent, candidate);
+export function isInsidePath(
+  parent: string,
+  candidate: string,
+  api = path,
+): boolean {
+  const relative = api.relative(parent, candidate);
   return (
     relative === '' ||
     (relative !== '..' &&
-      !relative.startsWith(`..${path.sep}`) &&
-      !path.isAbsolute(relative))
-  );
-}
-
-function isInsidePosixPath(parent: string, candidate: string): boolean {
-  const relative = path.posix.relative(parent, candidate);
-  return (
-    relative === '' ||
-    (relative !== '..' &&
-      !relative.startsWith('../') &&
-      !path.posix.isAbsolute(relative))
+      !relative.startsWith(`..${api.sep}`) &&
+      !api.isAbsolute(relative))
   );
 }
 
@@ -80,7 +74,7 @@ export function createPiPathMapper(
   const toWorkspaceSandboxPath = (inputPath: string): string => {
     if (path.posix.isAbsolute(inputPath)) {
       const normalizedInput = path.posix.normalize(inputPath);
-      if (isInsidePosixPath(normalizedSandbox, normalizedInput)) {
+      if (isInsidePath(normalizedSandbox, normalizedInput, path.posix)) {
         return normalizedInput;
       }
     }
@@ -108,16 +102,14 @@ export function createPiPathMapper(
   return {
     hostWorkDir: normalizedHost,
     sandboxWorkDir: normalizedSandbox,
-    toSandboxPath(inputPath: string) {
-      return toWorkspaceSandboxPath(inputPath);
-    },
+    toSandboxPath: toWorkspaceSandboxPath,
     toReadableSandboxPath(inputPath: string) {
       if (path.posix.isAbsolute(inputPath)) {
         const normalizedInput = path.posix.normalize(inputPath);
         if (
-          isInsidePosixPath(normalizedSandbox, normalizedInput) ||
+          isInsidePath(normalizedSandbox, normalizedInput, path.posix) ||
           readableRoots.some(root =>
-            isInsidePosixPath(root.sandboxDir, normalizedInput),
+            isInsidePath(root.sandboxDir, normalizedInput, path.posix),
           )
         ) {
           return normalizedInput;

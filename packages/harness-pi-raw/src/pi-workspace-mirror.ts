@@ -207,24 +207,6 @@ export async function hostWorkspaceHasPiConfig(
   );
 }
 
-function buildRequiredDirectories(
-  remoteDirectories: string[],
-  remoteFiles: string[],
-): Set<string> {
-  const directories = new Set<string>();
-  for (const directory of remoteDirectories) {
-    directories.add(normalizeRelativePath(directory));
-  }
-  for (const file of remoteFiles) {
-    let current = path.dirname(normalizeRelativePath(file));
-    while (current !== '.' && current !== path.sep && current.length > 0) {
-      directories.add(current);
-      current = path.dirname(current);
-    }
-  }
-  return directories;
-}
-
 /**
  * Reconcile the host mirror with the sandbox's Pi-scoped entries. Calls
  * `onChange` after each host file or directory it creates, rewrites, or
@@ -244,10 +226,14 @@ export async function syncHostWorkspaceFromSandbox(args: {
   );
   const hostEntries = await collectHostScopedEntries(hostWorkDir);
   const hostDirectories = new Set(hostEntries.directories);
-  const requiredDirectories = buildRequiredDirectories(
-    remoteEntries.directories,
-    remoteEntries.files,
-  );
+  const requiredDirectories = new Set(remoteEntries.directories);
+  for (const file of remoteEntries.files) {
+    let current = path.dirname(file);
+    while (current !== '.' && current !== path.sep && current.length > 0) {
+      requiredDirectories.add(current);
+      current = path.dirname(current);
+    }
+  }
 
   // An entry missing from an incomplete listing may still exist.
   if (remoteEntries.isComplete) {
@@ -298,9 +284,7 @@ export async function syncHostWorkspaceFromSandbox(args: {
     try {
       const existing = await readFile(hostPath);
       shouldWrite = !existing.equals(content);
-    } catch {
-      shouldWrite = true;
-    }
+    } catch {}
 
     if (shouldWrite) {
       await mkdir(path.dirname(hostPath), { recursive: true });

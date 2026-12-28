@@ -45,7 +45,7 @@ import {
 import { getPiTerminalError, parseNativeEvent } from './pi-events';
 import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
-import { createPiPathMapper } from './pi-paths';
+import { createPiPathMapper, isInsidePath } from './pi-paths';
 import { createPiRemoteOps, type PiRemoteOps } from './pi-remote-ops';
 import { writePiSkills } from './pi-skills';
 import {
@@ -334,17 +334,6 @@ function acquireHostRootLease(hostRoot: string): {
 }
 
 /**
- * Whether a discovered resource path belongs to a specific directory.
- */
-function isWithinDirectory(parent: string, child: string): boolean {
-  const rel = path.relative(parent, child);
-  return (
-    rel === '' ||
-    (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
-  );
-}
-
-/**
  * Whether a discovered resource path belongs to the session workspace — either
  * the sandbox-side working directory the model sees (`sessionWorkDir`) or its
  * host-side mirror (`hostWorkDir`).
@@ -355,8 +344,8 @@ function isWithinWorkspace(
   hostWorkDir: string,
 ): boolean {
   return (
-    isWithinDirectory(sessionWorkDir, candidate) ||
-    isWithinDirectory(hostWorkDir, candidate)
+    isInsidePath(sessionWorkDir, candidate) ||
+    isInsidePath(hostWorkDir, candidate)
   );
 }
 
