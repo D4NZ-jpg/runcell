@@ -1,24 +1,37 @@
 'use client';
 
-import { useAccounts, type Account } from '@runcell/accounts/react';
+import {
+  useAccounts,
+  type Account,
+  type AccountStatus,
+} from '@runcell/accounts/react';
 import { useState } from 'react';
 import { AccountRow } from './AccountRow';
 import { ConnectAccountDialog } from './ConnectAccountDialog';
 import { DisableAccountDialog } from './DisableAccountDialog';
 import { Icon } from './icons';
+import { PauseAccountDialog } from './PauseAccountDialog';
 import { PoolSummary } from './PoolSummary';
+import { RemoveAccountDialog } from './RemoveAccountDialog';
+import { RenameAccountDialog } from './RenameAccountDialog';
 import './accounts.css';
 
 type OpenDialog =
   | { type: 'connect'; account?: Account }
-  | { type: 'disable'; account: Account };
+  | { type: 'disable' | 'rename' | 'pause' | 'remove'; account: Account };
+
+/** A change that failed while the account still shows the status it had. */
+interface FailedChange {
+  accountId: string;
+  status: AccountStatus;
+}
 
 export function AccountsPanel({ endpoint }: { endpoint: string }) {
   const { accounts, actions, isStale, pool, refresh, stats, status } =
     useAccounts({ endpoint, withStats: true });
   const [dialog, setDialog] = useState<OpenDialog>();
-  const [enablingId, setEnablingId] = useState<string>();
-  const [failedEnableId, setFailedEnableId] = useState<string>();
+  const [busyId, setBusyId] = useState<string>();
+  const [failedChange, setFailedChange] = useState<FailedChange>();
   /** A request that ends late must not close the dialog that replaced it. */
   const close = (opened: OpenDialog) => {
     setDialog(current => (current === opened ? undefined : current));
@@ -27,24 +40,33 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
     setDialog(account ? { type: 'connect', account } : { type: 'connect' });
   };
 
-  const enable = async (account: Account) => {
-    setFailedEnableId(undefined);
-    setEnablingId(account.id);
-    await actions.enable(account.id).catch(() => {
-      setFailedEnableId(account.id);
+  /** An action without a dialog: enable or resume. */
+  const change = async (account: Account, act: () => Promise<void>) => {
+    setFailedChange(undefined);
+    setBusyId(account.id);
+    await act().catch(() => {
+      setFailedChange({ accountId: account.id, status: account.status });
     });
-    setEnablingId(undefined);
+    setBusyId(undefined);
   };
-  const disable = async (account: Account, reason: string) => {
-    await actions.disable(account.id, reason);
-    setFailedEnableId(undefined);
+  // A failed check shows in the row, so it is not a failed change.
+  const refreshAccount = async (account: Account) => {
+    setBusyId(account.id);
+    await actions.refresh(account.id).catch(() => undefined);
+    setBusyId(undefined);
+  };
+  const confirmed = async (act: Promise<void>) => {
+    await act;
+    setFailedChange(undefined);
   };
   const hasActionFailed = accounts.some(
-    account => account.id === failedEnableId && account.status === 'disabled',
+    account =>
+      account.id === failedChange?.accountId &&
+      account.status === failedChange.status,
   );
-  // A list that shows the account as enabled settles the failed change.
-  if (failedEnableId !== undefined && !hasActionFailed) {
-    setFailedEnableId(undefined);
+  // A list that shows the account as changed settles the failed change.
+  if (failedChange !== undefined && !hasActionFailed) {
+    setFailedChange(undefined);
   }
 
   if (status === 'loading') return <p className="rc-note">Loading accounts…</p>;
@@ -124,13 +146,28 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
                 key={account.id}
                 account={account}
                 stats={stats.find(({ id }) => id === account.id)}
-                isBusy={account.id === enablingId}
+                isBusy={account.id === busyId}
                 onDisable={() => {
                   setDialog({ type: 'disable', account });
                 }}
-                onEnable={() => void enable(account)}
+                onEnable={() =>
+                  void change(account, () => actions.enable(account.id))
+                }
                 onReconnect={() => {
                   connect(account);
+                }}
+                onRefresh={() => void refreshAccount(account)}
+                onRename={() => {
+                  setDialog({ type: 'rename', account });
+                }}
+                onPause={() => {
+                  setDialog({ type: 'pause', account });
+                }}
+                onResume={() =>
+                  void change(account, () => actions.resume(account.id))
+                }
+                onRemove={() => {
+                  setDialog({ type: 'remove', account });
                 }}
               />
             ))}
@@ -151,7 +188,38 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
       {dialog?.type === 'disable' && (
         <DisableAccountDialog
           account={dialog.account}
-          onDisable={reason => disable(dialog.account, reason)}
+          onDisable={reason =>
+            confirmed(actions.disable(dialog.account.id, reason))
+          }
+          onClose={() => {
+            close(dialog);
+          }}
+        />
+      )}
+      {dialog?.type === 'rename' && (
+        <RenameAccountDialog
+          account={dialog.account}
+          onRename={name => confirmed(actions.rename(dialog.account.id, name))}
+          onClose={() => {
+            close(dialog);
+          }}
+        />
+      )}
+      {dialog?.type === 'pause' && (
+        <PauseAccountDialog
+          account={dialog.account}
+          onPause={until => confirmed(actions.pause(dialog.account.id, until))}
+          onClose={() => {
+            close(dialog);
+          }}
+        />
+      )}
+      {dialog?.type === 'remove' && (
+        <RemoveAccountDialog
+          account={dialog.account}
+          onRemove={confirm =>
+            confirmed(actions.remove(dialog.account.id, confirm))
+          }
           onClose={() => {
             close(dialog);
           }}

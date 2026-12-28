@@ -36,6 +36,20 @@ export interface AccountOwnLimits {
   requestsPerMinute: number | null;
 }
 
+/** Why the last check of an account failed. Never the provider's words. */
+export type CheckFailureKind =
+  /** The provider could not be reached, or did not answer in time. */
+  | 'unreachable'
+  /** The provider answered with an error. */
+  | 'refused'
+  /** The login was saved with another encryption key. */
+  | 'unreadable';
+
+export interface AccountCheckFailure {
+  kind: CheckFailureKind;
+  at: string;
+}
+
 /** An account without secrets. All dates are ISO 8601. */
 export interface Account {
   id: string;
@@ -61,7 +75,16 @@ export interface Account {
   statusUntil: string | null;
   disabledReason: string | null;
   lastCheckedAt: string | null;
-  limits: AccountOwnLimits;
+  /** Its own limits. Earlier servers leave them out. */
+  limits?: AccountOwnLimits;
+  /** Set until a check succeeds. Earlier servers leave it out. */
+  lastCheckFailure?: AccountCheckFailure | null;
+  /**
+   * When the pause that a person set ends, whatever the status shows
+   * meanwhile. A pause by the provider is in `statusUntil` instead. Servers
+   * of earlier versions leave it out.
+   */
+  pausedUntil?: string | null;
 }
 
 /** The requests of one account now. `null` is not known without `limits`. */
@@ -132,5 +155,12 @@ export type LoginTarget =
 export type AccountsAction =
   | { action: 'disable'; accountId: string; reason: string }
   | { action: 'enable'; accountId: string }
+  | { action: 'rename'; accountId: string; name: string }
+  | { action: 'refresh'; accountId: string }
+  /** `until` is ISO 8601. */
+  | { action: 'pause'; accountId: string; until: string }
+  | { action: 'resume'; accountId: string }
+  /** `confirm` must be the name of the account. */
+  | { action: 'remove'; accountId: string; confirm: string }
   | { action: 'start_login'; target: LoginTarget }
   | { action: 'poll_login'; loginId: string };

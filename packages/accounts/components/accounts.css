@@ -133,7 +133,13 @@
   translate: -0.875rem 0;
 }
 
-:is(.rc-button, .rc-switch, .rc-code button, .rc-dialog input):focus-visible {
+:is(
+  .rc-button,
+  .rc-switch,
+  .rc-code button,
+  .rc-menu > div > button,
+  .rc-dialog :is(input, select)
+):focus-visible {
   outline: 2px solid var(--rc-accent);
   outline-offset: 2px;
 }
@@ -354,6 +360,61 @@
   gap: 0.875rem;
 }
 
+/* More actions: a list that drops down from a button */
+
+.rc-menu {
+  position: relative;
+}
+
+.rc-menu > summary {
+  list-style: none;
+}
+
+.rc-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.rc-menu > summary[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.rc-menu > div {
+  position: absolute;
+  z-index: 1;
+  inset-block-start: calc(100% + 0.25rem);
+  inset-inline-end: 0;
+  display: grid;
+  min-width: 9rem;
+  padding: 0.25rem;
+  border: 1px solid var(--rc-border);
+  border-radius: var(--rc-radius-small);
+  background: Canvas;
+  color: CanvasText;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.14);
+}
+
+.rc-menu > div > button {
+  padding: 0.4375rem 0.625rem;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 0.875em;
+  text-align: start;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rc-menu > div > button:hover {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.rc-menu > div > button[data-danger] {
+  color: var(--rc-bad);
+}
+
 .rc-empty {
   display: grid;
   justify-items: center;
@@ -560,7 +621,7 @@
   font-weight: 500;
 }
 
-.rc-dialog input {
+.rc-dialog :is(input, select) {
   box-sizing: border-box;
   width: 100%;
   min-height: 2.375rem;
@@ -674,12 +735,19 @@
 
   .rc-actions > .rc-button {
     grid-row: 3;
-    grid-column: 1 / -1;
+    grid-column: 1;
+  }
+
+  .rc-actions > .rc-menu {
+    grid-row: 3;
+    grid-column: 2;
+    justify-self: end;
   }
 
   .rc-actions > .rc-switch {
     grid-row: 1;
     grid-column: 2;
+    justify-self: end;
   }
 }
 

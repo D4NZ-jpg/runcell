@@ -4,10 +4,12 @@ import type {
   Account,
   AccountStats,
   AccountStatus,
+  CheckFailureKind,
 } from '@runcell/accounts/react';
+import { AccountMenu, type AccountMenuItem } from './AccountMenu';
 import { AccountStatusBadge } from './AccountStatusBadge';
 import { AccountSwitch } from './AccountSwitch';
-import { formatDate, formatIn, formatWindow } from './format';
+import { formatAgo, formatDate, formatIn, formatWindow } from './format';
 import { QuotaMeter } from './QuotaMeter';
 
 export interface AccountRowProps {
@@ -18,7 +20,19 @@ export interface AccountRowProps {
   onDisable: () => void;
   onEnable: () => void;
   onReconnect: () => void;
+  /** The menu shows the actions that are given. */
+  onRefresh?: () => void;
+  onRename?: () => void;
+  onPause?: () => void;
+  onResume?: () => void;
+  onRemove?: () => void;
 }
+
+const CHECK_FAILURES: Record<CheckFailureKind, string> = {
+  unreachable: 'provider not reachable',
+  refused: 'provider refused the request',
+  unreadable: 'wrong encryption key',
+};
 
 export function AccountRow({
   account,
@@ -27,9 +41,29 @@ export function AccountRow({
   onDisable,
   onEnable,
   onReconnect,
+  onRefresh,
+  onRename,
+  onPause,
+  onResume,
+  onRemove,
 }: AccountRowProps) {
-  const { name, plan, status } = account;
+  const { lastCheckFailure, name, pausedUntil, plan, status } = account;
   const needsLogin = status === 'login_lost' || status === 'unreadable';
+  // A person's pause outlasts what the status shows meanwhile.
+  const isPausedByPerson =
+    typeof pausedUntil === 'string' && Date.parse(pausedUntil) > Date.now();
+  const items: AccountMenuItem[] = [
+    ...(onRefresh ? [{ label: 'Refresh', onSelect: onRefresh }] : []),
+    ...(onRename ? [{ label: 'Rename…', onSelect: onRename }] : []),
+    ...(onResume && (status === 'paused' || isPausedByPerson)
+      ? [{ label: 'Resume', onSelect: onResume }]
+      : onPause && status !== 'disabled'
+        ? [{ label: 'Pause…', onSelect: onPause }]
+        : []),
+    ...(onRemove
+      ? [{ label: 'Remove…', onSelect: onRemove, isDanger: true }]
+      : []),
+  ];
   return (
     <li className="rc-row" data-status={status}>
       <div className="rc-account">
@@ -39,9 +73,23 @@ export function AccountRow({
         </div>
         <AccountStatusBadge status={status} />
         {stats && stats.maxConcurrent !== null && <AccountLoad stats={stats} />}
+        {isPausedByPerson && status !== 'paused' && (
+          <span className="rc-detail">
+            Paused until {formatDate(pausedUntil)}
+          </span>
+        )}
+        {lastCheckFailure && (
+          <span className="rc-warning">
+            Check failed {formatAgo(lastCheckFailure.at)}:{' '}
+            {CHECK_FAILURES[lastCheckFailure.kind]}
+          </span>
+        )}
       </div>
       <AccountDetail account={account} />
       <div className="rc-actions">
+        {items.length > 0 && (
+          <AccountMenu name={name} items={items} isBusy={isBusy} />
+        )}
         {needsLogin && (
           <button
             type="button"
@@ -99,10 +147,15 @@ function AccountDetail({ account }: { account: Account }) {
       </div>
     );
   }
-  if (quotas.length === 0) {
-    return <div className="rc-detail">No quota data yet</div>;
-  }
   const isPaused = status === 'paused' && statusUntil !== null;
+  if (quotas.length === 0) {
+    return (
+      <div className="rc-detail">
+        <span>No quota data yet</span>
+        {isPaused && <span>Resumes {formatIn(statusUntil)}</span>}
+      </div>
+    );
+  }
   return (
     <div className="rc-quotas">
       {quotas.map((window, index) => (

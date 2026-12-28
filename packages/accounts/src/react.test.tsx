@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AccountRow } from '../components/AccountRow.js';
 import { AccountsPanel } from '../components/AccountsPanel.js';
 import { AccountsTile } from '../components/AccountsTile.js';
 import { ConnectAccountDialog } from '../components/ConnectAccountDialog.js';
@@ -121,7 +122,9 @@ describe('AccountsPanel', () => {
   const click = async (label: string) => {
     // A modal dialog blocks the page behind it.
     const scope = container.querySelector('dialog') ?? container;
-    const button = [...scope.querySelectorAll('button')].find(
+    const button = [
+      ...scope.querySelectorAll<HTMLElement>('button, summary'),
+    ].find(
       element =>
         (element.getAttribute('aria-label') ?? element.textContent.trim()) ===
         label,
@@ -221,6 +224,164 @@ describe('AccountsPanel', () => {
 
     await click('Use a');
     await until(() => text().includes('1 of 1 enabled accounts ready'));
+  });
+
+  it('renames an account from its menu', async () => {
+    const context = setup();
+    await context.add('a');
+    await render(context);
+    await until(() => text().includes('1 of 1 enabled accounts ready'));
+
+    await click('More actions for a');
+    await click('Rename…');
+    await type('prod-1');
+    await click('Rename');
+    await until(() => text().includes('prod-1'));
+    expect(container.querySelector('dialog')).toBeNull();
+    expect(context.events.at(-1)).toMatchObject({
+      type: 'account.renamed',
+      actor: 'dan',
+      previousName: 'a',
+    });
+  });
+
+  it('pauses an account for a chosen time, and resumes it', async () => {
+    const context = setup();
+    await context.add('a');
+    await render(context);
+    await until(() => text().includes('1 of 1 enabled accounts ready'));
+
+    await click('More actions for a');
+    await click('Pause…');
+    const select = container.querySelector('select');
+    if (!select) throw new Error('No select');
+    await settle(() => {
+      select.value = '2';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await click('Pause');
+    await until(() => text().includes('Paused'));
+    expect(text()).toContain('Resumes in 24 hours');
+    expect(context.events.at(-2)).toMatchObject({ type: 'account.paused' });
+
+    await click('More actions for a');
+    await click('Resume');
+    await until(() => text().includes('1 of 1 enabled accounts ready'));
+  });
+
+  it('offers to resume a paused account while it is out of quota', async () => {
+    const context = setup();
+    const { id } = await context.add('a');
+    const pauseEnd = new Date(Date.now() + 7 * 24 * 3_600_000);
+    await context.accounts.pause(id, { actor: 'dan', until: pauseEnd });
+    context.fake.quota.set('a', {
+      usedPercent: 100,
+      resetsAt: new Date(Date.now() + 2 * 3_600_000),
+    });
+    await context.accounts.check();
+    await render(context);
+    await until(() => text().includes('Out of quota'));
+    expect(text()).toContain(
+      `Paused until ${formatDate(pauseEnd.toISOString())}`,
+    );
+
+    await click('More actions for a');
+    await click('Resume');
+    await until(() => !text().includes('Paused until'));
+    expect(context.events.at(-1)).toMatchObject({ type: 'account.resumed' });
+  });
+
+  it('renders an account as an earlier server describes it', async () => {
+    const account: Account = {
+      id: '1',
+      name: 'old',
+      provider: 'fake',
+      status: 'ready',
+      plan: null,
+      externalId: null,
+      quota: null,
+      quotas: [],
+      statusSince: null,
+      statusUntil: null,
+      disabledReason: null,
+      lastCheckedAt: null,
+    };
+    await render(
+      setup(),
+      <ul>
+        <AccountRow
+          account={account}
+          isBusy={false}
+          onDisable={() => undefined}
+          onEnable={() => undefined}
+          onReconnect={() => undefined}
+        />
+      </ul>,
+    );
+    expect(text()).toContain('old');
+    expect(container.querySelector('details')).toBeNull();
+  });
+
+  it('removes an account once its name is typed', async () => {
+    const context = setup();
+    await context.add('a');
+    await render(context);
+    await until(() => text().includes('1 of 1 enabled accounts ready'));
+
+    await click('More actions for a');
+    await click('Remove…');
+    await type('b');
+    const remove = () =>
+      [...container.querySelectorAll('dialog button')].find(
+        button => button.textContent === 'Remove',
+      ) as HTMLButtonElement;
+    expect(remove().disabled).toBe(true);
+    await type('a');
+    expect(remove().disabled).toBe(false);
+    await click('Remove');
+    await until(() => text().includes('No accounts yet'));
+    expect(context.events.at(-2)).toMatchObject({ type: 'account.removed' });
+  });
+
+  it('explains that runs block the removal', async () => {
+    const context = setup();
+    await context.add('a');
+    const source = context.accounts.credentials();
+    if (typeof source === 'string' || source.type !== 'pool') throw new Error();
+    await source.pool.acquire({ provider: 'fake', runId: 'r', triedKeys: [] });
+    await render(context);
+    await until(() => text().includes('1 of 1 enabled accounts ready'));
+
+    await click('More actions for a');
+    await click('Remove…');
+    await type('a');
+    await click('Remove');
+    await until(() => text().includes('Runs use this account.'));
+    expect(text()).toContain('a');
+  });
+
+  it('checks an account on request and shows why a check failed', async () => {
+    const context = setup();
+    await context.add('a');
+    context.fake.provider.readQuota = () =>
+      Promise.reject(new TypeError('fetch failed'));
+    await render(context);
+    await until(() => text().includes('1 of 1 enabled accounts ready'));
+    expect(text()).not.toContain('Check failed');
+
+    await click('More actions for a');
+    await click('Refresh');
+    await until(() => text().includes('Check failed'));
+    expect(text()).toContain('provider not reachable');
+    expect(text()).not.toContain('fetch failed');
+
+    context.fake.quota.set('a', { usedPercent: 40, resetsAt: null });
+    context.fake.provider.readQuota = () =>
+      Promise.resolve(context.fake.quota.get('a'));
+    await click('More actions for a');
+    await click('Refresh');
+    await until(() => text().includes('60% left'));
+    expect(text()).not.toContain('Check failed');
   });
 
   it('offers to try again when nothing could be loaded', async () => {

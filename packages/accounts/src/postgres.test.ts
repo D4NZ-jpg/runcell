@@ -1,4 +1,7 @@
-import { createPostgresCredentialStore } from '@runcell/postgres-credentials';
+import {
+  createPostgresCredentialStore,
+  type PostgresPool,
+} from '@runcell/postgres-credentials';
 import { describe, expect, it } from 'vitest';
 import { createAccounts } from './accounts.js';
 import { accountsSql } from './database.js';
@@ -44,7 +47,9 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
     const columns = () =>
       pool.query<{ column_name: string }>(
         `SELECT column_name FROM information_schema.columns
-         WHERE table_name = $1 AND column_name IN ('quota_windows', 'external_id')`,
+         WHERE table_name = $1 AND column_name IN ('quota_windows', 'external_id',
+           'quota_alerts', 'admin_paused_until', 'check_failed_at', 'check_failure',
+           'leases')`,
         [table],
       );
     try {
@@ -66,7 +71,7 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
         ),
       );
       expect(results.filter(({ status }) => status === 'rejected')).toEqual([]);
-      expect((await columns()).rowCount).toBe(2);
+      expect((await columns()).rowCount).toBe(7);
       await expect(
         createAccounts({
           pool,
@@ -242,6 +247,90 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
       }
     } finally {
       await pool.end();
+    }
+  }, 30_000);
+
+  it('leaves no login behind when a reconnect or an import loses the race with the removal', async () => {
+    const { default: pg } = await import('pg');
+    const poolA = new pg.Pool({ connectionString, max: 4 });
+    const poolB = new pg.Pool({ connectionString, max: 4 });
+    const table = `accounts_reconnect_${Date.now()}`;
+    const fake = createProvider();
+    const actor = 'dan';
+    /** Runs once, after the next read of accounts by the first process. */
+    let afterRead: (() => Promise<void>) | undefined;
+    const watched: PostgresPool = {
+      connect: async () => {
+        const client = await poolA.connect();
+        return {
+          query: async (sql, params) => {
+            const { rows } = await client.query<Record<string, unknown>>(sql, [
+              ...(params ?? []),
+            ]);
+            if (afterRead && sql.includes(`FROM "${table}"`)) {
+              const hook = afterRead;
+              afterRead = undefined;
+              await hook();
+            }
+            return { rows };
+          },
+          release: () => {
+            client.release();
+          },
+        };
+      },
+    };
+    const options = {
+      encryptionKey: 'secret',
+      providers: [fake.provider],
+      table,
+      credentialsTable: `${table}_c`,
+    };
+    const first = createAccounts({ pool: watched, ...options });
+    const second = createAccounts({ pool: poolB, ...options });
+    try {
+      fake.approve('a');
+      const added = await first.startLogin({}, { actor });
+      const progress = await first.pollLogin(added.loginId, { actor });
+      if (progress.status !== 'connected') throw new Error(progress.status);
+      const { id, name } = progress.account;
+
+      fake.approve('a');
+      const { loginId } = await first.startLogin({ accountId: id }, { actor });
+      afterRead = async () => {
+        await second.remove(id, { actor, confirm: name });
+      };
+      await expect(first.pollLogin(loginId, { actor })).resolves.toEqual({
+        status: 'failed',
+        reason: 'unknown',
+      });
+      await expect(second.list()).resolves.toMatchObject({ accounts: [] });
+      const logins = async () => {
+        const { rows } = await poolB.query<{ key: string }>(
+          `SELECT key FROM "${table}_c" WHERE key LIKE 'account:%'`,
+        );
+        return rows;
+      };
+      await expect(logins()).resolves.toEqual([]);
+
+      const login = { name, credential: fake.issue('a') };
+      const imported = await first.importAccount(login, { actor });
+      afterRead = async () => {
+        await second.remove(imported.account.id, { actor, confirm: name });
+      };
+      const again = await first.importAccount(login, {
+        actor,
+        replaceLogin: true,
+      });
+      expect(again.created).toBe(true);
+      await expect(logins()).resolves.toEqual([
+        { key: `account:${again.account.id}` },
+      ]);
+    } finally {
+      await poolB.query(
+        `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state"`,
+      );
+      await Promise.all([poolA.end(), poolB.end()]);
     }
   }, 30_000);
 

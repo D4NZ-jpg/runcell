@@ -1,10 +1,14 @@
 import { CredentialError } from 'runcell';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  createAccounts,
   ExternalIdConflictError,
   NoAccountAvailableError,
+  RemoveRefusedError,
 } from './accounts.js';
-import type { QuotaReading } from './provider.js';
+import { accountsSql } from './database.js';
+import type { AccountsEvent } from './events.js';
+import { LoginRejectedError, type QuotaReading } from './provider.js';
 import {
   accountsSql010,
   createDatabase,
@@ -631,6 +635,64 @@ describe('check', () => {
     expect(seen).toEqual(['account.added', 'account.quota_low']);
   });
 
+  it('notes why a check failed, without the provider’s words, until one works', async () => {
+    const { accounts, add, fake, statuses } = setup();
+    await add('a');
+    fake.provider.readQuota = () =>
+      Promise.reject(new TypeError('fetch failed: secret host'));
+    await accounts.check();
+    const failed = await accounts.list();
+    expect(failed.accounts[0]?.lastCheckFailure).toEqual({
+      kind: 'unreachable',
+      at: expect.any(String) as string,
+    });
+    expect(JSON.stringify(failed)).not.toContain('secret host');
+    await expect(statuses()).resolves.toEqual({ a: 'ready' });
+
+    fake.provider.readQuota = () =>
+      Promise.reject(new Error('usage request failed (403)'));
+    await accounts.check();
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [{ lastCheckFailure: { kind: 'refused' } }],
+    });
+
+    fake.provider.readQuota = () => Promise.resolve(undefined);
+    await accounts.check();
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [{ lastCheckFailure: null }],
+    });
+  });
+
+  it('notes a refused login in place of an older failure', async () => {
+    const { accounts, add, fake, statuses } = setup();
+    await add('a');
+    fake.provider.readQuota = () => Promise.reject(new TypeError('offline'));
+    await accounts.check();
+    const [before] = (await accounts.list()).accounts;
+    expect(before?.lastCheckFailure?.kind).toBe('unreachable');
+
+    fake.provider.readQuota = () =>
+      Promise.reject(new LoginRejectedError('bad token'));
+    fake.revoke('a');
+    await accounts.check();
+    const [after] = (await accounts.list()).accounts;
+    expect(after?.lastCheckFailure?.kind).toBe('refused');
+    expect(after?.lastCheckFailure?.at).not.toBe(before?.lastCheckFailure?.at);
+    await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
+  });
+
+  it('notes a check with the wrong key as unreadable', async () => {
+    const { add, another } = setup();
+    await add('a');
+    const renamed = another({ encryptionKey: 'new-secret' });
+    await renamed.check();
+    await expect(renamed.list()).resolves.toMatchObject({
+      accounts: [
+        { status: 'unreadable', lastCheckFailure: { kind: 'unreadable' } },
+      ],
+    });
+  });
+
   it('records when it ran and skips disabled accounts', async () => {
     const { accounts, actor, add, fake } = setup();
     const { id } = await add('a');
@@ -645,6 +707,348 @@ describe('check', () => {
       accounts: [{ status: 'disabled', disabledReason: 'maintenance' }],
     });
   });
+});
+
+describe('quota alerts', () => {
+  const thresholds = [50, 80, 95];
+
+  it('sends each threshold once across processes, the highest of several', async () => {
+    const { accounts, add, another, events, eventTypes, fake } = setup({
+      quotaAlerts: { thresholds },
+    });
+    await add('a');
+    eventTypes();
+    const resetsAt = new Date(Date.now() + HOUR);
+    const use = async (usedPercent: number, reset = resetsAt) => {
+      fake.quota.set('a', { usedPercent, resetsAt: reset });
+      await accounts.check();
+      await another({ quotaAlerts: { thresholds } }).check();
+      return events
+        .splice(0)
+        .map(event =>
+          event.type === 'account.quota_threshold'
+            ? `${event.type}:${event.threshold}`
+            : event.type,
+        );
+    };
+
+    await expect(use(40)).resolves.toEqual([]);
+    await expect(use(60)).resolves.toEqual(['account.quota_threshold:50']);
+    await expect(use(70)).resolves.toEqual([]);
+    await expect(use(97)).resolves.toEqual([
+      'account.quota_low',
+      'account.quota_threshold:95',
+    ]);
+    await expect(use(99)).resolves.toEqual([]);
+    // The next period of the window starts over.
+    const nextReset = new Date(resetsAt.getTime() + HOUR);
+    await expect(use(85, nextReset)).resolves.toEqual([
+      'account.quota_threshold:80',
+    ]);
+    await expect(use(85, nextReset)).resolves.toEqual([]);
+  });
+
+  it('describes the window that crossed the threshold', async () => {
+    const { accounts, add, events, fake } = setup({
+      quotaAlerts: { thresholds: [80] },
+    });
+    await add('a');
+    const shortReset = new Date(Date.now() + 2 * HOUR);
+    const weeklyReset = new Date(Date.now() + 5 * 24 * HOUR);
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 85, resetsAt: shortReset },
+        { usedPercent: 20, resetsAt: weeklyReset },
+      ),
+    );
+    await accounts.check();
+
+    const alerts = events.filter(
+      (event): event is Extract<AccountsEvent, { threshold: number }> =>
+        event.type === 'account.quota_threshold',
+    );
+    expect(alerts).toMatchObject([
+      {
+        account: { name: 'a', status: 'ready' },
+        window: {
+          windowSeconds: SHORT,
+          usedPercent: 85,
+          resetsAt: shortReset.toISOString(),
+          isBlocking: false,
+        },
+        threshold: 80,
+      },
+    ]);
+    expect(JSON.stringify(alerts)).not.toMatch(/access-|refresh-/);
+  });
+
+  it('counts a reading without a reset to the period that is known', async () => {
+    const { accounts, add, events, fake } = setup({
+      quotaAlerts: { thresholds: [80] },
+    });
+    await add('a');
+    const resetsAt = new Date(Date.now() + HOUR);
+    fake.quota.set('a', { usedPercent: 85, resetsAt });
+    await accounts.check();
+    const alerts = () =>
+      events.filter(event => event.type === 'account.quota_threshold').length;
+    expect(alerts()).toBe(1);
+
+    // A run's response reports the use without the reset.
+    const lease = await poolOf(accounts).acquire(request());
+    lease.onResponse?.({ status: 200, headers: { 'x-used': '86' } });
+    await lease.release({});
+    await accounts.check();
+    expect(alerts()).toBe(1);
+
+    // After the known reset, a reading without one starts a new period.
+    vi.useFakeTimers({ now: resetsAt.getTime() + 60_000, toFake: ['Date'] });
+    try {
+      const next = await poolOf(accounts).acquire(request());
+      next.onResponse?.({ status: 200, headers: { 'x-used': '87' } });
+      await next.release({});
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(alerts()).toBe(2);
+  });
+
+  it('tells a period that began with a reading without a reset from the next', async () => {
+    const { accounts, add, events, fake } = setup({
+      quotaAlerts: { thresholds: [80] },
+    });
+    await add('a');
+    const alerts = () =>
+      events.filter(event => event.type === 'account.quota_threshold').length;
+    const reading = (usedPercent: number, resetsAt: Date | null) => ({
+      usedPercent,
+      resetsAt,
+      windows: [{ windowSeconds: SHORT, usedPercent, resetsAt }],
+    });
+    // Codex reports the length in its response headers, but no reset.
+    fake.provider.quotaFromHeaders = headers =>
+      reading(Number(headers['x-used']), null);
+    const start = Date.now();
+    const firstReset = new Date(start + SHORT * 1000);
+    fake.quota.set('a', reading(85, firstReset));
+    await accounts.check();
+    expect(alerts()).toBe(1);
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // The second period begins with a run's response.
+      vi.setSystemTime(firstReset.getTime() + 60_000);
+      const lease = await poolOf(accounts).acquire(request());
+      lease.onResponse?.({ status: 200, headers: { 'x-used': '85' } });
+      await lease.release({});
+      expect(alerts()).toBe(2);
+
+      // The third is read by a check.
+      vi.setSystemTime(firstReset.getTime() + (SHORT + 60) * 1000);
+      fake.quota.set(
+        'a',
+        reading(85, new Date(firstReset.getTime() + 2 * SHORT * 1000)),
+      );
+      await accounts.check();
+      expect(alerts()).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('learns the reset of a period that began without one', async () => {
+    const { accounts, add, events, fake } = setup({
+      quotaAlerts: { thresholds: [80] },
+    });
+    await add('a');
+    const alerts = () =>
+      events.filter(event => event.type === 'account.quota_threshold').length;
+    const lease = await poolOf(accounts).acquire(request());
+    lease.onResponse?.({ status: 200, headers: { 'x-used': '85' } });
+    await lease.release({});
+    expect(alerts()).toBe(1);
+
+    const resetsAt = new Date(Date.now() + HOUR);
+    fake.quota.set('a', { usedPercent: 86, resetsAt });
+    await accounts.check();
+    expect(alerts()).toBe(1);
+
+    vi.useFakeTimers({ now: resetsAt.getTime() + 60_000, toFake: ['Date'] });
+    try {
+      fake.quota.set('a', {
+        usedPercent: 85,
+        resetsAt: new Date(Date.now() + HOUR),
+      });
+      await accounts.check();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(alerts()).toBe(2);
+  });
+
+  it('keeps the alert of a window that a reading leaves out', async () => {
+    const { accounts, add, events, fake } = setup({
+      quotaAlerts: { thresholds: [80, 95] },
+    });
+    await add('a');
+    const sent = () =>
+      events
+        .filter(
+          (event): event is Extract<AccountsEvent, { threshold: number }> =>
+            event.type === 'account.quota_threshold',
+        )
+        .map(({ window, threshold }) => [window.windowSeconds, threshold]);
+    const shortReset = new Date(Date.now() + 2 * HOUR);
+    const weeklyReset = new Date(Date.now() + 5 * 24 * HOUR);
+    const both = (shortUsed: number) =>
+      twoWindows(
+        { usedPercent: shortUsed, resetsAt: shortReset },
+        { usedPercent: 85, resetsAt: weeklyReset },
+      );
+    fake.quota.set('a', both(85));
+    await accounts.check();
+    // A run's response reports the short window only.
+    fake.provider.quotaFromHeaders = headers => ({
+      usedPercent: Number(headers['x-used']),
+      resetsAt: null,
+      windows: [
+        {
+          windowSeconds: SHORT,
+          usedPercent: Number(headers['x-used']),
+          resetsAt: null,
+        },
+      ],
+    });
+    const lease = await poolOf(accounts).acquire(request());
+    lease.onResponse?.({ status: 200, headers: { 'x-used': '96' } });
+    await lease.release({});
+    fake.quota.set('a', both(96));
+    await accounts.check();
+
+    expect(sent()).toEqual([
+      [SHORT, 80],
+      [WEEK, 80],
+      [SHORT, 95],
+    ]);
+  });
+
+  it('tells the periods of a window apart by their start', async () => {
+    const { accounts, add, events, fake } = setup({
+      quotaAlerts: { thresholds: [80] },
+    });
+    await add('a');
+    const alerts = () =>
+      events.filter(event => event.type === 'account.quota_threshold').length;
+    const start = Date.now() - 10_000;
+    const reading = (startsAt: Date): QuotaReading => ({
+      usedPercent: 85,
+      startsAt,
+      resetsAt: null,
+      windows: [
+        { windowSeconds: 60, usedPercent: 85, startsAt, resetsAt: null },
+      ],
+    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      fake.quota.set('a', reading(new Date(start)));
+      await accounts.check();
+      vi.setSystemTime(Date.now() + 30_000);
+      await accounts.check();
+      expect(alerts()).toBe(1);
+
+      vi.setSystemTime(Date.now() + 30_000);
+      fake.quota.set('a', reading(new Date(start + 60_000)));
+      await accounts.check();
+      expect(alerts()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tells the periods of a short window apart', async () => {
+    const { accounts, add, events, fake } = setup({
+      quotaAlerts: { thresholds: [80] },
+    });
+    await add('a');
+    for (const period of [1, 2]) {
+      const resetsAt = new Date(Date.now() + period * 60_000);
+      fake.quota.set('a', {
+        usedPercent: 85,
+        resetsAt,
+        windows: [{ windowSeconds: 60, usedPercent: 85, resetsAt }],
+      });
+      await accounts.check();
+    }
+    expect(
+      events.filter(event => event.type === 'account.quota_threshold'),
+    ).toHaveLength(2);
+  });
+
+  it('keeps the alert of a window that was sent when another one fails', async () => {
+    const sent: number[] = [];
+    let isWeeklyDown = true;
+    const { accounts, add, fake } = setup({
+      quotaAlerts: { thresholds: [80] },
+      onEvent: event => {
+        if (event.type !== 'account.quota_threshold') return;
+        if (isWeeklyDown && event.window.windowSeconds === WEEK) {
+          throw new Error('mail server down');
+        }
+        sent.push(event.window.windowSeconds ?? 0);
+      },
+    });
+    await add('a');
+    fake.quota.set(
+      'a',
+      twoWindows(
+        { usedPercent: 85, resetsAt: new Date(Date.now() + 2 * HOUR) },
+        { usedPercent: 85, resetsAt: new Date(Date.now() + 5 * 24 * HOUR) },
+      ),
+    );
+    const { failures } = await accounts.check();
+    expect(failures).toHaveLength(1);
+    isWeeklyDown = false;
+    await accounts.check();
+    await accounts.check();
+    expect(sent).toEqual([SHORT, WEEK]);
+  });
+
+  it('sends a threshold again when the listener failed', async () => {
+    const seen: string[] = [];
+    let isDown = false;
+    const { accounts, add, fake } = setup({
+      quotaAlerts: { thresholds: [50] },
+      onEvent: event => {
+        if (isDown) throw new Error('mail server down');
+        seen.push(event.type);
+      },
+    });
+    await add('a');
+    fake.quota.set('a', { usedPercent: 60, resetsAt: null });
+
+    isDown = true;
+    const { failures } = await accounts.check();
+    expect(failures).toHaveLength(1);
+    isDown = false;
+    await accounts.check();
+    await accounts.check();
+    expect(seen).toEqual(['account.added', 'account.quota_threshold']);
+  });
+
+  it.each([[0], [101], ['80'], [Number.NaN]])(
+    'rejects the threshold %j',
+    threshold => {
+      const { pool } = createDatabase();
+      expect(() =>
+        createAccounts({
+          pool,
+          encryptionKey: 'secret',
+          quotaAlerts: { thresholds: [threshold as number] },
+        }),
+      ).toThrow('"quotaAlerts.thresholds"');
+    },
+  );
 });
 
 describe('credentials', () => {
@@ -849,6 +1253,240 @@ describe('credentials', () => {
       'account.enabled',
       'pool.recovered',
     ]);
+  });
+});
+
+describe('admin', () => {
+  it('renames an account', async () => {
+    const { accounts, actor, add, events } = setup();
+    const { id } = await add('a');
+    await expect(
+      accounts.rename(id, { actor, name: 'prod-1' }),
+    ).resolves.toMatchObject({ name: 'prod-1' });
+    await accounts.rename(id, { actor, name: 'prod-1' });
+    expect(events.slice(1)).toEqual([
+      {
+        type: 'account.renamed',
+        account: expect.objectContaining({ name: 'prod-1' }) as unknown,
+        actor,
+        previousName: 'a',
+      },
+    ]);
+  });
+
+  it('checks one account on request', async () => {
+    const { accounts, actor, add, eventTypes, fake } = setup();
+    const { id } = await add('a');
+    await add('b');
+    eventTypes();
+    fake.quota.set('a', { usedPercent: 30, resetsAt: null });
+    fake.quota.set('b', { usedPercent: 30, resetsAt: null });
+
+    await expect(accounts.refresh(id, { actor })).resolves.toMatchObject({
+      name: 'a',
+      quota: { usedPercent: 30 },
+      lastCheckedAt: expect.any(String) as string,
+    });
+    expect(eventTypes()).toEqual(['account.refreshed']);
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [{ name: 'a' }, { name: 'b', quota: null }],
+    });
+
+    fake.provider.readQuota = () => Promise.reject(new TypeError('offline'));
+    await expect(accounts.refresh(id, { actor })).rejects.toThrow('offline');
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [
+        { name: 'a', lastCheckFailure: { kind: 'unreachable' } },
+        { name: 'b', lastCheckFailure: null },
+      ],
+    });
+  });
+
+  it('keeps runs off a paused account until it is resumed', async () => {
+    const { accounts, actor, add, events, eventTypes } = setup();
+    const { id } = await add('a');
+    eventTypes();
+    const until = new Date(Date.now() + HOUR);
+
+    await expect(accounts.pause(id, { actor, until })).resolves.toMatchObject({
+      status: 'paused',
+      statusUntil: until.toISOString(),
+      pausedUntil: until.toISOString(),
+    });
+    await expect(poolOf(accounts).acquire(request())).rejects.toThrow(
+      NoAccountAvailableError,
+    );
+    await expect(accounts.list()).resolves.toMatchObject({
+      pool: { usable: 0, total: 1 },
+    });
+    expect(events[0]).toMatchObject({
+      type: 'account.paused',
+      actor,
+      until: until.toISOString(),
+    });
+    expect(eventTypes()).toEqual(['account.paused', 'pool.empty']);
+
+    await expect(accounts.resume(id, { actor })).resolves.toMatchObject({
+      status: 'ready',
+    });
+    await expect(poolOf(accounts).acquire(request())).resolves.toBeDefined();
+    expect(eventTypes()).toEqual(['account.resumed', 'pool.recovered']);
+  });
+
+  it('resume ends the pause that the provider asked for', async () => {
+    const { accounts, actor, add, statuses } = setup();
+    const { id } = await add('a');
+    const lease = await poolOf(accounts).acquire(request());
+    lease.onResponse?.({ status: 429, headers: { 'retry-after': '600' } });
+    await lease.release({});
+    await expect(statuses()).resolves.toEqual({ a: 'paused' });
+
+    await accounts.resume(id, { actor });
+    await expect(statuses()).resolves.toEqual({ a: 'ready' });
+  });
+
+  it('removes an account and its login once its name is confirmed', async () => {
+    const { accounts, actor, add, eventTypes, sql, tables } = setup();
+    const { id } = await add('a');
+    await add('b');
+    eventTypes();
+    const error = await accounts
+      .remove(id, { actor, confirm: 'b' })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(RemoveRefusedError);
+    expect((error as RemoveRefusedError).reason).toBe('wrong_name');
+
+    await expect(
+      accounts.remove(id, { actor, confirm: 'a' }),
+    ).resolves.toMatchObject({ id, name: 'a' });
+    expect(eventTypes()).toEqual(['account.removed']);
+    await expect(accounts.list()).resolves.toMatchObject({
+      accounts: [{ name: 'b' }],
+    });
+    const { rows } = await sql.query(
+      `SELECT key FROM ${tables.credentialsTable} WHERE key LIKE 'account:%'`,
+    );
+    expect(rows).toHaveLength(1);
+    await expect(accounts.remove(id, { actor, confirm: 'a' })).rejects.toThrow(
+      'does not exist',
+    );
+  });
+
+  it('announces an empty pool when the last account is removed, and its recovery', async () => {
+    const { accounts, actor, add, eventTypes } = setup();
+    const { id } = await add('a');
+    eventTypes();
+    await accounts.remove(id, { actor, confirm: 'a' });
+    expect(eventTypes()).toEqual(['account.removed', 'pool.empty']);
+    await expect(poolOf(accounts).acquire(request())).rejects.toThrow(
+      NoAccountAvailableError,
+    );
+    expect(eventTypes()).toEqual([]);
+
+    await add('b');
+    expect(eventTypes()).toEqual(['pool.recovered', 'account.added']);
+  });
+
+  it.each(['account.removed', 'pool.empty'])(
+    'announces the empty pool at the next check when %s failed',
+    async failing => {
+      const seen: string[] = [];
+      let isDown = true;
+      const { accounts, actor, add } = setup({
+        onEvent: ({ type }) => {
+          if (isDown && type === failing) throw new Error('mail server down');
+          seen.push(type);
+        },
+      });
+      const { id } = await add('a');
+      await expect(
+        accounts.remove(id, { actor, confirm: 'a' }),
+      ).rejects.toThrow('mail server down');
+      seen.length = 0;
+      await accounts.check();
+      isDown = false;
+      await accounts.check();
+      await accounts.check();
+      expect(seen).toEqual(['pool.empty']);
+      await add('b');
+      expect(seen).toEqual(['pool.empty', 'pool.recovered', 'account.added']);
+    },
+  );
+
+  it('refuses to remove an account that only a subagent still uses', async () => {
+    const { accounts, actor, add } = setup({
+      subagents: { account: 'inherit' },
+    });
+    const { id } = await add('a');
+    const pool = poolOf(accounts);
+    const parent = await pool.acquire(request());
+    const child = await pool.acquire({
+      ...request(),
+      runId: 'child',
+      parentRunId: 'run',
+    });
+    await parent.release({});
+    const remove = () => accounts.remove(id, { actor, confirm: 'a' });
+    await expect(remove()).rejects.toBeInstanceOf(RemoveRefusedError);
+    await child.release({});
+    await expect(remove()).resolves.toMatchObject({ name: 'a' });
+  });
+
+  it('refuses to remove an account that a run of another process uses', async () => {
+    const { accounts, actor, add, another } = setup();
+    const { id } = await add('a');
+    const lease = await poolOf(another()).acquire(request());
+    const error = await accounts
+      .remove(id, { actor, confirm: 'a' })
+      .catch((e: unknown) => e);
+    expect((error as RemoveRefusedError).reason).toBe('in_use');
+
+    await lease.release({});
+    await expect(
+      accounts.remove(id, { actor, confirm: 'a' }),
+    ).resolves.toMatchObject({ name: 'a' });
+  });
+
+  it('refuses to remove an account that runs use, unless it is disabled', async () => {
+    const { accounts, actor, add, eventTypes, fake, sql, tables } = setup();
+    const { id } = await add('a');
+    const lease = await poolOf(accounts).acquire(request());
+    const error = await accounts
+      .remove(id, { actor, confirm: 'a' })
+      .catch((e: unknown) => e);
+    expect((error as RemoveRefusedError).reason).toBe('in_use');
+
+    await accounts.disable(id, { actor, reason: 'leaving' });
+    await accounts.remove(id, { actor, confirm: 'a' });
+    expect(eventTypes()).toEqual([
+      'account.added',
+      'account.disabled',
+      'pool.empty',
+      'account.removed',
+    ]);
+
+    // The run can neither read the login nor write it back.
+    await expect(
+      lease.store.withLock(lease.key, () =>
+        Promise.resolve({
+          result: undefined,
+          next: { fake: fake.issue('a') },
+        }),
+      ),
+    ).rejects.toThrow('No login is stored');
+    await expect(
+      lease.release({ error: new Error('refused') }),
+    ).resolves.toEqual({ retry: true });
+    lease.onResponse?.({ status: 200, headers: { 'x-used': '50' } });
+    await lease.release({ error: new Error('usage limit') });
+    const { rows } = await sql.query(
+      `SELECT key FROM ${tables.credentialsTable} WHERE key LIKE 'account:%'`,
+    );
+    expect(rows).toEqual([]);
+    await expect(accounts.list()).resolves.toMatchObject({ accounts: [] });
+    await expect(poolOf(accounts).acquire(request())).rejects.toThrow(
+      NoAccountAvailableError,
+    );
   });
 });
 
@@ -1232,6 +1870,39 @@ describe('quota windows', () => {
 });
 
 describe('schema upgrade', () => {
+  it('lends accounts before accountsSql() added the count of runs', async () => {
+    const { accounts, actor, add, sql, tables } = setup({
+      ensureSchema: false,
+    });
+    await sql.exec(accountsSql(tables));
+    await sql.exec(`ALTER TABLE "${tables.table}" DROP COLUMN leases`);
+    const { id } = await add('a');
+    const lease = await poolOf(accounts).acquire(request());
+    expect(lease.key).toBe(`account:${id}`);
+    await lease.release({});
+    // Runs that this version did not count cannot be removed from under.
+    await expect(accounts.remove(id, { actor, confirm: 'a' })).rejects.toThrow(
+      'leases',
+    );
+  });
+
+  it('keeps the count of runs when one began before accountsSql() ran', async () => {
+    const { accounts, actor, add, sql, tables } = setup({
+      ensureSchema: false,
+    });
+    await sql.exec(accountsSql(tables));
+    await sql.exec(`ALTER TABLE "${tables.table}" DROP COLUMN leases`);
+    const { id } = await add('a');
+    const uncounted = await poolOf(accounts).acquire(request());
+    await sql.exec(accountsSql(tables));
+    const counted = await poolOf(accounts).acquire(request());
+    await uncounted.release({});
+    const remove = () => accounts.remove(id, { actor, confirm: 'a' });
+    await expect(remove()).rejects.toBeInstanceOf(RemoveRefusedError);
+    await counted.release({});
+    await expect(remove()).resolves.toMatchObject({ name: 'a' });
+  });
+
   it('adds the columns of this version to the table of 0.1.0', async () => {
     const { accounts, add, fake, sql, tables } = setup();
     await sql.exec(accountsSql010(tables.table));

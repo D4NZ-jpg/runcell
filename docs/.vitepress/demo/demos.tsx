@@ -1,4 +1,4 @@
-import type { AccountStatus } from '@runcell/accounts/react';
+import type { Account, AccountStatus } from '@runcell/accounts/react';
 import { useMemo, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AccountsPanel } from '../../../packages/accounts/components/AccountsPanel';
@@ -6,7 +6,10 @@ import { AccountStatusBadge } from '../../../packages/accounts/components/Accoun
 import { AccountsTile } from '../../../packages/accounts/components/AccountsTile';
 import { ConnectAccountDialog } from '../../../packages/accounts/components/ConnectAccountDialog';
 import { DisableAccountDialog } from '../../../packages/accounts/components/DisableAccountDialog';
+import { PauseAccountDialog } from '../../../packages/accounts/components/PauseAccountDialog';
 import { QuotaMeter } from '../../../packages/accounts/components/QuotaMeter';
+import { RemoveAccountDialog } from '../../../packages/accounts/components/RemoveAccountDialog';
+import { RenameAccountDialog } from '../../../packages/accounts/components/RenameAccountDialog';
 import componentStyles from '../../../packages/accounts/components/accounts.css?inline';
 import demoStyles from './demos.css?inline';
 import {
@@ -204,7 +207,14 @@ function ConnectDemo() {
   );
 }
 
-function DisableDemo() {
+/** A button that opens one of the dialogs on the first sample account. */
+function DialogDemo({
+  label,
+  dialog,
+}: {
+  label: string;
+  dialog: (account: Account, close: () => void) => ReactNode;
+}) {
   const [isOpen, setIsOpen] = useState(false);
   const [account] = sampleAccounts();
   return (
@@ -216,20 +226,19 @@ function DisableDemo() {
           setIsOpen(true);
         }}
       >
-        Disable account
+        {label}
       </button>
-      {isOpen && account && (
-        <DisableAccountDialog
-          account={account}
-          onDisable={() => new Promise(resolve => setTimeout(resolve, 500))}
-          onClose={() => {
-            setIsOpen(false);
-          }}
-        />
-      )}
+      {isOpen &&
+        account &&
+        dialog(account, () => {
+          setIsOpen(false);
+        })}
     </div>
   );
 }
+
+/** What the demo dialogs do instead of a request. */
+const later = () => new Promise<void>(resolve => setTimeout(resolve, 500));
 
 const STATUSES: AccountStatus[] = [
   'ready',
@@ -267,7 +276,58 @@ const DEMOS = {
   connect: ConnectDemo,
   disable: () => (
     <Demo>
-      <DisableDemo />
+      <DialogDemo
+        label="Disable account"
+        dialog={(account, close) => (
+          <DisableAccountDialog
+            account={account}
+            onDisable={later}
+            onClose={close}
+          />
+        )}
+      />
+    </Demo>
+  ),
+  rename: () => (
+    <Demo>
+      <DialogDemo
+        label="Rename account"
+        dialog={(account, close) => (
+          <RenameAccountDialog
+            account={account}
+            onRename={later}
+            onClose={close}
+          />
+        )}
+      />
+    </Demo>
+  ),
+  pause: () => (
+    <Demo>
+      <DialogDemo
+        label="Pause account"
+        dialog={(account, close) => (
+          <PauseAccountDialog
+            account={account}
+            onPause={later}
+            onClose={close}
+          />
+        )}
+      />
+    </Demo>
+  ),
+  remove: () => (
+    <Demo>
+      <DialogDemo
+        label="Remove account"
+        dialog={(account, close) => (
+          <RemoveAccountDialog
+            account={account}
+            onRemove={later}
+            onClose={close}
+          />
+        )}
+      />
     </Demo>
   ),
   status: () => (
