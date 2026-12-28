@@ -97,33 +97,19 @@ const MAX_PARKED_PI_SESSIONS = 8;
  */
 const FILE_CHANGE_TOOL_NAME = 'fileChange';
 
-/*
- * Concurrent runs sharing a caller-owned sandbox share a pinned session id, so
- * the id alone cannot address a parked session. The per-session journal file
- * name disambiguates; a pre-first-turn park has no journal yet and keys on the
- * id alone, matching the empty resume descriptor it hands back.
- */
 /**
- * Normalized snapshot of Pi's cumulative session counters. `cost` is the
+ * Normalized snapshot of Pi's cumulative session counters. `costUsd` is the
  * as-if-API dollar amount Pi derives from its models.dev-based catalog; it is
  * `0` for models the catalog does not price.
  */
-interface StatsSnapshot {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  cost: number;
-}
-
-function snapshotStats(session: AgentSession): StatsSnapshot {
+function snapshotStats(session: AgentSession): PiSessionUsageTotals {
   const stats = session.getSessionStats();
   return {
-    input: stats.tokens.input,
-    output: stats.tokens.output,
-    cacheRead: stats.tokens.cacheRead,
-    cacheWrite: stats.tokens.cacheWrite,
-    cost: stats.cost ?? 0,
+    inputTokens: stats.tokens.input,
+    outputTokens: stats.tokens.output,
+    cacheReadTokens: stats.tokens.cacheRead,
+    cacheWriteTokens: stats.tokens.cacheWrite,
+    costUsd: stats.cost ?? 0,
   };
 }
 
@@ -190,16 +176,20 @@ export function getPiSessionUsageTotals(
 
 function accumulateSessionUsageTotals(
   totals: PiSessionUsageTotals,
-  start: StatsSnapshot,
-  end: StatsSnapshot,
+  start: PiSessionUsageTotals,
+  end: PiSessionUsageTotals,
 ): void {
-  totals.inputTokens += Math.max(0, end.input - start.input);
-  totals.outputTokens += Math.max(0, end.output - start.output);
-  totals.cacheReadTokens += Math.max(0, end.cacheRead - start.cacheRead);
-  totals.cacheWriteTokens += Math.max(0, end.cacheWrite - start.cacheWrite);
-  totals.costUsd += Math.max(0, end.cost - start.cost);
+  for (const key of Object.keys(totals) as (keyof PiSessionUsageTotals)[]) {
+    totals[key] += Math.max(0, end[key] - start[key]);
+  }
 }
 
+/*
+ * Concurrent runs sharing a caller-owned sandbox share a pinned session id, so
+ * the id alone cannot address a parked session. The per-session journal file
+ * name disambiguates; a pre-first-turn park has no journal yet and keys on the
+ * id alone, matching the empty resume descriptor it hands back.
+ */
 function parkKey(
   sessionId: string,
   sessionFileName: string | undefined,
@@ -218,15 +208,15 @@ function parkPiSession(key: string, session: PiHarnessSession): void {
   }
 }
 
+export const PI_SILENT_TURN_ABORT_REASON = Symbol.for(
+  'runcell.pi.silent-turn-abort',
+);
+
 /**
  * An explicitly supplied Pi extension failed to load. Fatal by design: a
  * partially loaded extension set (e.g. an auth or provider extension) must
  * fail the session before any model request is attempted.
  */
-export const PI_SILENT_TURN_ABORT_REASON = Symbol.for(
-  'runcell.pi.silent-turn-abort',
-);
-
 export class PiExtensionError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
@@ -431,11 +421,6 @@ const DUPLICATE_TOOL_CALL_RESULT: HostToolResult = {
 
 interface PendingToolResult {
   resolve: (value: HostToolResult) => void;
-}
-
-interface ActivePiTurn {
-  readonly token: object;
-  readonly done: Promise<void>;
 }
 
 /**
@@ -919,7 +904,7 @@ export async function createPiSession(
   // Emit channel set at the start of every doPromptTurn and cleared on end.
   let currentEmit: ((part: HarnessV1StreamPart) => void) | undefined;
   let translatorState: PiTranslatorState | undefined;
-  let activeTurn: ActivePiTurn | undefined;
+  let activeTurn: Promise<void> | undefined;
   /*
    * Compaction parts produced while no turn is active. Pi's `compact()` aborts
    * the current turn before it summarizes, so a manually triggered compaction
@@ -1368,9 +1353,10 @@ export async function createPiSession(
         // V4 usage semantics: `total` covers every prompt token (cached or
         // not); `noCache` is the share billed at the full input rate. Pi's
         // `tokens.input` excludes cache buckets, so it maps to `noCache`.
-        const noCache = endStats.input - startStats.input;
-        const cacheRead = endStats.cacheRead - startStats.cacheRead;
-        const cacheWrite = endStats.cacheWrite - startStats.cacheWrite;
+        const noCache = endStats.inputTokens - startStats.inputTokens;
+        const cacheRead = endStats.cacheReadTokens - startStats.cacheReadTokens;
+        const cacheWrite =
+          endStats.cacheWriteTokens - startStats.cacheWriteTokens;
         const usage = {
           inputTokens: {
             total: noCache + cacheRead + cacheWrite,
@@ -1379,7 +1365,7 @@ export async function createPiSession(
             cacheWrite,
           },
           outputTokens: {
-            total: endStats.output - startStats.output,
+            total: endStats.outputTokens - startStats.outputTokens,
             text: undefined,
             reasoning: undefined,
           },
@@ -1388,7 +1374,7 @@ export async function createPiSession(
         // (including tiered pricing), so the turn's cost is the stats delta.
         // `LanguageModelV4Usage` has no cost slot; ride `harnessMetadata`.
         const harnessMetadata = {
-          pi: { costUsd: endStats.cost - startStats.cost },
+          pi: { costUsd: endStats.costUsd - startStats.costUsd },
         };
         // `finish-step` populates the step's finishReason + usage (the
         // agent's result builder reads this); `finish` marks the turn end
@@ -1410,50 +1396,24 @@ export async function createPiSession(
       try {
         await session.prompt(turnOpts.text);
 
-        if (terminalError) {
-          /*
-           * A `doSuspendTurn` aborts the in-flight turn on purpose. Pi surfaces
-           * that abort as a *resolved* prompt with a recorded terminal error
-           * ("This operation was aborted") rather than a thrown exception, so the
-           * `catch` guard below never sees it. Swallow it here too — but only if
-           * it's actually the abort: the stream then closes cleanly (no spurious
-           * `error` chunk) and the next slice rerun-continues from the journal.
-           * Any other terminal error mid-suspend is unanticipated and must
-           * surface.
-           */
-          if (
-            (suspending ||
-              turnOpts.abortSignal?.reason === PI_SILENT_TURN_ABORT_REASON) &&
-            isAbortError(terminalError)
-          ) {
-            // The structured-result abort ends the run here — flush the
-            // turn's usage before settling so it isn't lost. A suspend
-            // rerun-continues the same turn later, so it must not emit
-            // finish parts mid-flight.
-            if (!suspending) {
-              emitTurnFinish();
-            }
-            return;
-          }
-          currentEmit?.({ type: 'error', error: new Error(terminalError) });
-          return;
-        }
+        // Pi can surface an abort or a provider error as a resolved prompt
+        // with a recorded terminal error.
+        if (terminalError) throw new Error(terminalError);
 
         emitTurnFinish();
       } catch (err) {
         // A `doSuspendTurn` aborts the in-flight turn on purpose — settle silently
         // so the stream closes cleanly without a spurious `error` chunk; the
-        // next slice rerun-continues from the persisted journal.
-        // Same rule as the resolved-with-terminalError path: only swallow the
-        // abort our own suspend caused; surface anything unanticipated.
+        // next slice rerun-continues from the persisted journal. Only swallow
+        // the abort we caused; surface anything unanticipated.
         if (
           (suspending ||
             turnOpts.abortSignal?.reason === PI_SILENT_TURN_ABORT_REASON) &&
           isAbortError(err)
         ) {
-          // Same as the resolved-with-terminalError path: the
-          // structured-result abort still reports the turn's usage; a
-          // suspend does not.
+          // The structured-result abort ends the run here, so it still reports
+          // the turn's usage. A suspend rerun-continues the same turn later, so
+          // it must not emit finish parts mid-flight.
           if (!suspending) {
             emitTurnFinish();
           }
@@ -1474,18 +1434,14 @@ export async function createPiSession(
       }
     })();
 
-    const activeTurnToken = {};
-    const done = turnPromise.finally(() => {
-      if (activeTurn?.token === activeTurnToken) {
+    const done: Promise<void> = turnPromise.finally(() => {
+      if (activeTurn === done) {
         activeTurn = undefined;
       }
       currentEmit = undefined;
       earlyToolResults.clear();
     });
-    activeTurn = {
-      token: activeTurnToken,
-      done,
-    };
+    activeTurn = done;
 
     return createPromptControl({
       done,
@@ -1587,7 +1543,7 @@ export async function createPiSession(
       if (activeTurn != null) {
         currentEmit = continueOpts.emit;
         return createPromptControl({
-          done: activeTurn.done,
+          done: activeTurn,
           abortSignal: continueOpts.abortSignal,
         });
       }
@@ -1637,17 +1593,10 @@ export async function createPiSession(
     doDetach: async (): Promise<HarnessV1ResumeSessionState> => {
       if (activeTurn != null || pendingToolResults.size > 0) {
         parkPiSession(parkKey(input.sessionId, sessionFileName), sessionImpl);
-        if (sessionFileName) {
-          try {
-            await persistSessionFile();
-          } catch {
-            /*
-             * The parked in-process session is the authoritative continuation
-             * path while the live turn is waiting on host input. Persistence is
-             * only a fallback for later non-live resumes.
-             */
-          }
-        }
+        // The parked in-process session is the authoritative continuation path
+        // while the live turn is waiting on host input. Persistence is only a
+        // fallback for later non-live resumes.
+        if (sessionFileName) await persistSessionFile().catch(() => {});
         return {
           type: 'resume-session',
           harnessId: HARNESS_ID,
@@ -1664,17 +1613,10 @@ export async function createPiSession(
       }
       if (activeTurn != null && pendingToolResults.size > 0) {
         parkPiSession(parkKey(input.sessionId, sessionFileName), sessionImpl);
-        if (sessionFileName) {
-          try {
-            await persistSessionFile();
-          } catch {
-            /*
-             * While waiting on host input, the live parked session is the
-             * authoritative same-process continuation path. The sandbox copy
-             * remains a best-effort fallback for a later cold resume.
-             */
-          }
-        }
+        // While waiting on host input, the live parked session is the
+        // authoritative same-process continuation path. The sandbox copy
+        // remains a best-effort fallback for a later cold resume.
+        if (sessionFileName) await persistSessionFile().catch(() => {});
         return {
           type: 'continue-turn',
           harnessId: HARNESS_ID,
@@ -1695,15 +1637,10 @@ export async function createPiSession(
       suspending = true;
       await Promise.resolve(piSession?.abort()).catch(() => {});
 
-      if (sessionFileName) {
-        try {
-          await persistSessionFile();
-        } catch {
-          // Best-effort: a missing/failed copy leaves the previously persisted
-          // journal in place, so the next slice resumes from a slightly older
-          // (still valid) state.
-        }
-      }
+      // Best-effort: a missing/failed copy leaves the previously persisted
+      // journal in place, so the next slice resumes from a slightly older
+      // (still valid) state.
+      if (sessionFileName) await persistSessionFile().catch(() => {});
 
       stopped = true;
       parkedPiSessions.delete(parkKey(input.sessionId, sessionFileName));
@@ -1723,10 +1660,10 @@ export async function createPiSession(
 }
 
 /**
- * Whether a terminal error (string from Pi's event stream, or a thrown error)
- * is an abort — the expected result of `doSuspendTurn` aborting the in-flight
- * turn. Only these are safe to swallow while `suspending`; any other error is
- * unanticipated and must surface as an `error` chunk.
+ * Whether a turn's error is an abort — the expected result of
+ * `doSuspendTurn` aborting the in-flight turn. Only these are safe to swallow
+ * while `suspending`; any other error is unanticipated and must surface as an
+ * `error` chunk.
  */
 function isAbortError(value: unknown): boolean {
   if (value == null) return false;
