@@ -9,6 +9,7 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createAgent } from './create-agent.js';
 import { TurnError } from './errors.js';
+import { createSandbox } from './sandbox-handle.js';
 import {
   createVirtualSandboxProvider,
   type SandboxProvider,
@@ -348,14 +349,68 @@ describe('runtime through the real harness agent', { timeout: 30_000 }, () => {
     expect(result.text).toBe('reply-2');
     expect(requests[2]).toEqual(['first', 'third']);
   });
+
+  it.each(['its own', "the caller's"])(
+    'keeps the conversation when the abort lands while files are seeded into %s sandbox',
+    async owner => {
+      const requests: string[][] = [];
+      const controller = new AbortController();
+      const stop = new Error('caller stop');
+      const seeded: string[] = [];
+      const provider = interceptingSandboxProvider(
+        () => undefined,
+        path => {
+          seeded.push(path);
+          if (seeded.length === 2) controller.abort(stop);
+        },
+      );
+      const option = { type: 'custom', provider } as const;
+      const sandbox =
+        owner === 'its own' ? option : await createSandbox(option);
+      const agent = createAgent({
+        model: 'fake/model',
+        pi: {
+          extensions: [
+            fakeProvider(index => ({ text: `reply-${index}` }), requests),
+          ],
+        },
+      });
+      const thread = createThread();
+
+      await agent.run({ prompt: 'first', thread, sandbox });
+      const before = thread.toJSON();
+      const failure = await agent
+        .run({
+          prompt: 'second',
+          thread,
+          sandbox,
+          signal: controller.signal,
+          files: ['a', 'b', 'c'].map(name => ({
+            path: `${name}.txt`,
+            text: name,
+          })),
+        })
+        .catch((e: unknown) => e);
+      // A resumed session is set up before the turn, so nothing wraps this.
+      expect(failure).toBe(stop);
+      expect(seeded).toHaveLength(2);
+      expect(thread.toJSON()).toEqual(before);
+
+      const result = await agent.run({ prompt: 'third', thread, sandbox });
+
+      expect(result.text).toBe('reply-1');
+      expect(requests).toEqual([['first'], ['first', 'third']]);
+    },
+  );
 });
 
 /**
  * A virtual sandbox whose sessions let `onRead` observe every binary file
- * read made through the harness.
+ * read made through the harness, and `onTextWrite` every text file write.
  */
 function interceptingSandboxProvider(
   onRead: (path: string, input: { abortSignal?: AbortSignal }) => void,
+  onTextWrite: (path: string) => void = () => undefined,
 ): SandboxProvider {
   const inner = createVirtualSandboxProvider();
   return {
@@ -379,6 +434,12 @@ function interceptingSandboxProvider(
                 target,
                 input,
               );
+            };
+          }
+          if (prop === 'writeTextFile') {
+            return (input: Parameters<typeof target.writeTextFile>[0]) => {
+              onTextWrite(input.path);
+              return target.writeTextFile(input);
             };
           }
           return typeof value === 'function'

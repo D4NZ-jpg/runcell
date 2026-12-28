@@ -720,8 +720,10 @@ async function runAttemptWithHarness({
       : '',
     tools,
     sandboxConfig: {
-      onSession: async ({ session, sessionWorkDir, abortSignal }) => {
+      onSession: async ({ session, sessionWorkDir }) => {
         sandboxContext = { session, workDir: sessionWorkDir };
+        // The harness defers this setup and then calls it without a signal.
+        const abortSignal = runOptions.signal;
         // Re-materialize the journal before Pi starts so a fresh sandbox resumes.
         if (continuation) {
           await writeJournal({
@@ -1672,6 +1674,12 @@ function formatPathSegment(
   return String(segment);
 }
 
+/**
+ * Directories per `mkdir -p` command when seeding files. Bounds the command
+ * length so deep trees with long names stay well under shell argument limits.
+ */
+const SEED_MKDIR_BATCH_SIZE = 200;
+
 async function seedFiles({
   session,
   workDir,
@@ -1683,13 +1691,30 @@ async function seedFiles({
   files: NormalizedFile[];
   abortSignal?: AbortSignal;
 }): Promise<void> {
-  for (const file of files) {
-    const filePath = path.posix.join(workDir, file.path);
+  // Every `session.run` is a shell spawn (host) or an HTTP round trip
+  // (remote), so create all parent directories in a few commands up front
+  // instead of one per file. Directories are created explicitly because not
+  // every sandbox backend creates parents on write.
+  const parentDirs = [
+    ...new Set(
+      files.map(file =>
+        path.posix.dirname(path.posix.join(workDir, file.path)),
+      ),
+    ),
+  ];
+  for (let i = 0; i < parentDirs.length; i += SEED_MKDIR_BATCH_SIZE) {
+    // Checked here too, because not every session honours the signal.
+    abortSignal?.throwIfAborted();
+    const batch = parentDirs.slice(i, i + SEED_MKDIR_BATCH_SIZE);
     await session.run({
-      command: `mkdir -p ${shellQuote(path.posix.dirname(filePath))}`,
+      command: `mkdir -p ${batch.map(shellQuote).join(' ')}`,
       ...(abortSignal ? { abortSignal } : {}),
     });
+  }
 
+  for (const file of files) {
+    abortSignal?.throwIfAborted();
+    const filePath = path.posix.join(workDir, file.path);
     if (file.kind === 'text') {
       await session.writeTextFile({
         path: filePath,

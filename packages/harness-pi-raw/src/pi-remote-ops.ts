@@ -66,6 +66,32 @@ interface RunShellResult {
   stderr: string;
 }
 
+/**
+ * Check whether a file exists, without downloading it when `stat` works.
+ *
+ * Custom sandbox providers may predate `stat`. Testing for the method is not
+ * enough: `@ai-sdk/harness` hands us a wrapper that always has `stat` and
+ * only fails once it calls the provider's session. So any `stat` failure
+ * falls back to reading the file, which every session supports.
+ */
+async function fileExists(
+  sandbox: Experimental_SandboxSession,
+  remotePath: string,
+): Promise<boolean> {
+  let found: Awaited<ReturnType<Experimental_SandboxSession['stat']>>;
+  try {
+    found = await sandbox.stat({ path: remotePath });
+  } catch {
+    return (await sandbox.readBinaryFile({ path: remotePath })) != null;
+  }
+  // Reading a directory fails, so `stat` must not let a write go ahead that
+  // could replace it on some backends.
+  if (found?.type === 'directory') {
+    throw new Error(`Path is a directory: ${remotePath}`);
+  }
+  return found != null;
+}
+
 export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
   const runShell = async (
     command: string,
@@ -111,11 +137,11 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     content: string,
   ): Promise<void> => {
     const remotePath = options.paths.toSandboxPath(inputPath);
-    const previous = await options.sandbox.readBinaryFile({ path: remotePath });
+    const existed = await fileExists(options.sandbox, remotePath);
     await runShell(`mkdir -p ${shellQuote(path.posix.dirname(remotePath))}`);
     await options.sandbox.writeTextFile({ path: remotePath, content });
     options.onFileChange?.(
-      previous ? 'modify' : 'create',
+      existed ? 'modify' : 'create',
       options.paths.toRelativePath(remotePath),
       Buffer.from(content, 'utf8'),
     );
