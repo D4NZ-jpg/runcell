@@ -8,6 +8,7 @@ type RunCalls = Array<{
   workingDirectory?: string;
 }>;
 type ReadCalls = string[];
+type StatCalls = string[];
 type WriteCalls = Array<{ path: string; content: string }>;
 
 function makeMockSandbox(behaviors: {
@@ -18,15 +19,18 @@ function makeMockSandbox(behaviors: {
   };
   readBinary?: (path: string) => Uint8Array | null;
   entries?: Array<{ name: string; type: 'file' | 'directory' }>;
+  /** By default only the workspace directory exists. */
   stat?: 'file' | 'directory' | null;
 }): {
   sandbox: Experimental_SandboxSession;
   runCalls: RunCalls;
   readCalls: ReadCalls;
+  statCalls: StatCalls;
   writeCalls: WriteCalls;
 } {
   const runCalls: RunCalls = [];
   const readCalls: ReadCalls = [];
+  const statCalls: StatCalls = [];
   const writeCalls: WriteCalls = [];
 
   const sandbox: Experimental_SandboxSession = {
@@ -52,14 +56,12 @@ function makeMockSandbox(behaviors: {
       readCalls.push(path);
       return behaviors.readBinary?.(path) ?? null;
     }),
-    stat: vi.fn(async () =>
-      behaviors.stat === null
-        ? null
-        : {
-            type: behaviors.stat ?? 'directory',
-            size: 0,
-          },
-    ),
+    stat: vi.fn(async ({ path }: { path: string }) => {
+      statCalls.push(path);
+      const existing = path === sandboxWorkDir ? 'directory' : null;
+      const type = behaviors.stat === undefined ? existing : behaviors.stat;
+      return type && { type, size: 0 };
+    }),
     listDirectory: vi.fn(async () => behaviors.entries ?? []),
     readFile: vi.fn(),
     readTextFile: vi.fn(),
@@ -73,7 +75,7 @@ function makeMockSandbox(behaviors: {
     spawn: vi.fn(),
   } as unknown as Experimental_SandboxSession;
 
-  return { sandbox, runCalls, readCalls, writeCalls };
+  return { sandbox, runCalls, readCalls, statCalls, writeCalls };
 }
 
 const hostWorkDir = '/tmp/pi-test-host';
@@ -123,7 +125,7 @@ describe('createPiRemoteOps.readBuffer', () => {
 
 describe('createPiRemoteOps.writeFile', () => {
   it('mkdir -p the parent and writes via writeTextFile', async () => {
-    const env = makeOps({ readBinary: () => null });
+    const env = makeOps({});
     await env.ops.writeFile('src/new.ts', 'export {};');
     expect(env.runCalls[0]?.command).toContain('mkdir -p');
     expect(env.runCalls[0]?.command).toContain(`'${sandboxWorkDir}/src'`);
@@ -132,9 +134,56 @@ describe('createPiRemoteOps.writeFile', () => {
     ]);
   });
 
-  it('fires onFileChange with create when previous is empty', async () => {
+  it('probes existence with stat instead of reading the previous content', async () => {
+    const env = makeOps({ stat: 'file' });
+    await env.ops.writeFile('big.bin', 'x');
+    expect(env.statCalls).toEqual([`${sandboxWorkDir}/big.bin`]);
+    expect(env.readCalls).toEqual([]);
+  });
+
+  it('rejects a directory before it runs or writes anything', async () => {
+    const env = makeOps({ stat: 'directory' });
+    await expect(env.ops.writeFile('src', 'x')).rejects.toThrow(
+      /Path is a directory/,
+    );
+    expect(env.runCalls).toEqual([]);
+    expect(env.writeCalls).toEqual([]);
+  });
+
+  describe.each([
+    ['is missing', undefined],
+    [
+      // The wrapper `@ai-sdk/harness` puts around a session without `stat`.
+      'is a wrapper around a missing method',
+      () => Promise.reject(new TypeError('stat is not a function')),
+    ],
+  ])('when stat %s', (_name, stat) => {
+    it.each([
+      ['create', null],
+      ['modify', new Uint8Array()],
+    ])('reads the file to detect %s', async (event, previous) => {
+      const onFileChange = vi.fn();
+      const { sandbox, readCalls } = makeMockSandbox({
+        readBinary: () => previous,
+      });
+      const ops = createPiRemoteOps({
+        sandbox: { ...sandbox, stat } as Experimental_SandboxSession,
+        paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
+        onFileChange,
+      });
+      await ops.writeFile('a.txt', 'x');
+      expect(readCalls).toEqual([`${sandboxWorkDir}/a.txt`]);
+      expect(onFileChange).toHaveBeenCalledWith(
+        event,
+        'a.txt',
+        expect.anything(),
+      );
+    });
+  });
+
+  it('fires onFileChange with create when the file does not exist', async () => {
     const onFileChange = vi.fn();
-    const sandboxEnv = makeMockSandbox({ readBinary: () => null });
+    const sandboxEnv = makeMockSandbox({ stat: null });
     const ops = createPiRemoteOps({
       sandbox: sandboxEnv.sandbox,
       paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
@@ -148,11 +197,9 @@ describe('createPiRemoteOps.writeFile', () => {
     );
   });
 
-  it('fires onFileChange with modify when previous exists', async () => {
+  it('fires onFileChange with modify when the file exists', async () => {
     const onFileChange = vi.fn();
-    const sandboxEnv = makeMockSandbox({
-      readBinary: () => new Uint8Array([1, 2, 3]),
-    });
+    const sandboxEnv = makeMockSandbox({ stat: 'file' });
     const ops = createPiRemoteOps({
       sandbox: sandboxEnv.sandbox,
       paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),

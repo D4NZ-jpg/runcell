@@ -112,8 +112,7 @@ describe('defaultRuntime', () => {
       'Use concise answers.',
     ]);
     expect(state.sandboxSession.runs.map(run => run.command)).toEqual([
-      "mkdir -p '/work/src'",
-      "mkdir -p '/work/assets'",
+      "mkdir -p '/work/src' '/work/assets'",
     ]);
     expect(state.sandboxSession.textWrites).toEqual([
       { path: '/work/src/input.txt', content: 'hello' },
@@ -122,6 +121,88 @@ describe('defaultRuntime', () => {
       { path: '/work/assets/blob.bin', content: bytes },
     ]);
     expect(state.instances[0]?.session?.destroyCount).toBe(1);
+  });
+
+  it('creates seeded directories once per batch of 200 instead of once per file', async () => {
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [];
+      },
+    ]);
+    const runtime = await loadRuntime();
+    // 450 files in 401 distinct directories: two files share `dir0`.
+    const files = Array.from({ length: 450 }, (_, index) => ({
+      path: `dir${index % 401}/file${index}.txt`,
+      text: `${index}`,
+    }));
+
+    await runtime.run(
+      createRuntimeInput(z.object({ ok: z.boolean() }), {
+        runOptions: { files },
+      }),
+    );
+
+    const commands = state.sandboxSession.runs.map(run => run.command);
+    expect(commands).toHaveLength(3);
+    expect(commands.map(command => command.split(' ').length - 2)).toEqual([
+      200, 200, 1,
+    ]);
+    expect(commands[0]).toMatch(/^mkdir -p '\/work\/dir0' '\/work\/dir1' /);
+    expect(commands[2]).toBe("mkdir -p '/work/dir400'");
+    expect(state.sandboxSession.textWrites).toHaveLength(450);
+  });
+
+  it('shell-quotes seeded directories with spaces, quotes and unicode', async () => {
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [];
+      },
+    ]);
+    const runtime = await loadRuntime();
+
+    await runtime.run(
+      createRuntimeInput(z.object({ ok: z.boolean() }), {
+        runOptions: {
+          files: [
+            { path: 'my docs/it\'s "here"/a.txt', text: 'a' },
+            { path: 'données/日本語 $HOME `x`/b.txt', text: 'b' },
+          ],
+        },
+      }),
+    );
+
+    expect(state.sandboxSession.runs.map(run => run.command)).toEqual([
+      `mkdir -p '/work/my docs/it'"'"'s "here"' '/work/données/日本語 $HOME \`x\`'`,
+    ]);
+  });
+
+  it('stops seeding files once the run signal aborts', async () => {
+    const state = installRuntimeMocks();
+    const runtime = await loadRuntime();
+    const callerAbort = new AbortController();
+    state.sandboxSession.onRun = () => {
+      callerAbort.abort(new Error('connection dropped'));
+    };
+    const files = Array.from({ length: 450 }, (_, index) => ({
+      path: `dir${index}/file.txt`,
+      text: `${index}`,
+    }));
+
+    await expect(
+      runtime.run(
+        createRuntimeInput(z.object({ ok: z.boolean() }), {
+          runOptions: { files, signal: callerAbort.signal },
+        }),
+      ),
+    ).rejects.toThrow('connection dropped');
+
+    // The first mkdir batch aborted the signal, so the second one is not
+    // started and no file is written.
+    expect(state.sandboxSession.runs).toHaveLength(1);
+    expect(state.sandboxSession.textWrites).toEqual([]);
+    expect(state.instances[0]?.streamCalls).toEqual([]);
   });
 
   it('generates a session id when the run does not pin one', async () => {
@@ -4597,15 +4678,24 @@ class TestSandboxSession {
   readonly binaryWrites: BinaryWrite[] = [];
   readonly binaryReads: BinaryRead[] = [];
   readonly readResults = new Map<string, Uint8Array | null>();
+  onRun: ((input: RunCommand) => void) | undefined;
 
   run(
     input: RunCommand,
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     this.runs.push(input);
+    // Like a real sandbox, refuse to start a command once the signal aborted.
+    if (input.abortSignal?.aborted) {
+      return Promise.reject(input.abortSignal.reason as Error);
+    }
+    this.onRun?.(input);
     return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' });
   }
 
   writeTextFile(input: TextWrite): Promise<void> {
+    if (input.abortSignal?.aborted) {
+      return Promise.reject(input.abortSignal.reason as Error);
+    }
     this.textWrites.push(input);
     return Promise.resolve();
   }
