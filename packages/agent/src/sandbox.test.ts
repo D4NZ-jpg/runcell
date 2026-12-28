@@ -18,6 +18,7 @@ import { InvalidOptionError } from './errors.js';
 import { createSandbox } from './sandbox-handle.js';
 import {
   createSandboxProvider,
+  fileCallLimitsFor,
   readProcParents,
   resolveSandboxConfig,
   type HostSandboxOption,
@@ -198,6 +199,33 @@ describe('resolveSandboxConfig', () => {
     expect(() => resolveSandboxConfig({ type: 'vercel', sandbox: {} })).toThrow(
       InvalidOptionError,
     );
+  });
+
+  it('limits concurrent file calls by sandbox type', () => {
+    const provider = createSandboxProvider({ type: 'virtual' });
+    const limitsFor = (option: unknown) =>
+      fileCallLimitsFor(resolveSandboxConfig(option));
+    expect(limitsFor('virtual')).toEqual({ reads: 1, writes: 1 });
+    expect(
+      limitsFor({ type: 'host', rootDir: '/work', isolation: 'external' }),
+    ).toEqual({ reads: 1, writes: 1 });
+    expect(limitsFor({ type: 'vercel' })).toEqual({ reads: 16, writes: 8 });
+    expect(limitsFor({ type: 'custom', provider })).toEqual({
+      reads: 16,
+      writes: 16,
+    });
+    expect(
+      limitsFor({ type: 'custom', provider, maxConcurrentFileCalls: 1 }),
+    ).toEqual({ reads: 1, writes: 1 });
+    for (const maxConcurrentFileCalls of [0, -1, 1.5, Infinity, '4', null]) {
+      expect(() =>
+        resolveSandboxConfig({
+          type: 'custom',
+          provider,
+          maxConcurrentFileCalls,
+        }),
+      ).toThrow(/maxConcurrentFileCalls/);
+    }
   });
 
   it('rejects invalid custom providers', () => {

@@ -387,6 +387,12 @@ export interface PiSessionSettings {
 
   readonly extensionFactories?: ReadonlyArray<ExtensionFactory>;
 
+  /**
+   * Config and skill files read from the sandbox at once for the host mirror.
+   * Default: 1.
+   */
+  readonly maxConcurrentReads?: number;
+
   /** Activate every registered Pi tool after the raw SDK session starts. */
   readonly activateAllExtensionTools?: boolean;
 
@@ -643,6 +649,9 @@ export async function createPiSession(
       sandbox,
       sandboxWorkDir: input.sessionWorkDir,
       hostWorkDir,
+      ...(input.settings.maxConcurrentReads !== undefined
+        ? { maxConcurrentReads: input.settings.maxConcurrentReads }
+        : {}),
       onChange: () => {
         hostRootState.mirrorVersion += 1;
       },

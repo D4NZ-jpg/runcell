@@ -15,11 +15,14 @@ import type {
   StandardSchemaV1,
 } from '@standard-schema/spec';
 import {
+  createConcurrentCalls,
   createPi,
+  forEachConcurrent,
   getPiSessionUsageTotals,
   getUnfinishedPiTurn,
   loadPiCodingAgent,
   PI_SILENT_TURN_ABORT_REASON,
+  type ConcurrentCalls,
   type PiCredentialStore,
   type PiEngineEvent,
   type PiHarnessSettings,
@@ -72,7 +75,9 @@ import {
 import { assertSafeWorkspacePath } from './paths.js';
 import {
   createSandboxProvider,
+  fileCallLimitsFor,
   resolveSandboxConfig,
+  type FileCallLimits,
   type SandboxProvider,
 } from './sandbox.js';
 import {
@@ -724,6 +729,7 @@ async function runAttemptInWorkDir({
     provider: sandboxProvider,
     sessionId: pinnedSessionId,
     ownsSandbox,
+    fileCallLimits,
   } = resolveRunSandbox({ config, runOptions });
 
   // A thread carries its own compressed journal, so it can resume the exact
@@ -751,8 +757,8 @@ async function runAttemptInWorkDir({
 
   const harnessAgent = new HarnessAgent({
     id: 'runcell',
-    harness: createPi(
-      await createPiSettings(
+    harness: createPi({
+      ...(await createPiSettings(
         { ...config, credentials },
         providerEnv,
         runOptions.pi?.thinkingLevel,
@@ -765,8 +771,9 @@ async function runAttemptInWorkDir({
           adapterSession = session;
           onAdapterSession?.(session);
         },
-      ),
-    ),
+      )),
+      maxConcurrentReads: fileCallLimits.reads,
+    }),
     permissionMode: 'allow-all',
     instructions: schema
       ? 'When the task is complete, call submitResult with the structured result.'
@@ -793,6 +800,7 @@ async function runAttemptInWorkDir({
             session,
             workDir: sessionWorkDir,
             files,
+            maxConcurrentWrites: fileCallLimits.writes,
             abortSignal,
           });
           abortSignal?.throwIfAborted();
@@ -908,6 +916,18 @@ async function runAttemptInWorkDir({
       let streamError: { cause: unknown } | undefined;
       let streamThrown: unknown;
       let didStreamThrow = false;
+      const readBack = { failed: false };
+      const fileChanges = createFileChangeReader({
+        sandboxContext,
+        changedFiles,
+        maxConcurrentReads: fileCallLimits.reads,
+        abortSignal: runOptions.signal,
+        onFileChange: events?.onFileChange,
+        onFailure(error) {
+          readBack.failed = true;
+          turnAbortController.abort(error);
+        },
+      });
       try {
         const result = await harnessAgent.stream({
           session,
@@ -919,6 +939,7 @@ async function runAttemptInWorkDir({
         });
 
         for await (const part of result.stream) {
+          if (readBack.failed) break;
           if (isSyntheticCompactionPart(part)) {
             continue;
           }
@@ -926,9 +947,7 @@ async function runAttemptInWorkDir({
           await handleStreamPart({
             part,
             events,
-            sandboxContext,
-            changedFiles,
-            abortSignal: runOptions.signal,
+            fileChanges,
             sessionId: session.sessionId,
             appendText(delta) {
               text += delta;
@@ -958,6 +977,14 @@ async function runAttemptInWorkDir({
         if (activeTurnAbortController === turnAbortController) {
           activeTurnAbortController = undefined;
         }
+      }
+      // The run needs every changed file. A failed read ended the turn, so it
+      // is the cause of whatever the stream threw after it.
+      try {
+        await fileChanges.settled();
+      } catch (error) {
+        streamThrown = error;
+        didStreamThrow = true;
       }
 
       // A submission takes precedence over trailing abort, timeout, or
@@ -1609,6 +1636,7 @@ export function resolveRunSandbox({
   provider: SandboxProvider;
   sessionId: string | undefined;
   ownsSandbox: boolean;
+  fileCallLimits: FileCallLimits;
 } {
   const reused = getSandboxInternals(runOptions.sandbox);
   if (reused) {
@@ -1616,6 +1644,7 @@ export function resolveRunSandbox({
       provider: createReusedSandboxProvider(reused),
       sessionId: reused.sessionToken,
       ownsSandbox: false,
+      fileCallLimits: reused.fileCallLimits,
     };
   }
 
@@ -1627,6 +1656,7 @@ export function resolveRunSandbox({
     provider: createSandboxProvider(sandboxConfig),
     sessionId: runOptions.sessionId,
     ownsSandbox: true,
+    fileCallLimits: fileCallLimitsFor(sandboxConfig),
   };
 }
 
@@ -1877,11 +1907,13 @@ async function seedFiles({
   session,
   workDir,
   files,
+  maxConcurrentWrites,
   abortSignal,
 }: {
   session: SandboxContext['session'];
   workDir: string;
   files: NormalizedFile[];
+  maxConcurrentWrites: number;
   abortSignal?: AbortSignal;
 }): Promise<void> {
   // Every `session.run` is a shell spawn (host) or an HTTP round trip
@@ -1905,7 +1937,7 @@ async function seedFiles({
     });
   }
 
-  for (const file of files) {
+  const writeSeedFile = async (file: NormalizedFile): Promise<void> => {
     abortSignal?.throwIfAborted();
     const filePath = path.posix.join(workDir, file.path);
     if (file.kind === 'text') {
@@ -1921,7 +1953,27 @@ async function seedFiles({
         ...(abortSignal ? { abortSignal } : {}),
       });
     }
+  };
+  for (const round of toSeedRounds(files)) {
+    await forEachConcurrent(round, maxConcurrentWrites, writeSeedFile);
   }
+}
+
+/**
+ * Split files into rounds that are written one after the other. Paths that
+ * differ only in case or Unicode form go into different rounds: a filesystem
+ * that stores them as one file keeps the last one, whatever finishes first.
+ */
+function toSeedRounds(files: NormalizedFile[]): NormalizedFile[][] {
+  const rounds: NormalizedFile[][] = [];
+  const roundsByPath = new Map<string, number>();
+  for (const file of files) {
+    const key = file.path.normalize('NFC').toLowerCase();
+    const round = roundsByPath.get(key) ?? 0;
+    roundsByPath.set(key, round + 1);
+    (rounds[round] ??= []).push(file);
+  }
+  return rounds;
 }
 
 /**
@@ -2069,9 +2121,7 @@ function isSyntheticCompactionPart(part: {
 async function handleStreamPart({
   part,
   events,
-  sandboxContext,
-  changedFiles,
-  abortSignal,
+  fileChanges,
   sessionId,
   appendText,
   setFinishReason,
@@ -2081,9 +2131,7 @@ async function handleStreamPart({
 }: {
   part: { type: string; [key: string]: unknown };
   events: AgentOptions['events'];
-  sandboxContext: SandboxContext | undefined;
-  changedFiles: Map<string, ChangedFile>;
-  abortSignal?: AbortSignal;
+  fileChanges: ConcurrentCalls<FileChangePayload>;
   sessionId: string;
   appendText: (delta: string) => void;
   setFinishReason: (reason: string) => void;
@@ -2124,13 +2172,9 @@ async function handleStreamPart({
     case 'tool-result': {
       const name = typeof part['toolName'] === 'string' ? part['toolName'] : '';
       if (name === 'fileChange') {
-        await recordFileChange({
-          payload: part['output'],
-          sandboxContext,
-          changedFiles,
-          abortSignal,
-          onFileChange: events?.onFileChange,
-        });
+        if (isFileChangePayload(part['output'])) {
+          fileChanges.add(part['output']);
+        }
         return;
       }
       if (name && name !== 'submitResult') {
@@ -2150,6 +2194,8 @@ async function handleStreamPart({
           : 'unknown';
       setFinishReason(reason);
       addUsage(readTurnUsage(part));
+      // `onFinish` reports a turn whose file changes are all reported.
+      await fileChanges.settled();
       safeEmit(events?.onFinish, { sessionId, finishReason: reason });
       return;
     }
@@ -2160,49 +2206,67 @@ async function handleStreamPart({
   }
 }
 
-async function recordFileChange({
-  payload,
+/**
+ * Reads changed files back from the sandbox while the stream goes on, and
+ * records and reports them in the order of the changes.
+ */
+function createFileChangeReader({
   sandboxContext,
   changedFiles,
+  maxConcurrentReads,
   abortSignal,
   onFileChange,
+  onFailure,
 }: {
-  payload: unknown;
   sandboxContext: SandboxContext | undefined;
   changedFiles: Map<string, ChangedFile>;
+  maxConcurrentReads: number;
   abortSignal?: AbortSignal;
   onFileChange?: (file: ChangedFile) => void;
-}): Promise<void> {
-  if (!sandboxContext || !isFileChangePayload(payload)) {
-    return;
-  }
-  if (payload.event === 'delete') {
-    changedFiles.delete(payload.path);
-    return;
-  }
-
-  const safePath = assertSafeWorkspacePath(payload.path);
-  const bytes = await sandboxContext.session.readBinaryFile({
-    path: path.posix.join(sandboxContext.workDir, safePath),
-    ...(abortSignal ? { abortSignal } : {}),
+  onFailure: (error: unknown) => void;
+}): ConcurrentCalls<FileChangePayload> {
+  return createConcurrentCalls<FileChangePayload, Uint8Array | null>({
+    limit: maxConcurrentReads,
+    onFailure,
+    call: async change => {
+      if (!sandboxContext || change.event === 'delete') {
+        return null;
+      }
+      return sandboxContext.session.readBinaryFile({
+        path: path.posix.join(
+          sandboxContext.workDir,
+          assertSafeWorkspacePath(change.path),
+        ),
+        ...(abortSignal ? { abortSignal } : {}),
+      });
+    },
+    consume: (bytes, change) => {
+      if (change.event === 'delete') {
+        changedFiles.delete(change.path);
+        return;
+      }
+      if (bytes == null) {
+        return;
+      }
+      const safePath = assertSafeWorkspacePath(change.path);
+      const previous = changedFiles.get(safePath);
+      const file: ChangedFile = {
+        path: safePath,
+        change: previous?.change === 'create' ? 'create' : change.event,
+        bytes,
+      };
+      changedFiles.set(safePath, file);
+      safeEmit(onFileChange, file);
+    },
   });
-  if (bytes == null) {
-    return;
-  }
-
-  const previous = changedFiles.get(safePath);
-  const file: ChangedFile = {
-    path: safePath,
-    change: previous?.change === 'create' ? 'create' : payload.event,
-    bytes,
-  };
-  changedFiles.set(safePath, file);
-  safeEmit(onFileChange, file);
 }
 
-function isFileChangePayload(
-  value: unknown,
-): value is { event: 'create' | 'modify' | 'delete'; path: string } {
+interface FileChangePayload {
+  event: 'create' | 'modify' | 'delete';
+  path: string;
+}
+
+function isFileChangePayload(value: unknown): value is FileChangePayload {
   if (value == null || typeof value !== 'object') {
     return false;
   }

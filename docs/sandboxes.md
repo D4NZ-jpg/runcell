@@ -263,6 +263,23 @@ await agent.run({ prompt, sandbox: { type: 'custom', provider } });
 `provider` implements the sandbox provider interface; see
 [API reference](./api.md#sandboxprovider).
 
+runcell calls one session several times at once: when the model asks for
+several tools in one message, when runs share a handle, and for its own file
+work. When it seeds `files`, syncs skills, reads changed files back, or takes a
+snapshot, it starts at most 16 reads or writes at once. If your backend allows
+fewer requests at once, or cannot handle concurrent file calls, lower that
+number:
+
+```ts
+await agent.run({
+  prompt,
+  sandbox: { type: 'custom', provider, maxConcurrentFileCalls: 1 },
+});
+```
+
+`maxConcurrentFileCalls` does not limit the tool calls of the model or the
+number of runs on a handle. Limit those in the provider itself.
+
 ## Using runcell with Next.js and other bundlers
 
 runcell loads optional providers (like `@ai-sdk/sandbox-vercel`) at runtime,

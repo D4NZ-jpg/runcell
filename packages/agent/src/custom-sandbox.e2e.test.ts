@@ -46,15 +46,19 @@ function customProvider(
   };
 }
 
-type TextWrite = Parameters<SandboxSession['writeTextFile']>[0];
-
-/** Replace `writeTextFile`, also on the restricted view of the session. */
-function overrideWrites<T extends object>(
+/** Replace one method, also on the restricted view of the session. */
+function overrideMethod<
+  T extends object,
+  Name extends 'readBinaryFile' | 'writeTextFile',
+>(
   session: T,
-  onWrite: (
-    input: TextWrite,
-    write: (input: TextWrite) => PromiseLike<void>,
-  ) => Promise<void>,
+  name: Name,
+  replacement: (
+    input: Parameters<SandboxSession[Name]>[0],
+    original: (
+      input: Parameters<SandboxSession[Name]>[0],
+    ) => ReturnType<SandboxSession[Name]>,
+  ) => ReturnType<SandboxSession[Name]>,
 ): T {
   return new Proxy(session, {
     get(target, property) {
@@ -62,15 +66,29 @@ function overrideWrites<T extends object>(
       if (typeof value !== 'function') return value;
       const method = (value as (...args: unknown[]) => unknown).bind(target);
       if (property === 'restricted') {
-        return () => overrideWrites(method() as object, onWrite);
+        return () => overrideMethod(method() as object, name, replacement);
       }
-      return property === 'writeTextFile'
-        ? (input: TextWrite) =>
-            onWrite(input, method as (input: TextWrite) => PromiseLike<void>)
+      return property === name
+        ? (input: Parameters<SandboxSession[Name]>[0]) =>
+            replacement(input, method as never)
         : method;
     },
   });
 }
+
+type TextWrite = Parameters<SandboxSession['writeTextFile']>[0];
+
+function overrideWrites<T extends object>(
+  session: T,
+  onWrite: (
+    input: TextWrite,
+    write: (input: TextWrite) => PromiseLike<void>,
+  ) => Promise<void>,
+): T {
+  return overrideMethod(session, 'writeTextFile', onWrite);
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 /** Drop `stderr` from command results, as a plain JavaScript provider may. */
 function withoutStderr<T extends object>(session: T): T {
@@ -99,9 +117,12 @@ interface ToolCall {
   arguments: Record<string, unknown>;
 }
 
-/** Register `fake/model`, which makes each tool call in turn, then stops. */
+/**
+ * Register `fake/model`, which makes each tool call in turn, then stops. The
+ * calls of a nested list go into one message. `'hang'` never answers.
+ */
 function toolCallingProvider(
-  toolCalls: readonly ToolCall[],
+  steps: readonly (ToolCall | readonly ToolCall[] | 'hang')[],
   toolResults: string[],
 ): ExtensionFactory {
   return pi => {
@@ -120,44 +141,71 @@ function toolCallingProvider(
           maxTokens: 1_000,
         },
       ],
-      streamSimple: (_model, context) => {
-        const results = (
-          context.messages as { role: string; content: unknown }[]
-        ).filter(message => message.role === 'toolResult');
+      streamSimple: (_model, context, options) => {
+        const messages = context.messages as {
+          role: string;
+          content: unknown;
+        }[];
+        const results = messages.filter(
+          message => message.role === 'toolResult',
+        );
         const latest = results.at(-1);
         if (latest) toolResults.push(JSON.stringify(latest.content));
-        const call = toolCalls[results.length];
-        const reason = call ? 'toolUse' : 'stop';
+        const stepIndex = messages.filter(
+          message => message.role === 'assistant',
+        ).length;
+        const step = steps[stepIndex];
+        const calls =
+          step === undefined || step === 'hang' ? [] : [step].flat();
+        const hangs = step === 'hang';
+        const reason = hangs ? 'aborted' : step ? 'toolUse' : 'stop';
         const stream = createAssistantMessageEventStream();
-        stream.push({
-          type: 'done',
-          reason,
-          message: {
-            role: 'assistant',
-            content: call
-              ? [{ type: 'toolCall', id: `call-${results.length}`, ...call }]
-              : [{ type: 'text', text: 'done' }],
-            api: 'fake-api',
-            provider: 'fake',
-            model: 'model',
-            usage: {
-              input: 1,
-              output: 1,
+        const message = {
+          role: 'assistant',
+          content: step
+            ? calls.map((call, index) => ({
+                type: 'toolCall',
+                id: `call-${stepIndex}-${index}`,
+                ...call,
+              }))
+            : [{ type: 'text', text: 'done' }],
+          api: 'fake-api',
+          provider: 'fake',
+          model: 'model',
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: {
+              input: 0,
+              output: 0,
               cacheRead: 0,
               cacheWrite: 0,
-              totalTokens: 2,
-              cost: {
-                input: 0,
-                output: 0,
-                cacheRead: 0,
-                cacheWrite: 0,
-                total: 0,
-              },
+              total: 0,
             },
-            stopReason: reason,
-            timestamp: Date.now(),
           },
-        } as never);
+          stopReason: reason,
+          timestamp: Date.now(),
+        };
+        const push = (event: object) => {
+          stream.push(event as never);
+        };
+        if (hangs) {
+          options?.signal?.addEventListener('abort', () => {
+            push({ type: 'error', reason, error: message });
+          });
+          return stream;
+        }
+        if (!step) {
+          const partial = { contentIndex: 0, partial: message };
+          push({ type: 'start', partial: message });
+          push({ type: 'text_start', ...partial });
+          push({ type: 'text_delta', delta: 'done', ...partial });
+          push({ type: 'text_end', content: 'done', ...partial });
+        }
+        push({ type: 'done', reason, message });
         return stream;
       },
     });
@@ -419,5 +467,274 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
 
     await expect(run).rejects.toBe(broken);
     expect(reported).toEqual([]);
+  });
+
+  describe('concurrent file calls', () => {
+    const seeds = Array.from({ length: 60 }, (_, index) => ({
+      path: `src/f${index}.txt`,
+      text: `${index}`,
+    }));
+
+    it.each([
+      [undefined, 16],
+      [1, 1],
+    ])(
+      'seeds files with maxConcurrentFileCalls %s, %i at once, and names that differ in case in order',
+      async (maxConcurrentFileCalls, expectedPeak) => {
+        let inFlight = 0;
+        let peak = 0;
+        const written: string[] = [];
+        const sandbox = await createSandbox({
+          type: 'custom',
+          ...(maxConcurrentFileCalls !== undefined
+            ? { maxConcurrentFileCalls }
+            : {}),
+          provider: customProvider(session =>
+            overrideWrites(session, async (input, write) => {
+              inFlight += 1;
+              peak = Math.max(peak, inFlight);
+              await sleep(input.content === 'old' ? 30 : 2);
+              await write(input);
+              written.push(input.content);
+              inFlight -= 1;
+            }),
+          ),
+        });
+        try {
+          await createAgent({
+            model: 'fake/model',
+            pi: { extensions: [toolCallingProvider([], [])] },
+          }).run({
+            prompt: 'go',
+            sandbox,
+            files: [
+              { path: 'Note.txt', text: 'old' },
+              ...seeds,
+              { path: 'note.txt', text: 'last' },
+            ],
+          });
+          expect(peak).toBe(expectedPeak);
+          // One file on a case-insensitive filesystem, where the last one wins.
+          expect(written.at(-1)).toBe('last');
+          const { files } = await sandbox.snapshot();
+          expect(
+            Object.fromEntries(
+              files.map(file => [
+                file.path,
+                Buffer.from(file.data, 'base64').toString(),
+              ]),
+            ),
+          ).toEqual({
+            'Note.txt': 'old',
+            'note.txt': 'last',
+            ...Object.fromEntries(seeds.map(file => [file.path, file.text])),
+          });
+        } finally {
+          await sandbox.destroy();
+        }
+      },
+    );
+
+    it.each(['a dropped connection', 'an abort'])(
+      'writes nothing after a run rejects because of %s while it seeds files',
+      async cause => {
+        const stop = new Error(cause);
+        const abort = new AbortController();
+        let started = 0;
+        let settled = 0;
+        const run = createAgent({
+          model: 'fake/model',
+          sandbox: {
+            type: 'custom',
+            provider: customProvider(session =>
+              overrideWrites(session, async ({ path, content }, write) => {
+                started += 1;
+                const isTwentieth = started === 20;
+                // Without the signal, like a provider that ignores it.
+                await sleep(isTwentieth ? 1 : 15);
+                try {
+                  if (isTwentieth && cause === 'an abort') abort.abort(stop);
+                  else if (isTwentieth) throw stop;
+                  await write({ path, content });
+                } finally {
+                  settled += 1;
+                }
+              }),
+            ),
+          },
+          pi: { extensions: [toolCallingProvider([], [])] },
+        }).run({ prompt: 'go', files: seeds, signal: abort.signal });
+
+        const failure = await run.catch((error: unknown) => error);
+        const startedAtRejection = started;
+        expect(settled).toBe(started);
+        expect(started).toBeLessThan(seeds.length);
+        if (cause === 'an abort') {
+          expect(failure).toBeInstanceOf(TurnError);
+          expect((failure as TurnError).cause).toBe(stop);
+        } else {
+          expect(failure).toBe(stop);
+        }
+        await sleep(40);
+        expect(started).toBe(startedAtRejection);
+      },
+    );
+
+    /**
+     * Runs `steps` on a provider whose reads of files that a tool has written go
+     * through `onReadBack`.
+     */
+    function runWithReadBack(
+      steps: Parameters<typeof toolCallingProvider>[0],
+      onReadBack: (
+        path: string,
+        read: () => PromiseLike<Uint8Array | null>,
+      ) => Promise<Uint8Array | null>,
+      options: Pick<
+        Parameters<ReturnType<typeof createAgent>['run']>[0],
+        'events' | 'signal'
+      > = {},
+    ) {
+      const written = new Set<string>();
+      return createAgent({
+        model: 'fake/model',
+        sandbox: {
+          type: 'custom',
+          provider: customProvider(session =>
+            overrideMethod(
+              overrideWrites(session, async (input, write) => {
+                await write(input);
+                written.add(input.path);
+              }),
+              'readBinaryFile',
+              (input, read) =>
+                written.has(input.path)
+                  ? onReadBack(input.path, () => read(input))
+                  : read(input),
+            ),
+          ),
+        },
+        pi: { extensions: [toolCallingProvider(steps, [])] },
+      }).run({ prompt: 'go', ...options });
+    }
+
+    const writeCall = (file_path: string, content: string): ToolCall => ({
+      name: 'write',
+      arguments: { file_path, content },
+    });
+    const writes = seeds
+      .slice(0, 40)
+      .map(file => writeCall(file.path, file.text));
+
+    it('reads changed files back while the text streams, and resolves with all of them', async () => {
+      let showText!: () => void;
+      const textShown = new Promise<void>(resolve => {
+        showText = resolve;
+      });
+      let inFlight = 0;
+      let peak = 0;
+      const order: string[] = [];
+      const result = await runWithReadBack(
+        [writes],
+        async (_, read) => {
+          inFlight += 1;
+          peak = Math.max(peak, inFlight);
+          await textShown;
+          inFlight -= 1;
+          return read();
+        },
+        {
+          events: {
+            onText: () => {
+              showText();
+            },
+            onFileChange: file => order.push(file.path),
+            onFinish: () => order.push('finish'),
+          },
+        },
+      );
+      expect(peak).toBe(16);
+      expect(result.files.map(file => file.path)).toEqual(order.slice(0, -1));
+      expect(order.at(-1)).toBe('finish');
+      expect(
+        Object.fromEntries(
+          result.files.map(file => [
+            file.path,
+            Buffer.from(file.bytes).toString(),
+          ]),
+        ),
+      ).toEqual(
+        Object.fromEntries(
+          seeds.slice(0, 40).map(file => [file.path, file.text]),
+        ),
+      );
+    });
+
+    it('reports what the sandbox stored after several writes to one file', async () => {
+      const seen: string[] = [];
+      let reads = 0;
+      const result = await runWithReadBack(
+        ['one', 'two', 'three'].map(text => writeCall('note.txt', text)),
+        async (_, read) => {
+          reads += 1;
+          const bytes = await read();
+          // The first read answers last.
+          await sleep(40 - reads * 10);
+          return new TextEncoder().encode(
+            `${Buffer.from(bytes ?? []).toString()} as stored`,
+          );
+        },
+        {
+          events: {
+            onFileChange: file => seen.push(Buffer.from(file.bytes).toString()),
+          },
+        },
+      );
+      expect(seen).toHaveLength(3);
+      expect(seen.at(-1)).toBe('three as stored');
+      expect(result.files).toMatchObject([
+        { path: 'note.txt', change: 'create' },
+      ]);
+      expect(Buffer.from(result.files[0]?.bytes ?? []).toString()).toBe(
+        'three as stored',
+      );
+    });
+
+    it('fails the run at once when a changed file cannot be read back', async () => {
+      const lost = new Error('connection lost');
+      const finished: unknown[] = [];
+      const failure = await runWithReadBack(
+        [writes, 'hang'],
+        async (path, read) => {
+          await sleep(5);
+          if (path.endsWith('/f3.txt')) throw lost;
+          return read();
+        },
+        { events: { onFinish: event => finished.push(event) } },
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(TurnError);
+      expect((failure as TurnError).cause).toBe(lost);
+      expect(finished).toEqual([]);
+    });
+
+    it('rejects with the abort reason when the caller leaves during the read-back', async () => {
+      const stop = new Error('caller left');
+      const abort = new AbortController();
+      let started = 0;
+      const failure = await runWithReadBack(
+        [writes],
+        async (_, read) => {
+          started += 1;
+          if (started === 5) abort.abort(stop);
+          await sleep(5);
+          abort.signal.throwIfAborted();
+          return read();
+        },
+        { signal: abort.signal },
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(TurnError);
+      expect((failure as TurnError).cause).toBe(stop);
+      expect(started).toBeLessThanOrEqual(16);
+    });
   });
 });
