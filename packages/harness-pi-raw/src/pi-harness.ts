@@ -12,9 +12,7 @@ import { createPiSession, type PiSessionSettings } from './pi-session';
 
 /**
  * Configuration knobs for `createPi`. Pi runs as an in-process Node library
- * (no bridge), so there's no `port` or `startupTimeoutMs` to set. This local
- * fork intentionally exposes raw Pi SDK services/resource loading options in
- * addition to the stock auth/model/thinking settings.
+ * (no bridge), so there's no `port` or `startupTimeoutMs` to set.
  */
 export interface PiHarnessSettings extends PiSessionSettings {
   /**

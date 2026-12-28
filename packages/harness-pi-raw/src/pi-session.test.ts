@@ -19,15 +19,20 @@ import {
   getPiSessionUsageTotals,
   PI_SILENT_TURN_ABORT_REASON,
   PiExtensionError,
-  type PiResourceLoaderOptions,
   type PiSessionSettings,
   type CreatePiSessionInput,
 } from './pi-session';
 import { clearEmptyResourceLoader } from './pi-shared-resource-loader';
 import { toolContent } from './tool-content';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
-import { SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
+import {
+  DefaultResourceLoader,
+  SessionManager,
+} from '@earendil-works/pi-coding-agent';
 
+type DefaultResourceLoaderOptions = ConstructorParameters<
+  typeof DefaultResourceLoader
+>[0];
 type FakePiTool = Pick<ToolDefinition, 'name' | 'execute' | 'description'>;
 
 const fsMock = vi.hoisted(() => ({
@@ -54,7 +59,7 @@ const piMock = vi.hoisted(() => {
     session: undefined as AgentSession | undefined,
     extensionErrors: [] as { path: string; error: string }[],
     extensions: [] as { tools: Map<string, unknown> }[],
-    resourceLoaderOptions: [] as PiResourceLoaderOptions[],
+    resourceLoaderOptions: [] as DefaultResourceLoaderOptions[],
     resourceLoaderReloads: 0,
   };
 });
@@ -79,7 +84,7 @@ vi.mock('@earendil-works/pi-coding-agent', async () => {
     createExtensionRuntime: () => ({ pendingProviderRegistrations: [] }),
     loadProjectContextFiles: () => [],
     DefaultResourceLoader: class {
-      constructor(options: PiResourceLoaderOptions) {
+      constructor(options: DefaultResourceLoaderOptions) {
         piMock.resourceLoaderOptions.push(options);
       }
       getExtensions() {
@@ -158,7 +163,7 @@ describe('createPiSession', () => {
       sandboxSession: createSandboxSession(),
       sessionWorkDir,
       // A session that shares the empty loader filters no skills.
-      settings: { enablePromptTemplates: true },
+      settings: { extensionFactories: [() => {}] },
       isResume: false,
     });
     try {
@@ -516,12 +521,10 @@ describe('createPiSession', () => {
   it('reuses one loaded resource loader across sessions, each with its own model runtime', async () => {
     piMock.session = createPiAgentSession();
     const settings = {
-      resourceLoaderOptions: {
-        appendSystemPromptOverride: (sections: string[]) => [
-          ...sections,
-          'run prompt',
-        ],
-      },
+      appendSystemPromptOverride: (sections: string[]) => [
+        ...sections,
+        'run prompt',
+      ],
     };
     const first = await createPiSession({
       sessionId: 'shared-1',
@@ -584,14 +587,6 @@ describe('createPiSession', () => {
     }[] = [
       { settings: {}, sharesLoader: true },
       {
-        settings: { enableThemes: true },
-        sharesLoader: false,
-      },
-      {
-        settings: { enablePromptTemplates: true },
-        sharesLoader: false,
-      },
-      {
         settings: { piCredentials: {} as never },
         sharesLoader: true,
       },
@@ -601,22 +596,6 @@ describe('createPiSession', () => {
       },
       {
         settings: { extensionFactories: [() => {}] },
-        sharesLoader: false,
-      },
-      {
-        settings: { enableExtensions: true },
-        sharesLoader: false,
-      },
-      {
-        settings: { settingsManager: SettingsManager.inMemory() },
-        sharesLoader: false,
-      },
-      {
-        settings: { allowGlobalSkills: true },
-        sharesLoader: false,
-      },
-      {
-        settings: { resourceLoaderOptions: { skillsOverride: base => base } },
         sharesLoader: false,
       },
     ];
@@ -776,33 +755,6 @@ describe('createPiSession', () => {
     expect(settingsManager?.getHttpIdleTimeoutMs()).toBe(120_000);
     expect(settingsManager?.getCacheWarmingMode()).toBe('off');
     await session.doDestroy();
-  });
-
-  it('rejects a response observer combined with a caller-supplied model runtime', async () => {
-    await expect(
-      createPiSession({
-        sessionId: 'session-observed-bad',
-        sandboxSession: createSandboxSession(),
-        sessionWorkDir: '/sandbox/work',
-        settings: { onProviderResponse: vi.fn(), modelRuntime: {} as never },
-        isResume: false,
-      }),
-    ).rejects.toThrow(/caller-supplied modelRuntime/);
-  });
-
-  it('rejects a gate combined with a caller-supplied model runtime', async () => {
-    await expect(
-      createPiSession({
-        sessionId: 'session-gated-bad',
-        sandboxSession: createSandboxSession(),
-        sessionWorkDir: '/sandbox/work',
-        settings: {
-          providerRequestGate: { admit: vi.fn() },
-          modelRuntime: {} as never,
-        },
-        isResume: false,
-      }),
-    ).rejects.toThrow(/caller-supplied modelRuntime/);
   });
 
   it('emits per-turn usage and cost deltas on finish', async () => {
@@ -1794,23 +1746,20 @@ describe('createPiSession', () => {
 
   it('starts no prompt when the turn is cancelled during setup', async () => {
     const controller = new AbortController();
-    const resourceLoader = createResourceLoader(async () => {});
-    const getExtensions = vi.spyOn(resourceLoader, 'getExtensions');
     piMock.session = createPiAgentSession();
     const sandbox = createSandboxSession();
     const session = await createPiSession({
       sessionId: 'session-abort-setup',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/work-abort-setup',
-      settings: { resourceLoader },
+      settings: {},
       isResume: false,
     });
     // The caller cancels while the first turn builds its Pi session.
     const reason = new Error('caller cancelled');
-    const extensions = resourceLoader.getExtensions();
-    getExtensions.mockImplementationOnce(() => {
+    vi.mocked(SessionManager.create).mockImplementationOnce(() => {
       controller.abort(reason);
-      return extensions;
+      return { getSessionFile: () => undefined } as never;
     });
     const emit = vi.fn();
 
@@ -2112,17 +2061,16 @@ describe('createPiSession', () => {
   it('skips the duplicate resource reload and workspace sync on the first turn', async () => {
     piMock.session = createPiAgentSession();
     const sandbox = createSandboxSession();
-    const reload = vi.fn(async () => {});
     const session = await createPiSession({
       sessionId: 'session-fresh-resources',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/fresh-resources',
-      settings: { resourceLoader: createResourceLoader(reload) },
+      settings: { extensionFactories: [() => {}] },
       isResume: false,
     });
     // Acquisition mirrored the workspace (one sandbox `find` round trip) and
     // loaded Pi's resources once.
-    expect(reload).toHaveBeenCalledTimes(1);
+    expect(piMock.resourceLoaderReloads).toBe(1);
     expect(sandbox.run).toHaveBeenCalledTimes(1);
 
     const control = await session.doPromptTurn({
@@ -2133,7 +2081,7 @@ describe('createPiSession', () => {
     await control.done;
 
     // Nothing ran in the sandbox in between: neither is repeated.
-    expect(reload).toHaveBeenCalledTimes(1);
+    expect(piMock.resourceLoaderReloads).toBe(1);
     expect(sandbox.run).toHaveBeenCalledTimes(1);
     await session.doDestroy();
   });
@@ -2141,7 +2089,6 @@ describe('createPiSession', () => {
   it('re-syncs later turns and reloads only when a tool changed the Pi config', async () => {
     piMock.session = createPiAgentSession();
     const sandbox = createSandboxSession();
-    const reload = vi.fn(async () => {});
     const sessionId = 'session-mid-session-config';
     const hostWorkDir = path.join(
       tmpdir(),
@@ -2154,7 +2101,7 @@ describe('createPiSession', () => {
       sessionId,
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/mid-session-config',
-      settings: { resourceLoader: createResourceLoader(reload) },
+      settings: { extensionFactories: [() => {}] },
       isResume: false,
     });
     const turn = async () => {
@@ -2168,7 +2115,7 @@ describe('createPiSession', () => {
 
     await turn();
     expect(sandbox.run).toHaveBeenCalledTimes(1);
-    expect(reload).toHaveBeenCalledTimes(1);
+    expect(piMock.resourceLoaderReloads).toBe(1);
 
     // A tool wrote AGENTS.md during the first turn.
     vi.mocked(sandbox.run).mockResolvedValue({
@@ -2184,12 +2131,12 @@ describe('createPiSession', () => {
     expect(fs.readFileSync(path.join(hostWorkDir, 'AGENTS.md'), 'utf8')).toBe(
       '# Written mid-session',
     );
-    expect(reload).toHaveBeenCalledTimes(2);
+    expect(piMock.resourceLoaderReloads).toBe(2);
 
     // Unchanged since: the mirror is re-checked but Pi is not reloaded.
     await turn();
     expect(sandbox.run).toHaveBeenCalledTimes(3);
-    expect(reload).toHaveBeenCalledTimes(2);
+    expect(piMock.resourceLoaderReloads).toBe(2);
     await session.doDestroy();
   });
 
@@ -2620,22 +2567,22 @@ describe('createPiSession', () => {
       'pi',
       'session-init-fail',
     );
-    const reload = vi.fn(async () => {
-      throw new Error('resource loader boom');
-    });
-    const failingLoader = { reload } as unknown as ResourceLoader;
+    const reload = vi
+      .spyOn(DefaultResourceLoader.prototype, 'reload')
+      .mockRejectedValueOnce(new Error('resource loader boom'));
 
     await expect(
       createPiSession({
         sessionId: 'session-init-fail',
         sandboxSession: createSandboxSession(),
         sessionWorkDir,
-        settings: { resourceLoader: failingLoader },
+        settings: {},
         isResume: false,
       }),
     ).rejects.toThrow('resource loader boom');
 
     expect(reload).toHaveBeenCalledTimes(1);
+    reload.mockRestore();
     // The host tmpdir mirror was removed.
     expect(fs.existsSync(hostRoot)).toBe(false);
     // The process-global VFS mapping was unmounted: even with the backing
@@ -3071,17 +3018,6 @@ describe('loadPiCodingAgent', () => {
     expect(imports).toBe(2);
   });
 });
-
-function createResourceLoader(reload: () => Promise<void>): ResourceLoader {
-  return {
-    reload,
-    getExtensions: () => ({
-      runtime: { pendingProviderRegistrations: [] },
-      errors: [],
-      extensions: [],
-    }),
-  } as unknown as ResourceLoader;
-}
 
 function createPiAgentSession(
   overrides: Record<string, unknown> = {},

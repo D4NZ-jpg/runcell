@@ -19,7 +19,6 @@ export {
 export type {
   PiCredentialStore,
   PiSessionUsageTotals,
-  PiResourceLoaderOptions,
   PiSessionSettings,
   PiThinkingLevel,
   PiTransport,

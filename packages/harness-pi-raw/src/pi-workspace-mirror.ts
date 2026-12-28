@@ -26,10 +26,9 @@ import { shellQuote } from './pi-utils';
  * no `-L` and does not descend into links at all: there, only regular files
  * and directories are mirrored and links are skipped.
  *
- * `.pi/extensions` is code that Pi imports into the host process when
- * extension discovery is on. The agent can write it, so it never enters the
- * mirror on any sandbox type; trusted extensions come from the host
- * `agentDir`, `extensionFactories` and `additionalExtensionPaths`.
+ * `.pi/extensions` is code that Pi would import into the host process if
+ * extension discovery were on. The agent can write it, so it never enters the
+ * mirror on any sandbox type; extensions come from `extensionFactories` only.
  *
  * The context file names are the candidates of Pi's `loadContextFileFromDir`;
  * every one present is mirrored and Pi applies its own precedence.
