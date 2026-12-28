@@ -114,7 +114,8 @@ environment variable there, including what a run for another user left behind.
 This includes thread histories:
 
 - runcell writes a thread's history to a file in `.pi-sessions` in the workspace
-  for a moment at the start and end of each run.
+  while a run starts, which includes the upload of its `files`, and again while
+  it ends. The file stays longer when the sandbox is slow to delete it.
 - In `host` mode, commands run on the machine that runs runcell. The history of
   every live run is in a file under `ai-sdk-harness/pi` in that machine's
   temporary directory for the whole run, and a command of another run can read
@@ -130,10 +131,12 @@ directory of a sandbox handle, a `host` `rootDir` or a `custom` sandbox. Newer
 versions remove the files they write, but not the old ones. When every process
 that uses a workspace is upgraded and no run is active in it, delete that
 directory once, for example with `await sandbox.remove('.pi-sessions')`. Stored
-threads keep working: they carry their own history.
+threads keep working: they carry their own history. Runs in a `custom` sandbox
+without a handle each used their own `pi-<session id>` directory, so delete
+`.pi-sessions` in every one of them.
 
-A process that is killed during a run, or a sandbox that stops answering, can
-also leave a file there. On any sandbox type, a killed process also leaves its
+A process that is killed during a run, a sandbox that stops answering, or a
+failed write of the history can also leave a file there. On any sandbox type, a killed process also leaves its
 directory under `ai-sdk-harness/pi` in the temporary directory of its machine.
 Delete them when no run is active.
 
