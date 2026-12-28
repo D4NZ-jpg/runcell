@@ -190,6 +190,23 @@ async function collectHostScopedEntries(
   return { directories, files };
 }
 
+/**
+ * Whether the mirrored workspace holds anything Pi's resource loader would
+ * read from it: a `.pi`/`.agents` directory or a root context file. Reads one
+ * directory, since the mirror is scoped to exactly these entries.
+ */
+export async function hostWorkspaceHasPiConfig(
+  hostWorkDir: string,
+): Promise<boolean> {
+  const entries = await readdir(hostWorkDir, { withFileTypes: true });
+  return entries.some(entry =>
+    entry.isDirectory()
+      ? (PI_CONFIG_DIRS as readonly string[]).includes(entry.name)
+      : entry.isFile() &&
+        (PI_CONTEXT_FILENAMES as readonly string[]).includes(entry.name),
+  );
+}
+
 function buildRequiredDirectories(
   remoteDirectories: string[],
   remoteFiles: string[],

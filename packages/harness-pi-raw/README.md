@@ -76,7 +76,11 @@ every `@earendil-works/pi-coding-agent` upgrade, including Dependabot PRs:
 6. Check `SessionManager`'s explicit id option, provider `sessionId` propagation,
    and retry/compaction event shapes against `pi-telemetry.ts`. The offline
    `cache-telemetry.test.ts` checks the real Codex payload before any HTTP request.
-7. Run the tests, the live tests (`RUNCELL_LIVE=1`), and the multi-process
+7. Sessions without Pi resources of their own share one empty resource
+   loader (`pi-shared-resource-loader.ts`). Make sure that
+   `DefaultResourceLoader` still reads files only from the workspace, the
+   agent dir, `~/.agents`, and context files above the workspace.
+8. Run the tests, the live tests (`RUNCELL_LIVE=1`), and the multi-process
    PostgreSQL tests (`RUNCELL_PG_TEST_URL`).
 
 Last review: Pi 1.11.0. The request call sites did not change since 1.6.0.

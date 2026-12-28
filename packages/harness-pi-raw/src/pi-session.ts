@@ -72,7 +72,14 @@ import {
   serializeToolOutput,
 } from './pi-utils';
 import { PiWorkspaceVfs } from './pi-workspace-vfs';
-import { syncHostWorkspaceFromSandbox } from './pi-workspace-mirror';
+import {
+  hostWorkspaceHasPiConfig,
+  syncHostWorkspaceFromSandbox,
+} from './pi-workspace-mirror';
+import {
+  acquireEmptyResourceLoader,
+  PiSharedResourceLoaderView,
+} from './pi-shared-resource-loader';
 
 /*
  * Pi runs in this Node process, not behind an attachable in-sandbox bridge.
@@ -82,6 +89,19 @@ import { syncHostWorkspaceFromSandbox } from './pi-workspace-mirror';
  * error. Cross-process resume still falls back to the persisted session file.
  */
 const parkedPiSessions = new Map<string, PiHarnessSession>();
+
+/**
+ * Raw `resourceLoaderOptions` a session may set and still use the shared
+ * empty resource loader: the resource switches (checked by value where the
+ * decision is made), plus the append-system-prompt override that the
+ * session's loader view applies itself.
+ */
+const SHAREABLE_RESOURCE_LOADER_OPTIONS: ReadonlySet<string> = new Set([
+  'appendSystemPromptOverride',
+  'noExtensions',
+  'noThemes',
+  'noPromptTemplates',
+]);
 
 /*
  * Extension runtimes already handed to a Pi session. Disposing that session
@@ -867,7 +887,11 @@ export async function createPiSession(
       input.settings.modelRuntime ??
       (await ModelRuntime.create({
         authPath: path.join(hostAgentDir, 'auth.json'),
-        modelsPath: path.join(hostAgentDir, 'models.json'),
+        // The adapter's own agent dir never holds model files; `null` keeps Pi
+        // from reading and writing its model store there for every provider.
+        modelsPath: input.settings.agentDir
+          ? path.join(hostAgentDir, 'models.json')
+          : null,
         // runcell is a server library: do not make unrequested network calls,
         // mutate the caller's agentDir, or risk a 15-second startup stall.
         allowModelNetwork: false,
@@ -924,9 +948,47 @@ export async function createPiSession(
       ...(resourceLoaderOptions.additionalExtensionPaths ?? []),
       ...(input.settings.additionalExtensionPaths ?? []),
     ];
+    // Pi runs in the host process. Keep stock safe defaults unless callers
+    // explicitly opt into raw SDK resource loading.
+    const noExtensions =
+      resourceLoaderOptions.noExtensions ??
+      !(input.settings.enableExtensions ?? false);
+    const noThemes =
+      resourceLoaderOptions.noThemes ?? !(input.settings.enableThemes ?? false);
+    const noPromptTemplates =
+      resourceLoaderOptions.noPromptTemplates ??
+      !(input.settings.enablePromptTemplates ?? false);
+    const appendSystemPromptOverride =
+      resourceLoaderOptions.appendSystemPromptOverride ?? (() => []);
 
-    const resourceLoader =
-      input.settings.resourceLoader ??
+    // Extensions bind a loader to their session, so they keep it private.
+    const extensionsPossible =
+      !noExtensions ||
+      extensionFactories.length > 0 ||
+      additionalExtensionPaths.length > 0;
+
+    const sessionSkillsOverride: NonNullable<
+      PiResourceLoaderOptions['skillsOverride']
+    > = base => {
+      const overridden = userSkillsOverride ? userSkillsOverride(base) : base;
+      return {
+        ...overridden,
+        skills: [
+          ...(input.settings.allowGlobalSkills
+            ? overridden.skills
+            : overridden.skills.filter(skill =>
+                isWithinWorkspace(skill.filePath, sessionWorkDir, hostWorkDir),
+              )),
+          ...harnessSkills,
+        ],
+      };
+    };
+    const createResourceLoader = (
+      overrides: Pick<
+        PiResourceLoaderOptions,
+        'skillsOverride' | 'appendSystemPromptOverride'
+      >,
+    ) =>
       new DefaultResourceLoader({
         ...resourceLoaderOptions,
         cwd: sessionWorkDir,
@@ -934,41 +996,60 @@ export async function createPiSession(
         settingsManager,
         extensionFactories,
         additionalExtensionPaths,
-        appendSystemPromptOverride:
-          resourceLoaderOptions.appendSystemPromptOverride ?? (() => []),
-        // Pi runs in the host process. Keep stock safe defaults unless callers
-        // explicitly opt into raw SDK resource loading.
-        noExtensions:
-          resourceLoaderOptions.noExtensions ??
-          !(input.settings.enableExtensions ?? false),
-        noThemes:
-          resourceLoaderOptions.noThemes ??
-          !(input.settings.enableThemes ?? false),
-        noPromptTemplates:
-          resourceLoaderOptions.noPromptTemplates ??
-          !(input.settings.enablePromptTemplates ?? false),
-        skillsOverride: base => {
-          const overridden = userSkillsOverride
-            ? userSkillsOverride(base)
-            : base;
-          return {
-            ...overridden,
-            skills: [
-              ...(input.settings.allowGlobalSkills
-                ? overridden.skills
-                : overridden.skills.filter(skill =>
-                    isWithinWorkspace(
-                      skill.filePath,
-                      sessionWorkDir,
-                      hostWorkDir,
-                    ),
-                  )),
-              ...harnessSkills,
-            ],
-          };
-        },
+        noExtensions,
+        noThemes,
+        noPromptTemplates,
+        ...overrides,
       });
-    await resourceLoader.reload();
+
+    /*
+     * The shared loader is empty, so a session may use it only when its own
+     * would load nothing but context files from above the workspace: an
+     * adapter-owned (empty) agent dir, no Pi config in the workspace mirror,
+     * no harness or global skills, themes and prompt templates off, and no
+     * other raw loader option.
+     */
+    const useEmptyResourceLoader =
+      input.settings.resourceLoader === undefined &&
+      !extensionsPossible &&
+      noThemes &&
+      noPromptTemplates &&
+      input.settings.agentDir === undefined &&
+      input.settings.settingsManager === undefined &&
+      harnessSkills.length === 0 &&
+      !(input.settings.allowGlobalSkills ?? false) &&
+      Object.keys(resourceLoaderOptions).every(key =>
+        SHAREABLE_RESOURCE_LOADER_OPTIONS.has(key),
+      ) &&
+      !(await hostWorkspaceHasPiConfig(hostWorkDir));
+
+    let resourceLoader: ResourceLoader;
+    if (useEmptyResourceLoader) {
+      resourceLoader = new PiSharedResourceLoaderView(
+        pi,
+        await acquireEmptyResourceLoader(pi),
+        {
+          cwd: sessionWorkDir,
+          agentDir: hostAgentDir,
+          appendSystemPromptOverride,
+          // The view applies the append override on top of either loader.
+          createPrivateLoader: () =>
+            createResourceLoader({
+              skillsOverride: sessionSkillsOverride,
+              appendSystemPromptOverride: sections => sections,
+            }),
+          workspaceHasPiConfig: () => hostWorkspaceHasPiConfig(hostWorkDir),
+        },
+      );
+    } else {
+      resourceLoader =
+        input.settings.resourceLoader ??
+        createResourceLoader({
+          skillsOverride: sessionSkillsOverride,
+          appendSystemPromptOverride,
+        });
+      await resourceLoader.reload();
+    }
 
     // Fail loudly when a supplied extension does not load. Silently continuing
     // without an auth/provider extension would run with the wrong credentials.
