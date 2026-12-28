@@ -693,6 +693,46 @@ describe('check', () => {
     });
   });
 
+  it('reports the pool once, after all of its accounts', async () => {
+    const { accounts, add, eventTypes, fake } = setup();
+    await add('a');
+    await add('b');
+    eventTypes();
+    const use = async (a: number, b: number) => {
+      const resetsAt = new Date(Date.now() + HOUR);
+      fake.quota.set('a', { usedPercent: a, resetsAt });
+      fake.quota.set('b', { usedPercent: b, resetsAt });
+      await accounts.check();
+      return eventTypes();
+    };
+
+    await expect(use(100, 100)).resolves.toEqual([
+      'account.exhausted',
+      'account.exhausted',
+      'pool.empty',
+    ]);
+    await expect(use(100, 5)).resolves.toEqual([
+      'account.recovered',
+      'pool.recovered',
+    ]);
+  });
+
+  it('reads all accounts once per pool, not once per account', async () => {
+    const rowsPerAccount = async (count: number) => {
+      const { accounts, counts, seed } = setup();
+      await seed(count);
+      counts.reset();
+      const { failures, pool } = await accounts.check();
+      expect(failures).toEqual([]);
+      expect(pool).toMatchObject({ usable: count, total: count });
+      return counts.rows / count;
+    };
+    // A read of all accounts per account would grow with their number.
+    expect(await rowsPerAccount(100)).toBeLessThanOrEqual(
+      await rowsPerAccount(10),
+    );
+  });
+
   it('records when it ran and skips disabled accounts', async () => {
     const { accounts, actor, add, fake } = setup();
     const { id } = await add('a');

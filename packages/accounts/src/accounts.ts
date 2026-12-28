@@ -313,7 +313,11 @@ export function createAccounts<W extends string = string>(
   const failover = validateFailoverPolicy(options.failover);
   const thresholds = quotaAlerts && validateQuotaAlerts(quotaAlerts);
   const validateWorkload = limits && validateLimits(limits);
-  const db = openDatabase({ ...options, ensureSchema });
+  const db = openDatabase({
+    ...options,
+    ensureSchema,
+    limited: limits !== undefined,
+  });
   const store = createPostgresCredentialStore({
     pool,
     encryptionKey,
@@ -348,7 +352,8 @@ export function createAccounts<W extends string = string>(
           name: keyOf(row.id),
           pool,
           limits: limitsInForce(limits, row),
-          ensureSchema,
+          // `db` creates the limiter tables with the others, once per process.
+          ensureSchema: false,
           tablePrefix: options.concurrencyTablePrefix,
           async reserveStart(request) {
             const start = await db.reserveStart(row.id, request);
@@ -415,9 +420,13 @@ export function createAccounts<W extends string = string>(
   /**
    * Send the event for the account's current state, once across processes.
    * The database remembers the last state sent, and a failed `onEvent`
-   * restores it.
+   * restores it. Then the same for its pool, unless `withPool` is `false`:
+   * `check()` does that once per provider.
    */
-  const announce = async (accountId: string): Promise<void> => {
+  const announce = async (
+    accountId: string,
+    { withPool = true }: AnnounceOptions = {},
+  ): Promise<void> => {
     const row = await find(accountId);
     if (row.disabledAt) return;
     const state = announcedStateOf(row);
@@ -434,7 +443,7 @@ export function createAccounts<W extends string = string>(
       }
     }
     await announceThresholds(accountId);
-    await announcePool(row.provider);
+    if (withPool) await announcePool(row.provider);
   };
 
   /**
@@ -510,14 +519,18 @@ export function createAccounts<W extends string = string>(
     }
   };
 
-  const recordQuota = (accountId: string, reading: QuotaReading) =>
-    recordWindows(accountId, windowsOf(reading), reading.plan);
+  const recordQuota = (
+    accountId: string,
+    reading: QuotaReading,
+    announcing?: AnnounceOptions,
+  ) => recordWindows(accountId, windowsOf(reading), reading.plan, announcing);
 
   /** Stores the windows that are still known, and the one `quota` reports. */
   const recordWindows = async (
     accountId: string,
     reported: StoredWindow[],
     plan?: string,
+    announcing?: AnnounceOptions,
   ) => {
     const windows = reported.filter(isKnown);
     const blocking = blockingOf(windows);
@@ -530,7 +543,7 @@ export function createAccounts<W extends string = string>(
       exhaustedUntil: blocking ? new Date(deadlineOf(blocking)) : null,
       ...(plan ? { plan } : {}),
     });
-    await announce(accountId);
+    await announce(accountId, announcing);
   };
 
   /**
@@ -538,14 +551,18 @@ export function createAccounts<W extends string = string>(
    * stored login is not the one that was refused, because another process
    * refreshed it or a person reconnected it.
    */
-  const loseLogin = async (accountId: string, refused: string | undefined) => {
+  const loseLogin = async (
+    accountId: string,
+    refused: string | undefined,
+    announcing?: AnnounceOptions,
+  ) => {
     const row = await find(accountId);
     const stored = await store.withLock(keyOf(accountId), current =>
       Promise.resolve({ result: oauthOf(current, row.provider)?.refresh }),
     );
     if (stored !== refused) return;
     await db.setLoginLost(accountId, row.loginVersion);
-    await announce(accountId);
+    await announce(accountId, announcing);
   };
 
   const credentials: Accounts<W>['credentials'] = ({ workload } = {}) => {
@@ -559,12 +576,24 @@ export function createAccounts<W extends string = string>(
     };
   };
 
-  /** Runs on the account now: known in this process, or in all of them. */
-  const demandOf = async (row: AccountRow): Promise<number> => {
-    const stats = await limiterOf(row)?.stats();
-    return Math.max(
-      inFlight.get(row.id) ?? 0,
-      stats ? stats.active + stats.queued : 0,
+  /**
+   * Runs on each account now: known in this process, or in all of them. One
+   * query for all accounts, instead of one `stats()` transaction per account.
+   */
+  const demandsOf = async (
+    rows: readonly AccountRow[],
+  ): Promise<Map<string, number>> => {
+    const shared =
+      limits && rows.length > 0
+        ? await db.demands(rows.map(row => keyOf(row.id)))
+        : undefined;
+    // Read after the query: a run that got an account meanwhile may have no
+    // entry in the database yet.
+    return new Map(
+      rows.map(row => [
+        row.id,
+        Math.max(inFlight.get(row.id) ?? 0, shared?.get(keyOf(row.id)) ?? 0),
+      ]),
     );
   };
 
@@ -606,16 +635,16 @@ export function createAccounts<W extends string = string>(
       return lease ?? acquire(request, workload);
     }
     const unpaused = candidates.filter(row => !isFuture(row.pausedUntil));
+    const preferred = unpaused.length ? unpaused : candidates;
+    const demands = await demandsOf(preferred);
     const pickedId = await pickCandidate(
-      await Promise.all(
-        (unpaused.length ? unpaused : candidates).map(async candidate => ({
-          id: candidate.id,
-          usedPercent: usedPercentOf(candidate),
-          resetsAt: knownWindowsOf(candidate).at(-1)?.resetsAt ?? null,
-          demand: await demandOf(candidate),
-          maxConcurrent: limiterOf(candidate)?.maxConcurrent,
-        })),
-      ),
+      preferred.map(candidate => ({
+        id: candidate.id,
+        usedPercent: usedPercentOf(candidate),
+        resetsAt: knownWindowsOf(candidate).at(-1)?.resetsAt ?? null,
+        demand: demands.get(candidate.id) ?? 0,
+        maxConcurrent: limiterOf(candidate)?.maxConcurrent,
+      })),
       {
         strategy,
         maxConcurrent: limits?.maxConcurrent,
@@ -827,7 +856,10 @@ export function createAccounts<W extends string = string>(
     }
   };
 
-  const checkAccount = async (row: AccountRow): Promise<void> => {
+  const checkAccount = async (
+    row: AccountRow,
+    announcing?: AnnounceOptions,
+  ): Promise<void> => {
     const provider = providerOf(row.provider);
     const readQuota = (credential: OAuthCredential) =>
       provider.readQuota(credential, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
@@ -853,12 +885,12 @@ export function createAccounts<W extends string = string>(
     } catch (error) {
       if (error instanceof LoginRejectedError) {
         await db.setCheckFailed(row.id, 'refused');
-        await loseLogin(row.id, seen.refresh);
+        await loseLogin(row.id, seen.refresh, announcing);
         return;
       }
       if (error instanceof CredentialDecryptError) {
         await db.setUnreadable(row.id);
-        await announce(row.id);
+        await announce(row.id, announcing);
         return;
       }
       // The error itself is reported; a failed note must not replace it.
@@ -868,8 +900,8 @@ export function createAccounts<W extends string = string>(
       throw error;
     }
     await db.setChecked(row.id);
-    if (reading) await recordQuota(row.id, reading);
-    else await announce(row.id);
+    if (reading) await recordQuota(row.id, reading, announcing);
+    else await announce(row.id, announcing);
   };
 
   const list = async (): Promise<AccountsSnapshot> => {
@@ -917,22 +949,32 @@ export function createAccounts<W extends string = string>(
   const check = async (): Promise<CheckResult> => {
     const failures: CheckResult['failures'] = [];
     const rows = await db.accounts();
+    /** The last enabled account of each provider. */
+    const lastOfPool = new Map<string, string>();
     for (const row of rows) {
       if (row.disabledAt) continue;
+      lastOfPool.set(row.provider, row.id);
       try {
-        if (row.loginLostAt) await announce(row.id);
-        else await checkAccount(row);
+        if (row.loginLostAt) await announce(row.id, { withPool: false });
+        else await checkAccount(row, { withPool: false });
       } catch (error) {
         failures.push({ accountId: row.id, error });
       }
     }
-    // Disabled and removed accounts do not announce their pool above.
+    // Each pool once, after its accounts: `announcePool` reads all accounts,
+    // so announcing it for every account would read N² rows. Pools whose
+    // accounts are all disabled or removed are announced too.
     const providersToAnnounce = new Set([
       ...rows.map(row => row.provider),
       ...(await db.providersWithRemovals()),
     ]);
     for (const provider of providersToAnnounce) {
-      await announcePool(provider).catch(() => undefined);
+      try {
+        await announcePool(provider);
+      } catch (error) {
+        const accountId = lastOfPool.get(provider);
+        if (accountId) failures.push({ accountId, error });
+      }
     }
     await db.finishCheck();
     return { ...(await list()), failures };
@@ -1323,6 +1365,11 @@ export function createAccounts<W extends string = string>(
     handler: handlerOptions => createHandler(accounts, handlerOptions),
   };
   return accounts;
+}
+
+interface AnnounceOptions {
+  /** Announce the account's pool too. Defaults to `true`. */
+  withPool?: boolean;
 }
 
 interface PendingLogin {

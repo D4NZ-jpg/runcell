@@ -19,32 +19,56 @@ import {
 const sql = new PGlite();
 let setups = 0;
 
-/** A pool with one connection, so a nested checkout deadlocks the test. */
-function createPool(): PostgresPool {
+/** Queries run and rows returned since the last `reset()`. */
+export interface QueryCounts {
+  queries: number;
+  rows: number;
+  reset(): void;
+}
+
+/**
+ * A pool with one connection, so a nested checkout deadlocks the test. It
+ * counts its queries, so a test can see how many an operation runs.
+ */
+function createPool(): { pool: PostgresPool; counts: QueryCounts } {
   let tail: Promise<void> = Promise.resolve();
-  return {
+  const counts: QueryCounts = {
+    queries: 0,
+    rows: 0,
+    reset() {
+      counts.queries = 0;
+      counts.rows = 0;
+    },
+  };
+  const pool: PostgresPool = {
     async connect() {
       const previous = tail;
       let release: () => void = () => undefined;
       tail = new Promise(resolve => (release = resolve));
       await previous;
       return {
-        query: async (text, params) => ({
-          rows: (
-            await sql.query<Record<string, unknown>>(text, [...(params ?? [])])
-          ).rows,
-        }),
+        query: async (text, params) => {
+          counts.queries += 1;
+          const { rows } = await sql.query<Record<string, unknown>>(text, [
+            ...(params ?? []),
+          ]);
+          counts.rows += rows.length;
+          return { rows };
+        },
         release,
       };
     },
   };
+  return { pool, counts };
 }
 
 /** A pool and tables that no other test uses. */
 export function createDatabase() {
   setups += 1;
+  const { pool, counts } = createPool();
   return {
-    pool: createPool(),
+    pool,
+    counts,
     table: `accounts_${setups}`,
     credentialsTable: `credentials_${setups}`,
     concurrencyTablePrefix: `concurrency_${setups}`,
@@ -199,7 +223,7 @@ export function createProvider(id = 'fake') {
 }
 
 export function setup(options: Partial<AccountsOptions> = {}) {
-  const database = createDatabase();
+  const { counts, ...database } = createDatabase();
   const fake = createProvider();
   const events: AccountsEvent[] = [];
   const base: AccountsOptions = {
@@ -216,6 +240,7 @@ export function setup(options: Partial<AccountsOptions> = {}) {
   return {
     accounts,
     actor,
+    counts,
     events,
     fake,
     sql,
@@ -235,6 +260,26 @@ export function setup(options: Partial<AccountsOptions> = {}) {
         throw new Error(`Login ended as ${JSON.stringify(progress)}`);
       }
       return progress.account;
+    },
+    /** Add many accounts with live logins at once, straight into the tables. */
+    seed: async (count: number) => {
+      await accounts.list(); // Create the tables.
+      const logins = Array.from({ length: count }, (_, index) => {
+        const identity = `seed-${index + 1}`;
+        return { identity, blob: { fake: fake.issue(identity) } };
+      });
+      await sql.query(
+        `INSERT INTO ${database.table} (id, provider, name, identity, plan, refreshed_at)
+         SELECT 'account-' || identity, 'fake', identity, identity, 'pro', now()
+         FROM jsonb_array_elements_text($1::jsonb) AS identity`,
+        [JSON.stringify(logins.map(({ identity }) => identity))],
+      );
+      await sql.query(
+        `INSERT INTO ${database.credentialsTable} (key, blob)
+         SELECT 'account:account-' || (login ->> 'identity'), login -> 'blob'
+         FROM jsonb_array_elements($1::jsonb) AS login`,
+        [JSON.stringify(logins)],
+      );
     },
     statuses: async () => {
       const { accounts: all } = await accounts.list();
