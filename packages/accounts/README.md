@@ -460,12 +460,14 @@ await accounts.remove(accountId, { actor, confirm: 'prod-1' });
   account is left. The account's `pausedUntil` says when that pause ends,
   also while the status shows that the quota is used up or the login is
   lost. `resume` ends the pause, and a pause that the provider asked for as
-  well.
+  well. A run that already has the account keeps it, as with `disable`.
+  Processes on earlier versions do not apply the pause.
 - `remove` deletes the account and its login. `confirm` must be the name of
   the account; otherwise it rejects with `RemoveRefusedError`, whose `reason`
   is `wrong_name`. It also refuses with `in_use` while a run in any process
   holds the login, unless the account is disabled: then runs that hold its
-  login fail at their next request and cannot write it back. Runs count
+  login fail at their next request and cannot write it back. During a
+  database outage, a run can still use the login that it read before. Runs count
   from the moment they get the login until they give it back, so a process
   that stopped without doing so keeps the account in use. Disable such an
   account to remove it anyway. Processes on earlier versions do not count
@@ -560,8 +562,8 @@ of that account: new processes show it as one window until one of them reads
 the account's quota again.
 
 With `ensureSchema: false`, run `accountsSql()` before you deploy this version.
-Without the new columns, runs with `limits` fail, and so do adding and removing
-accounts.
+Without the new columns, `check()`, the actions on an account, adding accounts,
+and runs with `limits` fail, and a `429` does not pause its account.
 
 ## Before you use it
 
