@@ -60,7 +60,10 @@ export interface AccountRow {
 export interface TableOptions {
   table?: string | undefined;
   credentialsTable?: string | undefined;
+  concurrencyTablePrefix?: string | undefined;
 }
+
+const DEFAULT_CONCURRENCY_PREFIX = 'runcell_concurrency';
 
 function statements({
   table = 'runcell_accounts',
@@ -178,9 +181,7 @@ function upgrades(
 }
 
 /** The table definitions, for a migration when `ensureSchema` is `false`. */
-export function accountsSql(
-  options: TableOptions & { concurrencyTablePrefix?: string } = {},
-): string {
+export function accountsSql(options: TableOptions = {}): string {
   return [
     ...statements(options),
     ...upgrades(options.table ?? 'runcell_accounts').map(
@@ -195,12 +196,26 @@ export function accountsSql(
 export function openDatabase({
   pool,
   ensureSchema,
+  limited,
   ...tables
-}: TableOptions & { pool: PostgresPool; ensureSchema: boolean }) {
-  const { table = 'runcell_accounts', credentialsTable } = tables;
+}: TableOptions & {
+  pool: PostgresPool;
+  ensureSchema: boolean;
+  /** Whether accounts have limits, which need the limiter tables. */
+  limited: boolean;
+}) {
+  const {
+    table = 'runcell_accounts',
+    credentialsTable,
+    concurrencyTablePrefix = DEFAULT_CONCURRENCY_PREFIX,
+  } = tables;
   const accounts = quote(table);
   const state = quote(`${table}_state`);
   const credentials = quote(credentialsTable ?? 'runcell_credentials');
+  // Built here so that a prefix the limiter would reject fails at once.
+  const limiterSchema = limited
+    ? postgresConcurrencySchemaSql(concurrencyTablePrefix)
+    : [];
   let ensured: Promise<void> | undefined;
 
   const run = async (
@@ -262,6 +277,31 @@ export function openDatabase({
         for (const { exists, statement } of upgrades(table)) {
           const { rows } = await client.query(exists.sql, exists.params);
           if (rows.length === 0) await client.query(statement);
+        }
+        if (!limited) return;
+        // Once per process here, instead of once per account limiter. Other
+        // limiters create the same tables under this lock of
+        // `@runcell/postgres-concurrency`, which never takes ours, so the
+        // two locks cannot deadlock.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          `runcell-concurrency-schema:${concurrencyTablePrefix}`,
+        ]);
+        // Creating an index needs the owner of its table, also when it exists.
+        // A role that only uses the tables must get past this.
+        const {
+          rows: [limiterTables],
+        } = await client.query(
+          `SELECT to_regclass($1::text) IS NOT NULL AND EXISTS (
+             SELECT 1 FROM pg_index
+             WHERE indrelid = to_regclass($2::text) AND NOT indisprimary
+           ) AS exist`,
+          ['limiters', 'entries'].map(name =>
+            quote(`${concurrencyTablePrefix}_${name}`),
+          ),
+        );
+        if (limiterTables?.exist) return;
+        for (const statement of limiterSchema) {
+          await client.query(statement);
         }
       });
     })().catch((error: unknown) => {
@@ -416,6 +456,26 @@ export function openDatabase({
         `max_concurrent IS DISTINCT FROM $2::int
          OR requests_per_minute IS DISTINCT FROM $3::float8`,
       ),
+
+    /**
+     * Runs that hold or wait for a slot of each limiter, in one query for
+     * all of them. Same predicate as the limiter's `stats()`.
+     */
+    async demands(limiters: readonly string[]): Promise<Map<string, number>> {
+      const rows = await query(
+        `SELECT limiter, count(*)::int AS n
+         FROM ${quote(`${concurrencyTablePrefix}_entries`)}
+         WHERE limiter IN (SELECT jsonb_array_elements_text($1::jsonb))
+           AND (
+             (state = 'granted' AND lease_expires_at > now()) OR
+             (state = 'waiting' AND heartbeat_expires_at > now()
+               AND (wait_deadline IS NULL OR wait_deadline > now()))
+           )
+         GROUP BY limiter`,
+        [JSON.stringify(limiters)],
+      );
+      return new Map(rows.map(row => [String(row.limiter), Number(row.n)]));
+    },
 
     /** Pause until `until`. `null` resumes, ending a provider's pause too. */
     setAdminPaused: (id: string, until: Date | null) =>

@@ -20,6 +20,7 @@ import {
 } from './testing.fixture.js';
 
 let requests = 0;
+const request = () => ({ provider: 'fake', runId: 'run', triedKeys: [] });
 
 /** The limiter of the account that a new run gets. */
 async function limiterOf(accounts: Accounts, workload?: string) {
@@ -255,7 +256,12 @@ describe('limits', () => {
         };
       },
     };
-    const db = openDatabase({ ...tables, pool: slowed, ensureSchema: false });
+    const db = openDatabase({
+      ...tables,
+      pool: slowed,
+      ensureSchema: false,
+      limited: true,
+    });
     const request = {
       spacingMs: 10,
       burstMs: 0,
@@ -350,6 +356,81 @@ describe('limits', () => {
     await expect(after.start()).resolves.toBeDefined();
   });
 
+  it.each([10, 200])(
+    'picks one of %i accounts with three queries',
+    async count => {
+      const { accounts, counts, seed } = setup({
+        limits: { maxConcurrent: 4 },
+      });
+      await seed(count);
+      const pool = poolOf(accounts);
+
+      for (let turn = 0; turn < 2; turn += 1) {
+        counts.reset();
+        const lease = await pool.acquire(request());
+        // The accounts, the demand on all of them at once, and the count of
+        // runs on the one that was picked.
+        expect(counts).toMatchObject({ queries: 3, rows: count + 1 });
+        await lease.release({});
+      }
+    },
+  );
+
+  it('skips an account whose slot another process holds', async () => {
+    const { accounts, add, another } = setup({
+      limits: { maxConcurrent: 1 },
+      strategy: 'fill-first',
+    });
+    const { id: first } = await add('a');
+    await add('b');
+    const busy = await limiterOf(accounts);
+    await busy.start();
+
+    // This process has no runs, so it learns the demand from the database.
+    const { lease } = await limiterOf(another());
+    expect(busy.lease.key).toBe(`account:${first}`);
+    expect(lease.key).not.toBe(busy.lease.key);
+  });
+
+  it('reports a lost connection once, and picks again on the next run', async () => {
+    const database = createDatabase();
+    /** Fails the next demand query. */
+    let failure: Error | undefined;
+    const pool: PostgresPool = {
+      async connect() {
+        const client = await database.pool.connect();
+        return {
+          query: (text, params) => {
+            if (failure && text.includes('GROUP BY limiter')) {
+              const error = failure;
+              failure = undefined;
+              return Promise.reject(error);
+            }
+            return client.query(text, params);
+          },
+          release: () => {
+            client.release();
+          },
+        };
+      },
+    };
+    const { accounts, add } = setup({
+      ...database,
+      pool,
+      limits: { maxConcurrent: 2 },
+    });
+    const { id } = await add('a');
+
+    failure = new Error('connection terminated');
+    await expect(poolOf(accounts).acquire(request())).rejects.toThrow(
+      'connection terminated',
+    );
+    // The pool has one connection: a leaked one would hang this.
+    const lease = await poolOf(accounts).acquire(request());
+    expect(lease.key).toBe(`account:${id}`);
+    await lease.release({});
+  });
+
   it('reports wrong settings at once', () => {
     expect(() => setup({ limits: { maxConcurrent: 0 } })).toThrow(
       ConcurrencyConfigError,
@@ -357,6 +438,12 @@ describe('limits', () => {
     expect(() =>
       setup({ limits: { maxConcurrent: 1, requestsPerMinute: 0 } }),
     ).toThrow('requestsPerMinute');
+    expect(() =>
+      setup({
+        limits: { maxConcurrent: 1 },
+        concurrencyTablePrefix: 'x'.repeat(55),
+      }),
+    ).toThrow(ConcurrencyConfigError);
     expect(() =>
       setup({ limits: { maxConcurrent: 1, burstSeconds: -1 } }),
     ).toThrow('burstSeconds');

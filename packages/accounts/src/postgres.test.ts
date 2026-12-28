@@ -1,3 +1,4 @@
+import { createPostgresConcurrencyLimiter } from '@runcell/postgres-concurrency';
 import {
   createPostgresCredentialStore,
   type PostgresPool,
@@ -161,10 +162,33 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
             ...tables,
           }).list(),
         ).resolves.toMatchObject({ accounts: [{ name: 'b' }, { name: 'c' }] });
+
+        // The same with limits, whose tables the owner created as well.
+        const concurrencyTablePrefix = `accounts_l_${stamp}`;
+        await pool.query(accountsSql({ ...tables, concurrencyTablePrefix }));
+        await pool.query(
+          `GRANT SELECT, INSERT, UPDATE, DELETE
+           ON "${concurrencyTablePrefix}_limiters", "${concurrencyTablePrefix}_entries" TO "${role}"`,
+        );
+        const limited = createAccounts({
+          pool: appPool,
+          encryptionKey: 'secret',
+          ...tables,
+          concurrencyTablePrefix,
+          limits: { maxConcurrent: 1 },
+        });
+        await expect(limited.list()).resolves.toMatchObject({
+          accounts: [{ name: 'b' }, { name: 'c' }],
+        });
+        await expect(limited.stats()).resolves.toMatchObject([
+          { active: 0 },
+          { active: 0 },
+        ]);
       } finally {
         await appPool.end();
         await pool.query(
-          `DROP TABLE IF EXISTS "${table}", "${tables.credentialsTable}", "${table}_state"`,
+          `DROP TABLE IF EXISTS "${table}", "${tables.credentialsTable}", "${table}_state",
+             "accounts_l_${stamp}_limiters", "accounts_l_${stamp}_entries"`,
         );
         if (hasRole) {
           await pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
@@ -331,6 +355,165 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
         `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state"`,
       );
       await Promise.all([poolA.end(), poolB.end()]);
+    }
+  }, 30_000);
+
+  it('creates the limiter tables once when accounts and other limiters start together', async () => {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString, max: 40 });
+    const prefix = `accounts_limiter_race_${Date.now()}`;
+    try {
+      for (let round = 0; round < 10; round += 1) {
+        const limiters = `${prefix}_${round}_l`;
+        const tables = [`${prefix}_${round}_a`, `${prefix}_${round}_b`];
+        const credentialsTable = `${prefix}_${round}_c`;
+        const results = await Promise.allSettled(
+          Array.from({ length: 6 }, (_, index) => [
+            ...tables.map(table =>
+              createAccounts({
+                pool,
+                encryptionKey: 'secret',
+                table,
+                credentialsTable,
+                concurrencyTablePrefix: limiters,
+                limits: { maxConcurrent: 1 },
+              }).list(),
+            ),
+            createPostgresConcurrencyLimiter({
+              db: pool,
+              name: `agent-${index}`,
+              tablePrefix: limiters,
+              maxConcurrent: 1,
+            }).stats(),
+          ]).flat(),
+        );
+        expect(
+          results.flatMap(result =>
+            result.status === 'rejected' ? [String(result.reason)] : [],
+          ),
+        ).toEqual([]);
+        const created = tables.flatMap(table => [table, `${table}_state`]);
+        await pool.query(
+          `DROP TABLE ${[
+            ...created,
+            credentialsTable,
+            `${limiters}_limiters`,
+            `${limiters}_entries`,
+          ]
+            .map(table => `"${table}"`)
+            .join(', ')}`,
+        );
+      }
+    } finally {
+      await pool.end();
+    }
+  }, 60_000);
+
+  it('leaves limiter tables of another role alone without limits', async () => {
+    const { default: pg } = await import('pg');
+    const owner = new pg.Pool({ connectionString, max: 1 });
+    const table = `accounts_owner_${Date.now()}`;
+    const role = `${table}_role`;
+    const app = new pg.Pool({
+      connectionString,
+      max: 2,
+      options: `-c role=${role}`,
+    });
+    try {
+      await createPostgresConcurrencyLimiter({
+        db: owner,
+        name: 'agent',
+        tablePrefix: `${table}_l`,
+        maxConcurrent: 1,
+      }).stats();
+      await owner.query(`CREATE ROLE "${role}"`);
+      await owner.query(`GRANT USAGE, CREATE ON SCHEMA public TO "${role}"`);
+
+      const accounts = createAccounts({
+        pool: app,
+        encryptionKey: 'secret',
+        table,
+        credentialsTable: `${table}_c`,
+        concurrencyTablePrefix: `${table}_l`,
+      });
+      await expect(accounts.list()).resolves.toMatchObject({ accounts: [] });
+    } finally {
+      await app.end();
+      await owner.query(`DROP OWNED BY "${role}"`);
+      await owner.query(`DROP ROLE "${role}"`);
+      await owner.query(
+        `DROP TABLE IF EXISTS "${table}_l_limiters", "${table}_l_entries"`,
+      );
+      await owner.end();
+    }
+  }, 30_000);
+
+  it('sees a run that got an account while it asked the database', async () => {
+    const { default: pg } = await import('pg');
+    const real = new pg.Pool({ connectionString, max: 4 });
+    const table = `accounts_pick_${Date.now()}`;
+    const fake = createProvider();
+    const actor = 'dan';
+    /** Holds back the answer to the first question for the demand. */
+    let answer: () => void = () => undefined;
+    const held = new Promise<void>(resolve => {
+      answer = resolve;
+    });
+    let asked: () => void = () => undefined;
+    const isAsked = new Promise<void>(resolve => {
+      asked = resolve;
+    });
+    let questions = 0;
+    const pool: PostgresPool = {
+      connect: async () => {
+        const client = await real.connect();
+        return {
+          query: async (sql, params) => {
+            const { rows } = await client.query<Record<string, unknown>>(sql, [
+              ...(params ?? []),
+            ]);
+            if (sql.includes('GROUP BY limiter') && (questions += 1) === 1) {
+              asked();
+              await held;
+            }
+            return { rows };
+          },
+          release: () => {
+            client.release();
+          },
+        };
+      },
+    };
+    const accounts = createAccounts({
+      pool,
+      encryptionKey: 'secret',
+      providers: [fake.provider],
+      table,
+      credentialsTable: `${table}_c`,
+      concurrencyTablePrefix: `${table}_l`,
+      limits: { maxConcurrent: 1 },
+      strategy: 'fill-first',
+    });
+    try {
+      for (const name of ['a', 'b']) {
+        fake.approve(name);
+        const { loginId } = await accounts.startLogin({ name }, { actor });
+        await accounts.pollLogin(loginId, { actor });
+      }
+      const acquire = (runId: string) =>
+        poolOf(accounts).acquire({ provider: 'fake', runId, triedKeys: [] });
+      const slow = acquire('slow');
+      await isAsked;
+      // Gets the first account. No request yet, so the database has no entry.
+      const quick = await acquire('quick');
+      answer();
+      expect((await slow).key).not.toBe(quick.key);
+    } finally {
+      await real.query(
+        `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state",
+           "${table}_l_limiters", "${table}_l_entries"`,
+      );
+      await real.end();
     }
   }, 30_000);
 
