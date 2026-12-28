@@ -1199,6 +1199,11 @@ export async function createPiSession(
 
     const turnPromise = (async () => {
       let terminalError: string | undefined;
+      // Text deltas are already with the consumer and cannot be retracted, so
+      // once a failed attempt has streamed any, a retry cannot save the turn:
+      // its result would be the partial text followed by the full answer.
+      let attemptStreamedText = false;
+      let failedAttemptStreamedText = false;
       const session = piSession!;
 
       // We subscribed in rebuild, but the translator may need to detect
@@ -1206,11 +1211,24 @@ export async function createPiSession(
       const unsubErr = session.subscribe(raw => {
         const ev = parseNativeEvent(raw);
         if (!ev) return;
+        if (ev.type === 'message_start' && ev.message?.role === 'assistant') {
+          attemptStreamedText = false;
+        } else if (
+          ev.type === 'message_update' &&
+          ev.assistantMessageEvent?.type === 'text_delta' &&
+          ev.assistantMessageEvent.delta
+        ) {
+          attemptStreamedText = true;
+        }
         if (ev.type === 'auto_retry_start') {
           // Pi is retrying the attempt whose `stopReason: 'error'` we just
           // latched. The retry's own `message_end` / `auto_retry_end` decides
           // the turn's outcome, so a recovered transient must not fail the run.
-          terminalError = undefined;
+          // Reasoning and tool calls do not block this: a partial reasoning
+          // block is closed on its own and never reaches the result text, and
+          // Pi runs no tools from a failed message.
+          failedAttemptStreamedText ||= attemptStreamedText;
+          if (!failedAttemptStreamedText) terminalError = undefined;
           return;
         }
         if (ev.type === 'auto_retry_end' && ev.success === false) {
