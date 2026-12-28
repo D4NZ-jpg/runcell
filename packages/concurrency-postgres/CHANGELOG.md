@@ -20,14 +20,19 @@ the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   `queueEntryTtlMs`.
 - A check that grants no slot does not wait for the database's disk. Thus, a
   slow disk does not extend its locks.
-- During a rolling deploy from 0.1.1 or earlier, keep `leaseTtlMs` at 5000 or
-  more. With 1500, more waiting requests failed while old and new workers ran
-  together. If you need a shorter value, stop the old workers first.
+- During a rolling deploy from 0.1.1 or earlier, keep `leaseTtlMs` and
+  `queueEntryTtlMs` at 5000 or more. With a `leaseTtlMs` of 1500, more waiting
+  requests failed while old and new workers ran together. If you need a shorter
+  value for one of them, stop the old workers before the new ones start.
 
 ### Fixed
 
-- A waiting request ends when it is cancelled or when its wait limit passes,
-  also if the database does not answer.
+- A request that is already in the queue ends when it is cancelled or when its
+  wait limit passes, also if the database does not answer. Until the database
+  answers, each request can use up to two connections, including its
+  cancellation.
+- A request whose wait limit passed does not get a slot, and does not count for
+  `maxQueued`, after another worker held the limiter's row lock for a long time.
 - A new request is not lost when it waits for the limiter's row lock longer
   than `queueEntryTtlMs`.
 

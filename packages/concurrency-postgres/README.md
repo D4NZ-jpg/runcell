@@ -80,11 +80,19 @@ takes these options:
 - A database error rejects the operation. A waiting request rejects when
   two checks in a row fail. RunCell then fails the run closed with
   `ConcurrencyLimiterError`.
-- If the database does not answer, a waiting request still ends when it is
-  cancelled or when its wait limit passes. It can end late by up to
-  `pollIntervalMs` plus the lesser of `leaseTtlMs` and `queueEntryTtlMs`.
-  Checks without an answer use at most one connection for each request that
-  waited.
+- If the database does not answer, a request that is already in the queue
+  still ends when it is cancelled or when its wait limit passes. It can end
+  late by up to `pollIntervalMs` plus the lesser of `leaseTtlMs` and
+  `queueEntryTtlMs`. A request that is not in the queue yet waits for the
+  database.
+- While the database does not answer, the limiter uses up to two connections
+  for each request that waited: one for a check and one for its
+  cancellation.
+- If a stopped worker holds the limiter's row lock, new requests, released
+  slots and cancelled requests wait for that lock, and each one holds a
+  connection. When the wait limit of a queued request passes, its
+  cancellation stops after 250 ms without the lock. If your application must
+  always get a connection, give the limiter its own pool.
 
 ## Migrations
 

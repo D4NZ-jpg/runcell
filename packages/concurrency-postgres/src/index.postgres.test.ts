@@ -447,6 +447,103 @@ describe.runIf(Boolean(pgUrl))(
       await free();
     }, 30_000);
 
+    it('leaves connections for other queries when requests time out behind a held row lock', async () => {
+      const { default: pg } = await import('pg');
+      const shared = new pg.Pool({ connectionString: pgUrl, max: 10 });
+      const blocker = await db.connect();
+      try {
+        const { tablePrefix, other, free, rejections } = await startWaiters(
+          15,
+          shared,
+          { queueEntryTtlMs: 1_500 },
+          undefined,
+          2_000,
+        );
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT fingerprint FROM "${tablePrefix}_limiters" FOR UPDATE`,
+        );
+        const errors = await rejections();
+        expect(errors).toHaveLength(15);
+        for (const error of errors) {
+          expect(error).toBeInstanceOf(ConcurrencyTimeoutError);
+        }
+        const answer = await Promise.race([
+          shared
+            .query<{ n: number }>('SELECT 1 AS n')
+            .then(result => result.rows),
+          new Promise(resolve => setTimeout(resolve, 2_000, 'no connection')),
+        ]);
+        await blocker.query('COMMIT');
+        expect(answer).toEqual([{ n: 1 }]);
+        await free();
+        await other.release(await other.acquire(request(5_000)));
+        expect(await other.stats()).toMatchObject({ active: 0, queued: 0 });
+      } finally {
+        blocker.release(true);
+        await shared.end();
+      }
+    }, 30_000);
+
+    it.each(['free', 'taken'])(
+      'ignores a request that timed out behind a held row lock when the slot is %s',
+      async slot => {
+        const tablePrefix = freshPrefix();
+        const worker = createPostgresConcurrencyLimiter({
+          db,
+          name: 'shared',
+          tablePrefix,
+          maxConcurrent: 1,
+          maxQueued: 1,
+          pollIntervalMs: 20,
+          queueEntryTtlMs: 1_500,
+        });
+        const held = await worker.acquire(request());
+        const left = Promise.allSettled([worker.acquire(request(1_000))]);
+        await expect.poll(async () => (await worker.stats()).queued).toBe(1);
+        const blocker = await db.connect();
+        try {
+          await blocker.query('BEGIN');
+          await blocker.query(
+            `SELECT fingerprint FROM "${tablePrefix}_limiters" FOR UPDATE`,
+          );
+          // This transaction starts before the first request times out, so its
+          // `now()` is earlier than that request's deadline.
+          const next = worker.acquire(request());
+          const settled = Promise.allSettled([next]);
+          expect(await left).toMatchObject([
+            { reason: expect.any(ConcurrencyTimeoutError) as unknown },
+          ]);
+          // The cancellation stops its wait for the lock.
+          await new Promise(resolve => setTimeout(resolve, 1_000));
+          if (slot === 'free') {
+            await db.query(
+              `DELETE FROM "${tablePrefix}_entries" WHERE id = $1`,
+              [held.id],
+            );
+          }
+          await blocker.query('COMMIT');
+          if (slot === 'taken') {
+            await expect
+              .poll(async () => (await worker.stats()).queued)
+              .toBe(1);
+            await worker.release(held);
+          }
+          expect(
+            await Promise.race([
+              settled,
+              new Promise(resolve => setTimeout(resolve, 5_000, 'no slot')),
+            ]),
+          ).toMatchObject([{ status: 'fulfilled' }]);
+          expect(await worker.stats()).toMatchObject({ active: 1, queued: 0 });
+          await worker.release(await next);
+        } finally {
+          blocker.release(true);
+        }
+      },
+      30_000,
+    );
+
     it('hangs at most one check for each request that waits', async () => {
       const hang = hanging();
       const { free, granted, rejections } = await startWaiters(3, hang.pool, {

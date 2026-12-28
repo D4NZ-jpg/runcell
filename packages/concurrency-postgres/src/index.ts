@@ -149,6 +149,9 @@ function tables(prefix: string) {
 
 const DEFAULT_PREFIX = 'runcell_concurrency';
 
+/** How long the cancellation after an unanswered wait waits for a lock. */
+const CANCEL_LOCK_TIMEOUT_MS = 250;
+
 /**
  * The limiter's schema, as statements to apply in order. Use it as a
  * migration when `ensureSchema` is `false`. Every statement is idempotent.
@@ -377,8 +380,10 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       `DELETE FROM ${t.entries} WHERE limiter = $1 AND state IN ('waiting', 'expired') AND heartbeat_expires_at <= now()`,
       [name],
     );
+    // `clock_timestamp()`: after a long wait for the row lock, `now()` can be
+    // earlier than the deadline of a request that has already left.
     await client.query(
-      `UPDATE ${t.entries} SET state = 'expired' WHERE limiter = $1 AND state = 'waiting' AND wait_deadline <= now()`,
+      `UPDATE ${t.entries} SET state = 'expired' WHERE limiter = $1 AND state = 'waiting' AND wait_deadline <= clock_timestamp()`,
       [name],
     );
 
@@ -497,7 +502,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
                AND state = 'waiting' AND heartbeat_expires_at < now() + ${ms('$2')}
              FOR UPDATE SKIP LOCKED
            )
-         ), commit_mode AS MATERIALIZED (
+         ), commit_mode AS (
            SELECT set_config('synchronous_commit',
              CASE WHEN $3::boolean THEN current_setting('synchronous_commit') ELSE 'off' END, true)
          )
@@ -532,15 +537,22 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   /** Settle the requests whose wait limit passed without a check. */
   const expireLocally = (): void => {
     const now = performance.now();
+    const left: string[] = [];
     for (const [id, { giveUpAt, waitMs }] of waiting) {
       if (now >= giveUpAt) {
         takeWaiter(id)?.resolve({
           started: now,
           row: { state: 'expired', wait_ms: waitMs },
         });
-        // Not awaited: the database may not answer.
-        void cancelEntry(id).catch(() => undefined);
+        left.push(id);
       }
+    }
+    if (left.length > 0) {
+      // Not awaited: the database may not answer. If a stopped worker holds
+      // the row lock, give the connection back. The deadline of these entries
+      // has passed, so the next allocation expires them. A slot that one of
+      // them already has expires after its lease TTL.
+      void cancelEntries(left, CANCEL_LOCK_TIMEOUT_MS).catch(() => undefined);
     }
   };
 
@@ -633,20 +645,25 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       }
     });
 
-  // Remove a queue entry, or return a grant that raced the cancellation.
+  // Remove queue entries, or return grants that raced the cancellation.
   // Works with replaced limits too, but then leaves allocation to the
   // workers that have the current ones.
-  const cancelEntry = (id: string) =>
+  const cancelEntries = (ids: string[], lockTimeoutMs?: number) =>
     transaction(async client => {
+      if (lockTimeoutMs !== undefined) {
+        await client.query(`SET LOCAL lock_timeout = ${lockTimeoutMs}`);
+      }
       const hasCurrentLimits = await lockLimiter(client);
       const { rows } = await client.query(
-        `DELETE FROM ${t.entries} WHERE id = $1 RETURNING state`,
-        [id],
+        `DELETE FROM ${t.entries} WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb)) RETURNING state`,
+        [JSON.stringify(ids)],
       );
-      if (hasCurrentLimits && rows[0]?.state === 'granted') {
+      if (hasCurrentLimits && rows.some(row => row.state === 'granted')) {
         await allocate(client);
       }
     });
+
+  const cancelEntry = (id: string) => cancelEntries([id]);
 
   /** Cancel, but do not wait long for a database that does not answer. */
   const leaveQueue = async (id: string): Promise<void> => {
