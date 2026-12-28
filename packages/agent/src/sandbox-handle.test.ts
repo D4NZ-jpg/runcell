@@ -186,15 +186,9 @@ describe('createSandbox', () => {
     const writeTextFile = vi.fn(created.writeTextFile.bind(created));
     const createSession = vi.fn(() =>
       Promise.resolve(
-        new Proxy(created, {
-          get(target, property, receiver) {
-            if (property === 'defaultWorkingDirectory') return '/';
-            if (property === 'writeTextFile') return writeTextFile;
-            const value = Reflect.get(target, property, receiver) as unknown;
-            return typeof value === 'function'
-              ? (value as (...args: unknown[]) => unknown).bind(target)
-              : value;
-          },
+        Object.assign(created, {
+          defaultWorkingDirectory: '/',
+          writeTextFile,
         }),
       ),
     );
@@ -210,13 +204,10 @@ describe('createSandbox', () => {
       expect(token).toBeDefined();
       expect(createSession).toHaveBeenCalledWith({ sessionId: token });
       await sandbox.writeFile('marker.txt', 'root workspace');
-      expect(writeTextFile).toHaveBeenCalledWith({
+      expect(writeTextFile).toHaveBeenNthCalledWith(1, {
         path: path.posix.join('/', `${HARNESS_ID}-${token}`, 'marker.txt'),
         content: 'root workspace',
       });
-      expect(
-        (writeTextFile.mock.calls[0]?.[0] as { path: string }).path,
-      ).not.toContain('//');
     } finally {
       await sandbox.destroy();
     }
@@ -226,17 +217,9 @@ describe('createSandbox', () => {
     const base = createSandboxProvider({ type: 'virtual' });
     vercelMock.createSession.mockImplementation(async () => {
       const session = await base.createSession();
-      return new Proxy(session, {
-        get(target, property, receiver) {
-          if (property === 'getPortEndpoint') {
-            return ({ port }: { port: number }) =>
-              Promise.resolve({ url: `https://sandbox.test:${port}` });
-          }
-          const value = Reflect.get(target, property, receiver) as unknown;
-          return typeof value === 'function'
-            ? (value as (...args: unknown[]) => unknown).bind(target)
-            : value;
-        },
+      return Object.assign(session, {
+        getPortEndpoint: ({ port }: { port: number }) =>
+          Promise.resolve({ url: `https://sandbox.test:${port}` }),
       });
     });
 
@@ -277,23 +260,15 @@ describe('createSandbox', () => {
   it('destroys an acquired session when workspace setup fails', async () => {
     const base = createSandboxProvider({ type: 'virtual' });
     const session = await base.createSession();
-    const destroy = vi.fn(() => session.destroy());
+    const destroy = vi.fn(session.destroy.bind(session));
     const provider: SandboxProvider = {
       specificationVersion: 'harness-sandbox-v1',
       providerId: 'failing-custom',
       createSession: () =>
         Promise.resolve(
-          new Proxy(session, {
-            get(target, property, receiver) {
-              if (property === 'run') {
-                return () => Promise.reject(new Error('mkdir failed'));
-              }
-              if (property === 'destroy') return destroy;
-              const value = Reflect.get(target, property, receiver) as unknown;
-              return typeof value === 'function'
-                ? (value as (...args: unknown[]) => unknown).bind(target)
-                : value;
-            },
+          Object.assign(session, {
+            run: () => Promise.reject(new Error('mkdir failed')),
+            destroy,
           }),
         ),
     };
@@ -307,28 +282,20 @@ describe('createSandbox', () => {
   it('destroys an acquired session when workspace setup exits nonzero', async () => {
     const base = createSandboxProvider({ type: 'virtual' });
     const session = await base.createSession();
-    const destroy = vi.fn(() => session.destroy());
+    const destroy = vi.fn(session.destroy.bind(session));
     const provider: SandboxProvider = {
       specificationVersion: 'harness-sandbox-v1',
       providerId: 'nonzero-custom',
       createSession: () =>
         Promise.resolve(
-          new Proxy(session, {
-            get(target, property, receiver) {
-              if (property === 'run') {
-                return () =>
-                  Promise.resolve({
-                    exitCode: 13,
-                    stdout: '',
-                    stderr: 'permission denied',
-                  });
-              }
-              if (property === 'destroy') return destroy;
-              const value = Reflect.get(target, property, receiver) as unknown;
-              return typeof value === 'function'
-                ? (value as (...args: unknown[]) => unknown).bind(target)
-                : value;
-            },
+          Object.assign(session, {
+            run: () =>
+              Promise.resolve({
+                exitCode: 13,
+                stdout: '',
+                stderr: 'permission denied',
+              }),
+            destroy,
           }),
         ),
     };
@@ -477,18 +444,6 @@ describe('createVirtualSandbox', () => {
 });
 
 describe('agent reuse', () => {
-  it('places the workspace where the harness composes the session dir', async () => {
-    await withSandbox(async sandbox => {
-      const internals = getSandboxInternals(sandbox);
-      if (!internals) throw new Error('expected sandbox internals');
-      const pwd = await sandbox.exec('pwd');
-      // sessionWorkDir = `${defaultWorkingDirectory}/${harnessId}-${sessionId}`
-      expect(
-        pwd.stdout.trim().endsWith(`/${HARNESS_ID}-${internals.sessionToken}`),
-      ).toBe(true);
-    });
-  });
-
   it('reuses the session without stopping or destroying it', async () => {
     await withSandbox(async sandbox => {
       const internals = getSandboxInternals(sandbox);

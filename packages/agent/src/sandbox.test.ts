@@ -20,6 +20,7 @@ import {
   createSandboxProvider,
   readProcParents,
   resolveSandboxConfig,
+  type HostSandboxOption,
 } from './sandbox.js';
 import { shellQuote } from './shell.js';
 
@@ -50,11 +51,16 @@ async function createHostRoot(name?: string): Promise<string> {
   return rootDir;
 }
 
-async function createHostSession(rootDir: string, sessionId = 'test-session') {
+async function createHostSession(
+  rootDir: string,
+  sessionId = 'test-session',
+  options: Pick<HostSandboxOption, 'env' | 'inheritHostEnv'> = {},
+) {
   const provider = createSandboxProvider({
     type: 'host',
     rootDir,
     isolation: 'external',
+    ...options,
   });
   return provider.createSession({ sessionId });
 }
@@ -204,12 +210,7 @@ describe('resolveSandboxConfig', () => {
 describe('host sandbox provider', () => {
   it('maps the virtual session workspace to rootDir', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
 
     await session.writeTextFile({
       path: '/workspace/pi-test-session/input.txt',
@@ -226,12 +227,7 @@ describe('host sandbox provider', () => {
 
   it('runs commands from the host root and translates visible cwd output', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
 
     const result = await session.run({
       workingDirectory: '/workspace/pi-test-session',
@@ -254,13 +250,9 @@ describe('host sandbox provider', () => {
     // expands env literally, so untranslated values target the host's
     // /workspace instead of rootDir.
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
+    const session = await createHostSession(rootDir, 'test-session', {
       env: { FROM_SETTINGS: '/workspace/pi-test-session/settings-dir' },
     });
-    const session = await provider.createSession({ sessionId: 'test-session' });
 
     // Assert on filesystem effects: stdout is rewritten back to virtual
     // paths for display, so it cannot show the translation.
@@ -289,13 +281,9 @@ describe('host sandbox provider', () => {
     vi.stubEnv('HARMLESS_VAR', 'still-hidden');
 
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
+    const session = await createHostSession(rootDir, 'test-session', {
       env: { OPENAI_API_KEY: 'explicitly-exposed' },
     });
-    const session = await provider.createSession({ sessionId: 'test-session' });
 
     const result = await session.run({
       command:
@@ -310,13 +298,9 @@ describe('host sandbox provider', () => {
     vi.stubEnv('LC_ALL', 'en_US.UTF-8');
 
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
+    const session = await createHostSession(rootDir, 'test-session', {
       env: { FROM_SETTINGS: 'settings', OVERRIDDEN: 'settings' },
     });
-    const session = await provider.createSession({ sessionId: 'test-session' });
 
     const result = await session.run({
       command: 'printf "%s|%s|%s" "$FROM_SETTINGS" "$OVERRIDDEN" "$LC_ALL"',
@@ -330,13 +314,9 @@ describe('host sandbox provider', () => {
     vi.stubEnv('ANTHROPIC_API_KEY', 'sk-secret');
 
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
+    const session = await createHostSession(rootDir, 'test-session', {
       inheritHostEnv: true,
     });
-    const session = await provider.createSession({ sessionId: 'test-session' });
 
     const result = await session.run({
       command: 'printf "%s" "$ANTHROPIC_API_KEY"',
@@ -347,13 +327,9 @@ describe('host sandbox provider', () => {
 
   it('drops opt-in env entries whose value is undefined', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
+    const session = await createHostSession(rootDir, 'test-session', {
       env: { NOT_SET_ON_HOST: undefined, PRESENT: 'yes' },
     });
-    const session = await provider.createSession({ sessionId: 'test-session' });
 
     const result = await session.run({
       command: 'printf "%s|%s" "${NOT_SET_ON_HOST-unset}" "$PRESENT"',
@@ -364,12 +340,7 @@ describe('host sandbox provider', () => {
 
   it('rejects commands when the abort signal is already aborted', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
 
     await expect(
       session.run({
@@ -382,12 +353,7 @@ describe('host sandbox provider', () => {
 
   it('ends the whole process tree when a running command is aborted', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
     const controller = new AbortController();
     const reason = new Error('stop now');
     const kill = vi.spyOn(process, 'kill');
@@ -414,12 +380,7 @@ describe('host sandbox provider', () => {
 
   it('rejects wait() at once when children outlive the shell', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
     const controller = new AbortController();
 
     // The shell exits immediately; the orphaned `sleep` still holds stdout.
@@ -439,12 +400,7 @@ describe('host sandbox provider', () => {
 
   it('force-kills descendants that ignore SIGTERM after the shell is gone', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
     const controller = new AbortController();
 
     // The worker holds no pipes, so the shell's exit closes the process
@@ -468,12 +424,7 @@ describe('host sandbox provider', () => {
 
   it('keeps escalating when the shell itself may not be signalled', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
     const controller = new AbortController();
     // A shell running as another user (`sudo sleep 60`) answers every
     // signal with EPERM, which Node reports as an 'error' event on the child.
@@ -567,12 +518,7 @@ describe('host sandbox provider', () => {
 
   it('kill() ends the process tree and reports the signal exit', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
 
     const proc = await session.spawn({ command: 'sleep 30 & echo $!; wait' });
     const sleepPid = await readPid(proc.stdout);
@@ -584,12 +530,7 @@ describe('host sandbox provider', () => {
 
   it('rejects wait() when the shell cannot spawn', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
 
     const proc = await session.spawn({
       command: 'echo hi',
@@ -601,12 +542,7 @@ describe('host sandbox provider', () => {
 
   it('maps signal-terminated commands to 128 + signal number', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
 
     const result = await session.run({ command: 'kill -TERM $$' });
 
@@ -615,12 +551,7 @@ describe('host sandbox provider', () => {
 
   it('rejects file access outside rootDir', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
 
     await expect(
       session.writeTextFile({ path: '/tmp/outside.txt', content: 'nope' }),
@@ -635,12 +566,7 @@ describe('host sandbox provider', () => {
 
   it('stats, lists, and deletes files', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
     await session.writeTextFile({
       path: '/workspace/dir/a.txt',
       content: 'abc',
@@ -679,12 +605,7 @@ describe('host sandbox provider', () => {
 
   it('keeps stdin open only when requested', async () => {
     const rootDir = await createHostRoot();
-    const provider = createSandboxProvider({
-      type: 'host',
-      rootDir,
-      isolation: 'external',
-    });
-    const session = await provider.createSession({ sessionId: 'test-session' });
+    const session = await createHostSession(rootDir);
 
     const proc = await session.spawn({ command: 'cat', stdin: true });
     const writer = proc.stdin.getWriter();
