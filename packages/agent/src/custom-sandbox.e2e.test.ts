@@ -7,6 +7,7 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { describe, expect, it } from 'vitest';
 import { createAgent } from './create-agent.js';
+import { TurnError } from './errors.js';
 import { createSandbox } from './sandbox-handle.js';
 import { createSandboxProvider, type SandboxProvider } from './sandbox.js';
 import { createThread } from './thread.js';
@@ -259,8 +260,8 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
     });
 
     const thread = createThread();
-    await expect(
-      agent.run({
+    const failure = await agent
+      .run({
         prompt: 'go',
         thread,
         files: Array.from({ length: 50 }, (_, index) => ({
@@ -268,13 +269,85 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
           text: `${index}`,
         })),
         signal: abort.signal,
-      }),
-    ).rejects.toThrow('caller left');
+      })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(TurnError);
+    expect(failure).toMatchObject({ cause: { message: 'caller left' } });
     expect(writes).toHaveLength(3);
     await expect(agent.run({ prompt: 'again', thread })).resolves.toMatchObject(
       {
         finishReason: 'stop',
       },
     );
+  });
+
+  it.each([
+    ['the first write', 1, 'signal'],
+    ['the last write', 3, 'signal'],
+    ['the first write', 1, 'timeout'],
+  ] as const)(
+    'rejects with one reported TurnError when %s of %i meets the run %s',
+    async (_, stopAt, by) => {
+      const stop = new Error('caller left');
+      const abort = new AbortController();
+      let writes = 0;
+      const agent = createAgent({
+        model: 'fake/model',
+        sandbox: {
+          type: 'custom',
+          provider: customProvider(session =>
+            overrideWrites(session, async (input, write) => {
+              writes += 1;
+              if (writes === stopAt) {
+                if (by === 'signal') abort.abort(stop);
+                else await new Promise(resolve => setTimeout(resolve, 5_500));
+              }
+              await write(input);
+            }),
+          ),
+        },
+        pi: { extensions: [toolCallingProvider([], [])] },
+      });
+      const reported: unknown[] = [];
+
+      const failure = await agent
+        .run({
+          prompt: 'go',
+          files: ['a', 'b', 'c'].map(name => ({ path: name, text: name })),
+          ...(by === 'signal'
+            ? { signal: abort.signal }
+            : { timeoutMs: 5_000 }),
+          events: { onError: error => reported.push(error) },
+        })
+        .catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(TurnError);
+      const { cause, usage } = failure as TurnError;
+      if (by === 'signal') expect(cause).toBe(stop);
+      else expect(cause).toMatchObject({ name: 'TimeoutError' });
+      expect(usage).toMatchObject({ inputTokens: 0, outputTokens: 0 });
+      expect(reported).toEqual([failure]);
+      expect(reported[0]).toBe(failure);
+    },
+    30_000,
+  );
+
+  it('rejects with the error itself when seeding fails without an abort', async () => {
+    const broken = new Error('disk full');
+    const reported: unknown[] = [];
+    const run = createAgent({
+      model: 'fake/model',
+      sandbox: {
+        type: 'custom',
+        provider: customProvider(session =>
+          overrideWrites(session, () => Promise.reject(broken)),
+        ),
+      },
+      pi: { extensions: [toolCallingProvider([], [])] },
+      events: { onError: error => reported.push(error) },
+    }).run({ prompt: 'go', files: [{ path: 'a', text: 'a' }] });
+
+    await expect(run).rejects.toBe(broken);
+    expect(reported).toEqual([]);
   });
 });

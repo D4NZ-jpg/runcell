@@ -379,20 +379,23 @@ describe('runtime through the real harness agent', { timeout: 30_000 }, () => {
 
       await agent.run({ prompt: 'first', thread, sandbox });
       const before = thread.toJSON();
+      const reported: unknown[] = [];
       const failure = await agent
         .run({
           prompt: 'second',
           thread,
           sandbox,
           signal: controller.signal,
+          events: { onError: error => reported.push(error) },
           files: ['a', 'b', 'c'].map(name => ({
             path: `${name}.txt`,
             text: name,
           })),
         })
         .catch((e: unknown) => e);
-      // A resumed session is set up before the turn, so nothing wraps this.
+      // Resuming a session fails with the abort reason itself, unreported.
       expect(failure).toBe(stop);
+      expect(reported).toEqual([]);
       expect(seeded).toHaveLength(2);
       expect(thread.toJSON()).toEqual(before);
 

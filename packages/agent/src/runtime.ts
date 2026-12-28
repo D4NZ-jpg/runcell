@@ -760,6 +760,9 @@ async function runAttemptInWorkDir({
   const sessionUsageTotals = () =>
     adapterSession ? getPiSessionUsageTotals(adapterSession) : undefined;
 
+  /** Whether the run was aborted while its files were written. */
+  const setup = { aborted: false };
+
   const harnessAgent = new HarnessAgent({
     id: 'runcell',
     harness: createPi(
@@ -787,21 +790,28 @@ async function runAttemptInWorkDir({
         sandboxContext = { session, workDir: sessionWorkDir };
         // The harness defers this setup and then calls it without a signal.
         const abortSignal = runOptions.signal;
-        // Re-materialize the journal before Pi starts so a fresh sandbox resumes.
-        if (continuation) {
-          await writeJournal({
+        try {
+          // Re-materialize the journal before Pi starts so a fresh sandbox
+          // resumes.
+          if (continuation) {
+            await writeJournal({
+              session,
+              workDir: sessionWorkDir,
+              continuation,
+              abortSignal,
+            });
+          }
+          await seedFiles({
             session,
             workDir: sessionWorkDir,
-            continuation,
+            files,
             abortSignal,
           });
+          abortSignal?.throwIfAborted();
+        } catch (error) {
+          setup.aborted = abortSignal?.aborted === true;
+          throw error;
         }
-        await seedFiles({
-          session,
-          workDir: sessionWorkDir,
-          files,
-          abortSignal,
-        });
       },
     },
   });
@@ -825,6 +835,15 @@ async function runAttemptInWorkDir({
       await bestEffort(() => disposeSandboxSession(sandboxSession));
     }
   };
+  /** Report the error that the run rejects with. */
+  const reportFailure = async (failure: Error) => {
+    if (account) withAccount(failure, account);
+    // A credential failure that the chain will retry on the next source is
+    // reported through onCredentialFallback instead of onError.
+    if (!(await runAttempt?.willRetry(failure))) {
+      safeEmit(events?.onError, failure);
+    }
+  };
   let session: Awaited<ReturnType<typeof harnessAgent.createSession>>;
   try {
     session = await harnessAgent.createSession({
@@ -836,7 +855,16 @@ async function runAttemptInWorkDir({
   } catch (error) {
     await concurrency?.dispose();
     await disposeOwnedSandbox();
-    throw error;
+    // Resuming a session fails with the abort reason itself. A new session
+    // fails as for an abort during the turn.
+    if (!setup.aborted || resumeFrom) throw error;
+    const failure = toRunFailure(
+      runOptions.signal?.reason as unknown,
+      withPriorUsage(runAttempt?.priorUsage, usage),
+      undefined,
+    );
+    await reportFailure(failure);
+    throw failure;
   }
 
   // Authoritative usage accounting: snapshot the adapter's cumulative
@@ -1033,12 +1061,7 @@ async function runAttemptInWorkDir({
             usage: failureUsage,
           })
         : toRunFailure(runError, failureUsage, ownFailure);
-    if (account) withAccount(failure, account);
-    // A credential failure that the chain will retry on the next source is
-    // reported through onCredentialFallback instead of onError.
-    if (!(await runAttempt?.willRetry(failure))) {
-      safeEmit(events?.onError, failure);
-    }
+    await reportFailure(failure);
     throw failure;
   } finally {
     await concurrency?.dispose();
