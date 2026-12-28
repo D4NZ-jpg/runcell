@@ -1,9 +1,6 @@
 import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it } from 'vitest';
-import {
-  createPiModelResolver,
-  DEFAULT_PI_GATEWAY_MODEL_ID,
-} from './pi-model-resolver';
+import { createPiModelResolver } from './pi-model-resolver';
 
 type PiModel = ReturnType<ModelRuntime['getModels']>[number];
 
@@ -26,14 +23,6 @@ const sampleModel: PiModel = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   contextWindow: 100_000,
   maxTokens: 4_096,
-};
-
-const defaultGatewayModel: PiModel = {
-  ...sampleModel,
-  id: DEFAULT_PI_GATEWAY_MODEL_ID,
-  name: 'Claude Sonnet 4.6',
-  provider: 'vercel-ai-gateway',
-  baseUrl: 'https://ai-gateway.vercel.sh',
 };
 
 describe('createPiModelResolver', () => {
@@ -64,20 +53,6 @@ describe('createPiModelResolver', () => {
     expect(await resolve('openai-codex/gpt-5.5')).toEqual(codex);
     // A bare id still resolves to the first catalog entry.
     expect(await resolve('gpt-5.5')).toEqual(azure);
-  });
-
-  it('looks up the gateway default when no id and AI_GATEWAY_API_KEY is set', async () => {
-    const resolve = createPiModelResolver(makeRuntime([defaultGatewayModel]), {
-      AI_GATEWAY_API_KEY: 'sk-test',
-    });
-    expect(await resolve(undefined)).toEqual(defaultGatewayModel);
-  });
-
-  it('looks up the gateway default when VERCEL_OIDC_TOKEN is set', async () => {
-    const resolve = createPiModelResolver(makeRuntime([defaultGatewayModel]), {
-      VERCEL_OIDC_TOKEN: 'oidc-token',
-    });
-    expect(await resolve(undefined)).toEqual(defaultGatewayModel);
   });
 
   it('prefers the gateway entry for a qualified id when AI_GATEWAY_API_KEY is set', async () => {
@@ -125,12 +100,7 @@ describe('createPiModelResolver', () => {
     expect(await resolve('unknown')).toBeUndefined();
   });
 
-  it('returns undefined when no model id and no gateway creds', async () => {
-    const resolve = createPiModelResolver(makeRuntime([sampleModel]), {});
-    expect(await resolve(undefined)).toBeUndefined();
-  });
-
-  it('returns undefined when gateway default id is missing from the registry', async () => {
+  it('returns undefined when no model id is given', async () => {
     const resolve = createPiModelResolver(makeRuntime([sampleModel]), {
       AI_GATEWAY_API_KEY: 'sk-test',
     });
