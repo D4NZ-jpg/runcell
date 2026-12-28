@@ -136,6 +136,11 @@ export interface AccountLimiter<W extends string> extends Pick<
 > {
   maxConcurrent: number;
   stats(): Promise<ConcurrencyStats<W>>;
+  /** What is left of the time that the request may wait since `askedAt`. */
+  remainingMs(
+    request: ConcurrencyRequest<W>,
+    askedAt: number,
+  ): number | undefined;
   /** Wait for a slot. The time to wait counts from `askedAt`. */
   takeSlot(
     request: ConcurrencyRequest<W>,
@@ -181,7 +186,6 @@ export function createAccountLimiter<W extends string>(options: {
       ? spacingMs * (slots.limits.maxConcurrent - 1)
       : Math.max(0, burstSeconds * 1000 - spacingMs);
 
-  /** What is left of the time that the request may wait since `askedAt`. */
   const remainingMs = (request: ConcurrencyRequest<W>, askedAt: number) => {
     const { settings } = resolveWorkload(slots.limits, request.workload);
     const budgets = [request.timeoutMs, settings.maxWaitMs].filter(
@@ -195,6 +199,7 @@ export function createAccountLimiter<W extends string>(options: {
   return {
     ...slots,
     maxConcurrent: slots.limits.maxConcurrent,
+    remainingMs,
     takeSlot: (request, askedAt) =>
       slots.acquire({ ...request, timeoutMs: remainingMs(request, askedAt) }),
     async start(slot, request, askedAt) {
@@ -237,7 +242,8 @@ export function createAccountLimiter<W extends string>(options: {
           }
           if (start.isReserved) break;
         }
-        await countStart();
+        // A slow or failed count must not hold back the request.
+        void countStart().catch(() => undefined);
         return lease;
       } catch (error) {
         await slots.release(lease).catch(() => undefined);

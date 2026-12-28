@@ -11,6 +11,7 @@ import {
   type Accounts,
 } from './accounts.js';
 import { openDatabase } from './database.js';
+import { createAccountLimiter } from './limits.js';
 import {
   accountsSql010,
   createDatabase,
@@ -542,6 +543,37 @@ describe('limits of one account', () => {
     expect(failures).toBe(1);
     await accounts.setLimits(id, { maxConcurrent: 2 }, { actor });
     await expect(waiting).resolves.toBeDefined();
+  });
+
+  it('do not hold a request back for the count of its start', async () => {
+    const { pool, concurrencyTablePrefix } = createDatabase();
+    const limiter = createAccountLimiter({
+      name: 'a',
+      pool,
+      limits: { maxConcurrent: 1 },
+      tablePrefix: concurrencyTablePrefix,
+      ensureSchema: true,
+      reserveStart: () => Promise.resolve({ waitMs: 0, isReserved: true }),
+      countStart: () => new Promise(() => undefined),
+    });
+    const request = {
+      workload: undefined,
+      runId: 'run',
+      rootRunId: 'run',
+      parentRunId: undefined,
+      requestId: 'request',
+      metadata: {},
+      timeoutMs: undefined,
+      signal: new AbortController().signal,
+    };
+    const askedAt = performance.now();
+    const slot = await limiter.takeSlot(request, askedAt);
+    await expect(
+      Promise.race([
+        limiter.start(slot, request, askedAt).then(() => 'started'),
+        sleep(1000, 'held back'),
+      ]),
+    ).resolves.toBe('started');
   });
 
   it('apply to the next requests of a lease that a run holds', async () => {

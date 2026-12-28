@@ -1,10 +1,16 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { ConcurrencyLimiter } from 'runcell/concurrency';
+import {
+  ConcurrencyQueueFullError,
+  type ConcurrencyLimiter,
+} from 'runcell/concurrency';
 import type { AccountLimiter } from './limits.js';
 import type { AccountOwnLimits } from './protocol.js';
 
 /** How often a waiting request looks for a change of the account's limits. */
 const WATCH_INTERVAL_MS = 1000;
+
+/** How soon a request asks again whose place in the queue was taken. */
+const REQUEUE_INTERVAL_MS = 100;
 
 const limitsChanged = new Error('The limits of the account changed.');
 
@@ -43,6 +49,7 @@ export function createLeaseLimiter<W extends string>({
     validateWorkload,
     async acquire(request) {
       const askedAt = performance.now();
+      let hadPlace = false;
       for (;;) {
         const own = await ownLimits();
         const limiter = own ? limiterOf(own) : latest();
@@ -60,7 +67,13 @@ export function createLeaseLimiter<W extends string>({
             askedAt,
           );
         } catch (error) {
-          if (error !== limitsChanged) throw error;
+          const canRequeue =
+            hadPlace &&
+            error instanceof ConcurrencyQueueFullError &&
+            limiter.remainingMs(request, askedAt) !== 0;
+          if (error !== limitsChanged && !canRequeue) throw error;
+          hadPlace = true;
+          if (canRequeue) await sleep(REQUEUE_INTERVAL_MS);
         } finally {
           request.signal.removeEventListener('abort', forward);
           changed.abort(limitsChanged);
