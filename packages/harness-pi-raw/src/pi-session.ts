@@ -25,7 +25,6 @@ import type {
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import { resolvePiAuth, type PiAuthOptions } from './pi-auth';
 import {
-  disableCacheWarming,
   installProviderRequestDefaults,
   installProviderRequestGate,
   type PiProviderRequestGate,
@@ -729,7 +728,9 @@ export async function createPiSession(
     }
     const settingsManager = SettingsManager.inMemory();
     if (input.settings.providerRequestGate) {
-      disableCacheWarming(settingsManager);
+      // Pi's cache warmer sends background requests through the model runtime,
+      // where they would take slots of the gate.
+      settingsManager.setCacheWarmingMode('off');
     }
     if (input.settings.httpIdleTimeoutMs !== undefined) {
       settingsManager.setHttpIdleTimeoutMs(input.settings.httpIdleTimeoutMs);
