@@ -328,6 +328,19 @@
   color: var(--rc-muted);
 }
 
+.rc-account > .rc-load {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 0.5rem;
+  color: var(--rc-muted);
+  font-size: 0.8125em;
+}
+
+.rc-load > span + span::before {
+  content: '·';
+  margin-inline-end: 0.5rem;
+}
+
 .rc-detail {
   display: grid;
   color: var(--rc-muted);

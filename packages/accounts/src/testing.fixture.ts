@@ -171,7 +171,9 @@ export function createProvider(id = 'fake') {
         ? { kind: 'exhausted', resetsAt: new Date(Date.now() + HOUR) }
         : message.includes('refused')
           ? { kind: 'login_lost' }
-          : undefined,
+          : message.includes('slow down')
+            ? { kind: 'paused' }
+            : undefined,
     identityOf: ({ accountId }) =>
       typeof accountId === 'string' && accountId !== '' ? accountId : undefined,
   };

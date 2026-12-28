@@ -125,6 +125,24 @@ describe('strategy', () => {
   });
 
   it.each(['fill-first', 'soonest-reset'] as const)(
+    '%s counts an account as full by its own limit',
+    async strategy => {
+      const { accounts, actor, start } = await setupThree({
+        strategy,
+        limits: { maxConcurrent: 4 },
+      });
+      const { lease, name } = await start();
+      expect(name).toBe('a');
+      await accounts.setLimits(
+        lease.key.replace('account:', ''),
+        { maxConcurrent: 1 },
+        { actor },
+      );
+      await expect(start()).resolves.toMatchObject({ name: 'b' });
+    },
+  );
+
+  it.each(['fill-first', 'soonest-reset'] as const)(
     '%s goes on to the next account when the first one is full',
     async strategy => {
       const { start } = await setupThree(

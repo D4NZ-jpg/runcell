@@ -16,7 +16,7 @@ const MAX_TEXT_LENGTH = 500;
 export function createHandler(
   accounts: Pick<
     Accounts,
-    'list' | 'disable' | 'enable' | 'startLogin' | 'pollLogin'
+    'list' | 'stats' | 'disable' | 'enable' | 'startLogin' | 'pollLogin'
   >,
   { authorize }: AccountsHandlerOptions,
 ) {
@@ -28,7 +28,11 @@ export function createHandler(
     GET: async (request: Request): Promise<Response> => {
       const actor = await authorize(request);
       if (!actor) return json(403, { error: 'forbidden' });
-      return json(200, await accounts.list());
+      const view = new URL(request.url).searchParams.get('view');
+      return json(
+        200,
+        await (view === 'stats' ? accounts.stats() : accounts.list()),
+      );
     },
 
     POST: async (request: Request): Promise<Response> => {

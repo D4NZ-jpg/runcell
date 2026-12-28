@@ -1,6 +1,10 @@
 'use client';
 
-import type { Account, AccountStatus } from '@runcell/accounts/react';
+import type {
+  Account,
+  AccountStats,
+  AccountStatus,
+} from '@runcell/accounts/react';
 import { AccountStatusBadge } from './AccountStatusBadge';
 import { AccountSwitch } from './AccountSwitch';
 import { formatDate, formatIn, formatWindow } from './format';
@@ -8,6 +12,8 @@ import { QuotaMeter } from './QuotaMeter';
 
 export interface AccountRowProps {
   account: Account;
+  /** Shown when the server has limits. */
+  stats?: AccountStats | undefined;
   isBusy: boolean;
   onDisable: () => void;
   onEnable: () => void;
@@ -16,6 +22,7 @@ export interface AccountRowProps {
 
 export function AccountRow({
   account,
+  stats,
   isBusy,
   onDisable,
   onEnable,
@@ -31,6 +38,7 @@ export function AccountRow({
           {plan && <span className="rc-plan">{plan}</span>}
         </div>
         <AccountStatusBadge status={status} />
+        {stats && stats.maxConcurrent !== null && <AccountLoad stats={stats} />}
       </div>
       <AccountDetail account={account} />
       <div className="rc-actions">
@@ -54,6 +62,25 @@ export function AccountRow({
         />
       </div>
     </li>
+  );
+}
+
+/** Its requests, with a limit on the server. */
+function AccountLoad({ stats }: { stats: AccountStats }) {
+  const { active, maxConcurrent, queued, requestsPerMinute } = stats;
+  const started = stats.startedLastMinute ?? 0;
+  return (
+    <span className="rc-load">
+      <span title="Requests in progress, of the most at once">
+        {active} of {maxConcurrent} active
+      </span>
+      <span title="Requests waiting for a turn">{queued} queued</span>
+      <span title="Requests started in the last minute, and the rate limit">
+        {requestsPerMinute === null
+          ? `${started} per minute`
+          : `${started} of ${requestsPerMinute} per minute`}
+      </span>
+    </span>
   );
 }
 

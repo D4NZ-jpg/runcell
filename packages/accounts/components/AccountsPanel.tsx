@@ -14,9 +14,8 @@ type OpenDialog =
   | { type: 'disable'; account: Account };
 
 export function AccountsPanel({ endpoint }: { endpoint: string }) {
-  const { accounts, actions, isStale, pool, refresh, status } = useAccounts({
-    endpoint,
-  });
+  const { accounts, actions, isStale, pool, refresh, stats, status } =
+    useAccounts({ endpoint, withStats: true });
   const [dialog, setDialog] = useState<OpenDialog>();
   const [enablingId, setEnablingId] = useState<string>();
   const [failedEnableId, setFailedEnableId] = useState<string>();
@@ -124,6 +123,7 @@ export function AccountsPanel({ endpoint }: { endpoint: string }) {
               <AccountRow
                 key={account.id}
                 account={account}
+                stats={stats.find(({ id }) => id === account.id)}
                 isBusy={account.id === enablingId}
                 onDisable={() => {
                   setDialog({ type: 'disable', account });

@@ -3,10 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Account,
+  AccountOwnLimits,
   AccountPool,
   AccountQuotaWindow,
   AccountsAction,
   AccountsSnapshot,
+  AccountStats,
   DeviceLogin,
   LoginFailure,
   LoginProgress,
@@ -28,6 +30,8 @@ export interface UseAccountsOptions {
   endpoint: string;
   /** Defaults to 30 seconds. `0` turns the automatic refresh off. */
   refreshIntervalMs?: number;
+  /** Load `stats` with every refresh. Defaults to `false`. */
+  withStats?: boolean;
 }
 
 export interface UseAccountsResult {
@@ -35,6 +39,8 @@ export interface UseAccountsResult {
   status: 'loading' | 'ready' | 'error';
   accounts: Account[];
   pool: AccountPool;
+  /** With `withStats`, from a server that has them. */
+  stats: AccountStats[];
   /** The last refresh failed, so the data may be old. */
   isStale: boolean;
   refresh: () => Promise<void>;
@@ -45,16 +51,20 @@ export interface UseAccountsResult {
   };
 }
 
-const EMPTY: AccountsSnapshot = {
+type Loaded = AccountsSnapshot & { stats: AccountStats[] };
+
+const EMPTY: Loaded = {
   accounts: [],
   pool: { usable: 0, total: 0, nextResetAt: null, lastCheckedAt: null },
+  stats: [],
 };
 
 export function useAccounts({
   endpoint,
   refreshIntervalMs = 30_000,
+  withStats = false,
 }: UseAccountsOptions): UseAccountsResult {
-  const [snapshot, setSnapshot] = useState<AccountsSnapshot>();
+  const [snapshot, setSnapshot] = useState<Loaded>();
   const [hasFailed, setHasFailed] = useState(false);
   const latest = useRef(0);
   const active = useRef(endpoint);
@@ -64,15 +74,25 @@ export function useAccounts({
     if (active.current !== endpoint) return;
     const turn = ++latest.current;
     try {
-      const next = await request<AccountsSnapshot>(endpoint);
+      const [next, stats] = await Promise.all([
+        request<AccountsSnapshot>(endpoint),
+        withStats
+          ? request<AccountStats[] | AccountsSnapshot>(statsUrl(endpoint))
+          : [],
+      ]);
       // A slower, older answer must not replace a newer one.
       if (turn !== latest.current) return;
-      setSnapshot({ ...next, accounts: next.accounts.map(withQuotas) });
+      setSnapshot({
+        ...next,
+        accounts: next.accounts.map(completed),
+        // A server on 0.1.0 answers with the accounts instead.
+        stats: Array.isArray(stats) ? stats : [],
+      });
       setHasFailed(false);
     } catch {
       if (turn === latest.current) setHasFailed(true);
     }
-  }, [endpoint]);
+  }, [endpoint, withStats]);
 
   useEffect(() => {
     active.current = endpoint;
@@ -111,17 +131,30 @@ export function useAccounts({
   };
 }
 
-/** A server on 0.1.0 sends `quota` and no `quotas`. */
-function withQuotas(account: Account): Account {
-  const { quota, quotas, status } = account as Omit<Account, 'quotas'> & {
-    quotas?: AccountQuotaWindow[];
-  };
-  if (quotas) return account;
+function statsUrl(endpoint: string): string {
+  return `${endpoint}${endpoint.includes('?') ? '&' : '?'}view=stats`;
+}
+
+/** A server on 0.1.0 sends `quota` and no `quotas`, and no `limits`. */
+function completed(account: Account): Account {
+  const { quota, quotas, status, limits } = account as Omit<
+    Account,
+    'quotas' | 'limits'
+  > & { quotas?: AccountQuotaWindow[]; limits?: AccountOwnLimits };
   return {
     ...account,
-    quotas: quota
-      ? [{ ...quota, windowSeconds: null, isBlocking: status === 'exhausted' }]
-      : [],
+    quotas:
+      quotas ??
+      (quota
+        ? [
+            {
+              ...quota,
+              windowSeconds: null,
+              isBlocking: status === 'exhausted',
+            },
+          ]
+        : []),
+    limits: limits ?? { maxConcurrent: null, requestsPerMinute: null },
   };
 }
 
@@ -192,7 +225,7 @@ export function useConnectAccount({
       if (outcome.status === 'failed') {
         update({ step: 'failed', reason: outcome.reason });
       } else if (!signal.aborted) {
-        const account = withQuotas(outcome.account);
+        const account = completed(outcome.account);
         update({ step: 'connected', account });
         // Outside the catch: a failing listener is not a failed login.
         listener.current?.(account);

@@ -30,6 +30,8 @@ export interface Candidate {
   resetsAt: Date | null;
   /** Runs that use the account now. */
   demand: number;
+  /** The account's own limit, in place of the common `maxConcurrent`. */
+  maxConcurrent?: number | undefined;
 }
 
 export function validateStrategy(strategy: AccountStrategy): void {
@@ -54,7 +56,9 @@ export async function pickCandidate(
   },
 ): Promise<string | undefined> {
   const { strategy, maxConcurrent = Infinity, takeTurn } = options;
-  const open = candidates.filter(({ demand }) => demand < maxConcurrent);
+  const open = candidates.filter(
+    candidate => candidate.demand < (candidate.maxConcurrent ?? maxConcurrent),
+  );
   // Runs should not wait for the preferred account while another one is free.
   // When all are full, the least busy ones have the shortest wait.
   if (strategy === 'balanced' || open.length === 0) {

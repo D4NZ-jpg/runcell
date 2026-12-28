@@ -22,6 +22,7 @@ const base: Omit<Account, 'id' | 'name'> = {
   statusUntil: null,
   disabledReason: null,
   lastCheckedAt: null,
+  limits: { maxConcurrent: null, requestsPerMinute: null },
 };
 
 /** A window of `hoursLong` with `left` percent that resets in `hours`. */

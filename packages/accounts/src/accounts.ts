@@ -12,14 +12,22 @@ import {
   CredentialDecryptError,
   type PostgresPool,
 } from '@runcell/postgres-credentials';
+import type { ConcurrencyLimiter } from 'runcell/concurrency';
 import { codexAccounts } from './codex.js';
 import type { AccountsEvent } from './events.js';
 import {
+  REJECTIONS_WINDOW_SECONDS,
+  STARTS_WINDOW_SECONDS,
+  recentCount,
+} from './counters.js';
+import {
   createAccountLimiter,
+  limitsOf,
   validateLimits,
   type AccountLimits,
 } from './limits.js';
 import { createHandler, type AccountsHandlerOptions } from './handler.js';
+import { createLeaseLimiter } from './lease-limiter.js';
 import {
   allowsMove,
   validateFailoverPolicy,
@@ -37,8 +45,10 @@ import {
 } from './provider.js';
 import type {
   Account,
+  AccountOwnLimits,
   AccountQuota,
   AccountsSnapshot,
+  AccountStats,
   AccountStatus,
   DeviceLogin,
   LoginFailure,
@@ -157,6 +167,8 @@ export interface Accounts<W extends string = string> {
    */
   credentials(options?: { workload?: W }): CredentialSource;
   list(): Promise<AccountsSnapshot>;
+  /** The requests of each account now. Cheap: one short query per account. */
+  stats(): Promise<AccountStats[]>;
   /**
    * Refresh logins that expire soon, read quotas, and send events. Run it on
    * a schedule, for example every 15 minutes, and only from the deployment.
@@ -167,6 +179,17 @@ export interface Accounts<W extends string = string> {
     options: ActionContext & { reason: string },
   ): Promise<Account>;
   enable(accountId: string, options: ActionContext): Promise<Account>;
+  /**
+   * Give the account its own `maxConcurrent` and `requestsPerMinute`, in
+   * place of the common `limits`, in every process. A limit that is omitted
+   * or `null` is the common one. Needs the `limits` option, and the limits
+   * must suit its workloads.
+   */
+  setLimits(
+    accountId: string,
+    limits: Partial<AccountOwnLimits>,
+    options: ActionContext,
+  ): Promise<Account>;
   startLogin(target: LoginTarget, options: ActionContext): Promise<DeviceLogin>;
   pollLogin(loginId: string, options: ActionContext): Promise<LoginProgress>;
   /**
@@ -253,23 +276,66 @@ export function createAccounts<W extends string = string>(
   const excludedUntil = new Map<string, number>();
   const quotaWrittenAt = new Map<string, number>();
 
-  type Limiter = ReturnType<typeof createAccountLimiter<W>>;
+  type Limiter = ReturnType<typeof createAccountLimiter<W>> & {
+    /** The account's own limits that it applies. */
+    own: string;
+  };
   const limiters = new Map<string, Limiter>();
-  const limiterOf = (accountId: string): Limiter | undefined => {
+  /** The account's limiter, made again when its own limits changed. */
+  const limiterOf = (
+    row: Pick<AccountRow, 'id' | 'maxConcurrent' | 'requestsPerMinute'>,
+  ): Limiter | undefined => {
     if (!limits) return undefined;
-    let limiter = limiters.get(accountId);
-    if (!limiter) {
-      limiter = createAccountLimiter({
-        name: keyOf(accountId),
-        pool,
-        limits,
-        ensureSchema,
-        tablePrefix: options.concurrencyTablePrefix,
-        reserveStart: request => db.reserveStart(accountId, request),
-      });
-      limiters.set(accountId, limiter);
+    const own = JSON.stringify([row.maxConcurrent, row.requestsPerMinute]);
+    let limiter = limiters.get(row.id);
+    if (limiter?.own !== own) {
+      limiter = {
+        ...createAccountLimiter({
+          name: keyOf(row.id),
+          pool,
+          limits: limitsInForce(limits, row),
+          ensureSchema,
+          tablePrefix: options.concurrencyTablePrefix,
+          reserveStart: request => db.reserveStart(row.id, request),
+          countStart: () => db.countStart(row.id),
+        }),
+        own,
+      };
+      limiters.set(row.id, limiter);
     }
     return limiter;
+  };
+  /**
+   * The limits in force for the account. Its own `maxConcurrent` goes with
+   * the workloads of this process; when it does not, as during a deployment
+   * that changes them, the common one applies.
+   */
+  const limitsInForce = (
+    common: AccountLimits<W>,
+    own: AccountOwnLimits,
+  ): AccountLimits<W> => {
+    const merged = limitsOf(common, own);
+    try {
+      validateLimits(merged);
+      return merged;
+    } catch {
+      return limitsOf(common, { ...own, maxConcurrent: null });
+    }
+  };
+  const leaseLimiterOf = (
+    row: AccountRow,
+  ): ConcurrencyLimiter<W> | undefined => {
+    const first = limiterOf(row);
+    if (!first) return undefined;
+    const current = () => limiters.get(row.id) ?? first;
+    return createLeaseLimiter({
+      name: first.name,
+      workloads: first.workloads,
+      validateWorkload: workload => first.validateWorkload?.(workload),
+      ownLimits: () => db.ownLimits(row.id),
+      limiterOf: own => limiterOf({ id: row.id, ...own }) ?? current(),
+      latest: current,
+    });
   };
   const providerOf = (id: string): AccountProvider => {
     const provider = providers.find(candidate => candidate.id === id);
@@ -382,7 +448,7 @@ export function createAccounts<W extends string = string>(
 
   /** Runs on the account now: known in this process, or in all of them. */
   const demandOf = async (row: AccountRow): Promise<number> => {
-    const stats = await limiterOf(row.id)?.stats();
+    const stats = await limiterOf(row)?.stats();
     return Math.max(
       inFlight.get(row.id) ?? 0,
       stats ? stats.active + stats.queued : 0,
@@ -430,6 +496,7 @@ export function createAccounts<W extends string = string>(
           usedPercent: usedPercentOf(candidate),
           resetsAt: knownWindowsOf(candidate).at(-1)?.resetsAt ?? null,
           demand: await demandOf(candidate),
+          maxConcurrent: limiterOf(candidate)?.maxConcurrent,
         })),
       ),
       {
@@ -455,6 +522,8 @@ export function createAccounts<W extends string = string>(
     const key = keyOf(row.id);
     let accessToken: string | undefined;
     let writes: Promise<unknown> = Promise.resolve();
+    /** `onResponse` saw a `429`, so a failure of the run for it is the same one. */
+    let isRejected = false;
     const observed: CredentialStore = {
       withLock: (lockKey, fn) =>
         store.withLock(lockKey, async current => {
@@ -475,7 +544,8 @@ export function createAccounts<W extends string = string>(
       const latest = await find(row.id);
       if (failure.kind === 'paused') {
         if (!isFuture(latest.pausedUntil)) {
-          await db.setPaused(row.id, pauseEnd(undefined));
+          const pause = isRejected ? db.setPaused : db.setRejected;
+          await pause(row.id, pauseEnd(undefined));
         }
         return;
       }
@@ -488,7 +558,7 @@ export function createAccounts<W extends string = string>(
 
     inFlight.set(row.id, (inFlight.get(row.id) ?? 0) + 1);
     leaseOfRun.set(request.runId, { accountId: row.id, workload });
-    const limit = limiterOf(row.id);
+    const limit = leaseLimiterOf(row);
     const lease: CredentialLease = {
       key,
       store: observed,
@@ -496,12 +566,13 @@ export function createAccounts<W extends string = string>(
       ...(limit
         ? {
             concurrency: {
-              limiter: limit.limiter,
+              limiter: limit,
               ...(workload === undefined ? {} : { workload }),
             },
           }
         : {}),
       onResponse({ status, headers }) {
+        if (status === 429) isRejected = true;
         const lowercase = Object.fromEntries(
           Object.entries(headers).map(([name, value]) => [
             name.toLowerCase(),
@@ -511,7 +582,7 @@ export function createAccounts<W extends string = string>(
         writes = writes
           .then(async () => {
             if (status === 429) {
-              await db.setPaused(row.id, pauseEnd(lowercase['retry-after']));
+              await db.setRejected(row.id, pauseEnd(lowercase['retry-after']));
             }
             const reading = provider.quotaFromHeaders(lowercase);
             if (!reading) return;
@@ -663,6 +734,32 @@ export function createAccounts<W extends string = string>(
         lastCheckedAt: lastCheckedAt?.toISOString() ?? null,
       },
     };
+  };
+
+  const stats = async (): Promise<AccountStats[]> => {
+    const rows = await db.accounts();
+    return Promise.all(
+      rows.map(async row => {
+        const slots = await limiterOf(row)?.stats();
+        const inForce = limits && limitsInForce(limits, row);
+        return {
+          id: row.id,
+          name: row.name,
+          active: slots?.active ?? null,
+          queued: slots?.queued ?? null,
+          workloads: slots?.workloads ?? null,
+          maxConcurrent: inForce?.maxConcurrent ?? null,
+          requestsPerMinute: inForce?.requestsPerMinute ?? null,
+          startedLastMinute: limits
+            ? recentCount(row.starts, STARTS_WINDOW_SECONDS)
+            : null,
+          rejectedLast5Minutes: recentCount(
+            row.rejections,
+            REJECTIONS_WINDOW_SECONDS,
+          ),
+        };
+      }),
+    );
   };
 
   const check = async (): Promise<CheckResult> => {
@@ -952,6 +1049,7 @@ export function createAccounts<W extends string = string>(
   const accounts: Accounts<W> = {
     credentials,
     list,
+    stats,
     check,
     startLogin,
     pollLogin,
@@ -974,6 +1072,22 @@ export function createAccounts<W extends string = string>(
       if (isChanged) {
         await emit({ type: 'account.enabled', account, actor });
         await announce(accountId);
+      }
+      return account;
+    },
+
+    async setLimits(accountId, own, { actor }) {
+      if (!limits) throw new Error('"setLimits" needs the "limits" option.');
+      const next: AccountOwnLimits = {
+        maxConcurrent: own.maxConcurrent ?? null,
+        requestsPerMinute: own.requestsPerMinute ?? null,
+      };
+      validateLimits(limitsOf(limits, next));
+      const isChanged = await db.setLimits(accountId, next);
+      const row = await find(accountId);
+      const account = toAccount(row);
+      if (isChanged) {
+        await emit({ type: 'account.limits_changed', account, actor });
       }
       return account;
     },
@@ -1157,6 +1271,10 @@ function toAccount(row: AccountRow): Account {
     statusUntil: until?.toISOString() ?? null,
     disabledReason: row.disabledReason,
     lastCheckedAt: row.checkedAt?.toISOString() ?? null,
+    limits: {
+      maxConcurrent: row.maxConcurrent,
+      requestsPerMinute: row.requestsPerMinute,
+    },
   };
 }
 

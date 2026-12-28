@@ -22,7 +22,9 @@ export type AccountsEvent =
         | 'account.added'
         | 'account.imported'
         | 'account.reconnected'
-        | 'account.enabled';
+        | 'account.enabled'
+        /** Someone set the limits of the account. They are in `account`. */
+        | 'account.limits_changed';
       account: Account;
       actor: string;
     }

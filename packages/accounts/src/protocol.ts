@@ -27,6 +27,15 @@ export interface AccountQuotaWindow extends AccountQuota {
   isBlocking: boolean;
 }
 
+/**
+ * Limits of one account in place of the common `limits`. `null` keeps the
+ * common one.
+ */
+export interface AccountOwnLimits {
+  maxConcurrent: number | null;
+  requestsPerMinute: number | null;
+}
+
 /** An account without secrets. All dates are ISO 8601. */
 export interface Account {
   id: string;
@@ -52,6 +61,28 @@ export interface Account {
   statusUntil: string | null;
   disabledReason: string | null;
   lastCheckedAt: string | null;
+  limits: AccountOwnLimits;
+}
+
+/** The requests of one account now. `null` is not known without `limits`. */
+export interface AccountStats {
+  id: string;
+  name: string;
+  /** Requests that hold a slot, running or waiting for the rate. All processes. */
+  active: number | null;
+  /** Requests that wait for a slot. */
+  queued: number | null;
+  workloads: Record<string, { active: number; queued: number }> | null;
+  /** The limits in force: the account's own, or the common ones. */
+  maxConcurrent: number | null;
+  requestsPerMinute: number | null;
+  /**
+   * About how many requests started in the last 60 seconds. Counted in
+   * one-minute buckets, so the share of the previous one is an estimate.
+   */
+  startedLastMinute: number | null;
+  /** About how many `429` responses the last five minutes had. */
+  rejectedLast5Minutes: number;
 }
 
 export interface AccountPool {
