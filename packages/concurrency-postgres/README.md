@@ -90,9 +90,10 @@ takes these options:
   cancellation.
 - If a stopped worker holds the limiter's row lock, new requests, released
   slots and cancelled requests wait for that lock, and each one holds a
-  connection. When the wait limit of a queued request passes, its
-  cancellation stops after 250 ms without the lock. If a worker gives that
-  request a slot at the same time, the slot can stay idle until its lease ends
+  connection. A run that reaches its `timeoutMs` counts as a cancelled
+  request. When the `maxWaitMs` of a queued request passes, its cancellation
+  stops after 250 ms without the lock. If a worker gives that request a slot
+  at the same time, the slot can stay idle until its lease ends
   (`leaseTtlMs`). If your application must always get a connection, give the
   limiter its own pool.
 
