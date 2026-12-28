@@ -136,7 +136,7 @@ export const accountsSql010 = (table: string) => `CREATE TABLE "${table}" (
 )`;
 
 /** A provider that accepts only the newest token of each account. */
-export function createProvider(id = 'fake') {
+export function createProvider() {
   const live = new Map<string, OAuthCredential>();
   const quota = new Map<string, QuotaReading>();
   const calls = { refresh: 0, poll: 0 };
@@ -157,7 +157,7 @@ export function createProvider(id = 'fake') {
   };
 
   const provider: AccountProvider = {
-    id,
+    id: 'fake',
     refreshBeforeMs: 48 * HOUR,
     startLogin: () =>
       Promise.resolve({

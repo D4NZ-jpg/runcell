@@ -102,11 +102,12 @@ describe('strategy', () => {
   });
 
   it('round-robin moves a retry to another account', async () => {
-    const { start, accounts } = await setupThree({ strategy: 'round-robin' });
-    const { lease } = await start();
-    await expect(start(accounts, [lease.key])).resolves.toMatchObject({
-      name: 'b',
-    });
+    const pool = await setupThree({ strategy: 'round-robin' });
+    const { lease } = await pool.start();
+    // `a` is next in line again.
+    await pool.sequence(2);
+    const retry = await pool.start(pool.accounts, [lease.key]);
+    expect(retry.name).toBe('b');
   });
 
   it('balanced prefers an idle account to a full one', async () => {
