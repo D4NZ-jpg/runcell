@@ -4,6 +4,34 @@ This file records all notable changes to `@runcell/accounts`. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.3.0 - 2026-12-27
+
+**Upgrade the database.** The accounts table gets new columns again. With
+`ensureSchema` (the default) this happens at the first use. If you create the
+tables yourself, run the new output of `accountsSql()` before you deploy.
+
+### Added
+
+- `quotaAlerts` sends `account.quota_threshold` when a quota window reaches a
+  percentage that you choose, once for each period across all processes.
+- `rename`, `refresh`, `pause`, `resume`, and `remove` manage one account, in
+  the API, the handler, and a menu in the panel. `remove` needs the name of the
+  account, and refuses while runs use it, unless it is disabled.
+- `setLimits()` gives one account its own `maxConcurrent` and
+  `requestsPerMinute`. Requests that wait take the new limits within a second.
+- `limits.burstSeconds` sets how much of the rate may start at once, and
+  `rateMultiplier` gives a workload a share of the rate.
+- `stats()` reports the active and queued requests of each account, its limits,
+  and about how many requests started and how many got a `429` lately. The
+  panel shows them.
+- `Account.lastCheckFailure`, `Account.pausedUntil`, and `Account.limits`.
+
+### Changed
+
+- An account that a person paused serves no runs, also when it is the only one
+  left.
+- A run that holds the login of a removed account fails at its next request.
+
 ## 0.2.0 - 2026-12-27
 
 This version needs `runcell` 1.17.0 or later.
