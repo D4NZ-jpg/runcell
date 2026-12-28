@@ -350,7 +350,12 @@ export function createAccounts<W extends string = string>(
           limits: limitsInForce(limits, row),
           ensureSchema,
           tablePrefix: options.concurrencyTablePrefix,
-          reserveStart: request => db.reserveStart(row.id, request),
+          async reserveStart(request) {
+            const start = await db.reserveStart(row.id, request);
+            // Says so when the account was removed, not that it is busy.
+            if (!start) await find(row.id);
+            return start;
+          },
           countStart: () => db.countStart(row.id),
         }),
         own,
@@ -596,7 +601,10 @@ export function createAccounts<W extends string = string>(
       subagents.account === 'inherit' && parent
         ? candidates.find(({ id }) => id === parent.accountId)
         : undefined;
-    if (inherited) return countedLease(inherited, provider, lent, request);
+    if (inherited) {
+      const lease = await countedLease(inherited, provider, lent, request);
+      return lease ?? acquire(request, workload);
+    }
     const unpaused = candidates.filter(row => !isFuture(row.pausedUntil));
     const pickedId = await pickCandidate(
       await Promise.all(
@@ -619,10 +627,14 @@ export function createAccounts<W extends string = string>(
       await announcePool(providerId).catch(() => undefined);
       throw new NoAccountAvailableError(providerId, nextResetOf(rows));
     }
-    return countedLease(row, provider, lent, request);
+    const lease = await countedLease(row, provider, lent, request);
+    return lease ?? acquire(request, workload);
   };
 
-  /** Lend the account, and count the run in all processes for `remove`. */
+  /**
+   * Lend the account, and count the run in all processes for `remove`.
+   * Returns `undefined` when the account was removed since it was read.
+   */
   const countedLease = async (
     row: AccountRow,
     provider: AccountProvider,
@@ -631,10 +643,12 @@ export function createAccounts<W extends string = string>(
   ) => {
     // Runs go on before `accountsSql()` added the column.
     let isCounted = true;
-    await db.countLease(row.id, 1).catch((error: unknown) => {
+    const isStored = await db.countLease(row.id, 1).catch((error: unknown) => {
       if ((error as { code?: string }).code !== '42703') throw error;
       isCounted = false;
+      return true;
     });
+    if (!isStored) return undefined;
     return lend(row, provider, workload, request, isCounted);
   };
 
@@ -902,7 +916,8 @@ export function createAccounts<W extends string = string>(
 
   const check = async (): Promise<CheckResult> => {
     const failures: CheckResult['failures'] = [];
-    for (const row of await db.accounts()) {
+    const rows = await db.accounts();
+    for (const row of rows) {
       if (row.disabledAt) continue;
       try {
         if (row.loginLostAt) await announce(row.id);
@@ -911,8 +926,12 @@ export function createAccounts<W extends string = string>(
         failures.push({ accountId: row.id, error });
       }
     }
-    // A pool that lost its last account has no account that announces it.
-    for (const provider of await db.providersWithRemovals()) {
+    // Disabled and removed accounts do not announce their pool above.
+    const providersToAnnounce = new Set([
+      ...rows.map(row => row.provider),
+      ...(await db.providersWithRemovals()),
+    ]);
+    for (const provider of providersToAnnounce) {
       await announcePool(provider).catch(() => undefined);
     }
     await db.finishCheck();

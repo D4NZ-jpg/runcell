@@ -3,7 +3,10 @@
 export type AccountStatus =
   /** Runs can use the account. */
   | 'ready'
-  /** The provider asked to slow down. Lasts seconds to minutes. */
+  /**
+   * The provider asked to slow down, for seconds to minutes, or a person
+   * paused the account until `pausedUntil`.
+   */
   | 'paused'
   /** The quota is used up until `quota.resetsAt`. */
   | 'exhausted'

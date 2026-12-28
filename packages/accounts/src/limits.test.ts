@@ -576,6 +576,15 @@ describe('limits of one account', () => {
     ).resolves.toBe('started');
   });
 
+  it('say that the account of a waiting request was removed', async () => {
+    const { accounts, actor, add } = setup({ limits: { maxConcurrent: 1 } });
+    const { id } = await add('a');
+    const { start } = await limiterOf(accounts);
+    await accounts.disable(id, { actor, reason: 'old' });
+    await accounts.remove(id, { actor, confirm: 'a' });
+    await expect(start()).rejects.toBeInstanceOf(AccountNotFoundError);
+  });
+
   it('apply to the next requests of a lease that a run holds', async () => {
     const { accounts, actor, add } = setup({ limits: { maxConcurrent: 2 } });
     const { id } = await add('a');

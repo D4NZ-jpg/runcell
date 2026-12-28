@@ -1413,6 +1413,58 @@ describe('admin', () => {
     },
   );
 
+  it('picks another account when the first one is removed meanwhile', async () => {
+    const { add, another, tables } = setup({ strategy: 'fill-first' });
+    await add('a');
+    const { id } = await add('b');
+    let isRemoved = false;
+    const accounts = another({
+      pool: {
+        async connect() {
+          const client = await tables.pool.connect();
+          return {
+            release: () => {
+              client.release();
+            },
+            async query(sql, params) {
+              if (!isRemoved && sql.includes('SET leases =')) {
+                isRemoved = true;
+                await client.query(
+                  `DELETE FROM "${tables.table}" WHERE name = 'a'`,
+                );
+              }
+              return client.query(sql, params);
+            },
+          };
+        },
+      },
+    });
+    const lease = await poolOf(accounts).acquire(request());
+    expect(isRemoved).toBe(true);
+    expect(lease.key).toBe(`account:${id}`);
+  });
+
+  it('announces the empty pool at the next check when it failed for a disabled account', async () => {
+    const seen: string[] = [];
+    let isDown = true;
+    const { accounts, actor, add } = setup({
+      onEvent: ({ type }) => {
+        if (isDown && type === 'pool.empty')
+          throw new Error('mail server down');
+        seen.push(type);
+      },
+    });
+    const { id } = await add('a');
+    await expect(
+      accounts.disable(id, { actor, reason: 'old' }),
+    ).rejects.toThrow('mail server down');
+    seen.length = 0;
+    isDown = false;
+    await accounts.check();
+    await accounts.check();
+    expect(seen).toEqual(['pool.empty']);
+  });
+
   it('refuses to remove an account that only a subagent still uses', async () => {
     const { accounts, actor, add } = setup({
       subagents: { account: 'inherit' },
