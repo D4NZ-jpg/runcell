@@ -891,48 +891,7 @@ describe('createPiSession', () => {
     await sessionB.doDestroy();
   });
 
-  it('silently aborts a terminal turn only after Pi prompt settles', async () => {
-    const prompt = createDeferred<void>();
-    const abort = vi.fn(async () => {});
-    piMock.session = createPiAgentSession({
-      abort,
-      prompt: vi.fn(() => prompt.promise),
-    });
-    const session = await createPiSession({
-      sessionId: 'session-1',
-      sandboxSession: createSandboxSession(),
-      sessionWorkDir: '/sandbox/work',
-      settings: {},
-      isResume: false,
-    });
-    const controller = new AbortController();
-    const emit = vi.fn();
-    const control = await session.doPromptTurn({
-      prompt: 'go',
-      tools: [],
-      emit,
-      abortSignal: controller.signal,
-    });
-    let settled = false;
-    const observeSettled = () => {
-      settled = true;
-    };
-    control.done.then(observeSettled, observeSettled);
-
-    controller.abort(PI_SILENT_TURN_ABORT_REASON);
-    await vi.waitFor(() => expect(abort).toHaveBeenCalledTimes(1));
-    // Let any settlement queued by the abort run before checking.
-    await new Promise(resolve => setImmediate(resolve));
-    expect(settled).toBe(false);
-
-    prompt.reject(new DOMException('This operation was aborted', 'AbortError'));
-    await control.done;
-    expect(settled).toBe(true);
-    expect(emit.mock.calls.some(([part]) => part.type === 'error')).toBe(false);
-    await session.doDestroy();
-  });
-
-  it('flushes the turn usage when a silent abort ends the turn', async () => {
+  it('silently aborts only after Pi prompt settles and flushes the turn usage', async () => {
     // A structured-result submission aborts the turn with the silent reason;
     // the turn's usage delta must still be reported before the stream closes.
     const statsQueue = [
@@ -968,9 +927,18 @@ describe('createPiSession', () => {
       emit,
       abortSignal: controller.signal,
     });
+    let settled = false;
+    const observeSettled = () => {
+      settled = true;
+    };
+    control.done.then(observeSettled, observeSettled);
 
     controller.abort(PI_SILENT_TURN_ABORT_REASON);
     await vi.waitFor(() => expect(abort).toHaveBeenCalledTimes(1));
+    // Let any settlement queued by the abort run before checking.
+    await new Promise(resolve => setImmediate(resolve));
+    expect(settled).toBe(false);
+
     prompt.reject(new DOMException('This operation was aborted', 'AbortError'));
     await control.done;
 
@@ -1183,23 +1151,10 @@ describe('createPiSession', () => {
     await control.done;
 
     expect(prompt).toHaveBeenCalledTimes(1);
-    expect(resolvedToolResult).toMatchInlineSnapshot(
-      {
-        content: [{ type: 'text', text: '{"weather":"sunny"}' }],
-        details: undefined,
-      },
-      `
-      {
-        "content": [
-          {
-            "text": "{"weather":"sunny"}",
-            "type": "text",
-          },
-        ],
-        "details": undefined,
-      }
-    `,
-    );
+    expect(resolvedToolResult).toStrictEqual({
+      content: [{ type: 'text', text: '{"weather":"sunny"}' }],
+      details: undefined,
+    });
   });
 
   it('hands parked sessions the new run observers rather than retaining old callbacks', async () => {
@@ -2618,24 +2573,17 @@ describe('createPiSession', () => {
       { path: '<inline:1>', error: 'keychain unavailable' },
     ];
 
-    await expect(
-      createPiSession({
-        sessionId: 'session-ext-fail',
-        sandboxSession: createSandboxSession(),
-        sessionWorkDir: '/sandbox/ext-fail',
-        settings: {},
-        isResume: false,
-      }),
-    ).rejects.toThrow(PiExtensionError);
-    await expect(
-      createPiSession({
-        sessionId: 'session-ext-fail-2',
-        sandboxSession: createSandboxSession(),
-        sessionWorkDir: '/sandbox/ext-fail-2',
-        settings: {},
-        isResume: false,
-      }),
-    ).rejects.toThrow(/<inline:1>: keychain unavailable/);
+    const creation = createPiSession({
+      sessionId: 'session-ext-fail',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/ext-fail',
+      settings: {},
+      isResume: false,
+    });
+    await expect(creation).rejects.toThrow(PiExtensionError);
+    await expect(creation).rejects.toThrow(
+      /<inline:1>: keychain unavailable/,
+    );
   });
 
   it('rejects a configured model id that resolves to nothing', async () => {
