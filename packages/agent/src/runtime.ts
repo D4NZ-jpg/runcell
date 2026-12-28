@@ -935,8 +935,9 @@ async function runAttemptInWorkDir({
         onFailure(error) {
           readBack.failed = true;
           turnAbortController.abort(error);
-          // After a caller abort the turn has to end first: only then can the
-          // thread keep the interrupted conversation.
+          // After a caller abort the failed read alone does not end the run. The
+          // thread keeps the interrupted conversation only if the turn has ended
+          // when the run leaves the stream.
           if (!runOptions.signal?.aborted) endFailedReadBack();
         },
       });
