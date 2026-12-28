@@ -705,8 +705,6 @@ export function createAccounts<W extends string = string>(
         throw error;
       });
     if (!isAdded) await db.deleteCredentials(keyOf(accountId));
-    // A sweep drops a mark that stays, so it cannot fail the login.
-    await db.clearAdding(accountId).catch(() => undefined);
     return isAdded ? accountId : undefined;
   };
 

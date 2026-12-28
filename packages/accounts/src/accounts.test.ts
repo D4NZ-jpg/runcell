@@ -144,7 +144,7 @@ describe('device login', () => {
     const insertError = new Error('insert failed');
     const readError = new Error('read failed');
     fail = text => {
-      if (!text.startsWith(`INSERT INTO "${tables.table}"`)) return undefined;
+      if (!text.includes(`INSERT INTO "${tables.table}"`)) return undefined;
       fail = next => (next.includes('WHERE id = $1') ? readError : undefined);
       return insertError;
     };
@@ -444,7 +444,7 @@ describe('import', () => {
     };
     const down = new Error('database down');
     fail = text =>
-      text.startsWith(`INSERT INTO "${tables.table}"`) ||
+      text.includes(`INSERT INTO "${tables.table}"`) ||
       text.includes('WHERE id = $1')
         ? down
         : undefined;
@@ -473,6 +473,35 @@ describe('import', () => {
     });
     const { rows } = await sql.query(
       `SELECT key FROM "${tables.table}_state" WHERE key LIKE 'adding:%'`,
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it('adds no account whose login a cleanup already claimed', async () => {
+    let onQuery: (sql: string) => void = () => undefined;
+    const { accounts, actor, fake, sql, tables } = setup({
+      pool: faultyPool(createDatabase().pool, text => {
+        onQuery(text);
+        return undefined;
+      }),
+    });
+    onQuery = text => {
+      if (!text.includes(`INSERT INTO "${tables.table}"`)) return;
+      // Runs before the insert, like the cleanup of another process.
+      void sql.query(
+        `DELETE FROM "${tables.table}_state" WHERE key LIKE 'adding:%'`,
+      );
+    };
+
+    await expect(
+      accounts.importAccount(
+        { name: 'a', credential: fake.issue('a') },
+        { actor },
+      ),
+    ).rejects.toThrow('took too long');
+    await expect(accounts.list()).resolves.toMatchObject({ accounts: [] });
+    const { rows } = await sql.query(
+      `SELECT key FROM ${tables.credentialsTable} WHERE key LIKE 'account:%'`,
     );
     expect(rows).toEqual([]);
   });
