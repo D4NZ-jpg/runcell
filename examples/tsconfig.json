@@ -15,6 +15,5 @@
     "12-accounts/*.ts",
     "12-accounts/*.tsx",
     "../packages/accounts/components/css.d.ts"
-  ],
-  "exclude": ["node_modules"]
+  ]
 }
