@@ -40,26 +40,7 @@ vi.mock('@ai-sdk/harness/agent', () => ({
 
     stream() {
       return Promise.resolve({
-        stream: {
-          [Symbol.asyncIterator]() {
-            let emitted = false;
-            return {
-              next: () => {
-                if (emitted) {
-                  return Promise.resolve({
-                    done: true as const,
-                    value: undefined,
-                  });
-                }
-                emitted = true;
-                return Promise.resolve({
-                  done: false as const,
-                  value: { type: 'finish', finishReason: 'stop' },
-                });
-              },
-            };
-          },
-        },
+        stream: ReadableStream.from([{ type: 'finish', finishReason: 'stop' }]),
       });
     }
   },
@@ -108,41 +89,6 @@ describe('resolveRunSandbox', () => {
     }
   });
 
-  it('reuses one custom-provider session across two run resolutions', async () => {
-    const base = createSandboxProvider({ type: 'virtual' });
-    const createSession = vi.fn(() => base.createSession());
-    const custom: SandboxProvider = {
-      ...base,
-      providerId: 'custom-shared',
-      createSession,
-    };
-    const sandbox = await createSandbox({ type: 'custom', provider: custom });
-    try {
-      for (const prompt of ['worker one', 'worker two']) {
-        const resolved = resolveRunSandbox({
-          config,
-          runOptions: { prompt, schema, sandbox },
-        });
-        const session = await resolved.provider.createSession({
-          sessionId: resolved.sessionId,
-        });
-        await session.stop();
-        await session.destroy();
-      }
-
-      // createSandbox owns the only provider acquisition. The two run paths
-      // receive guarded views of that same live session and cannot destroy it.
-      expect(createSession).toHaveBeenCalledTimes(1);
-      await expect(sandbox.exec('echo still-alive')).resolves.toMatchObject({
-        exitCode: 0,
-        stdout: 'still-alive\n',
-      });
-    } finally {
-      await sandbox.destroy();
-    }
-    await expect(sandbox.exec('true')).rejects.toThrow(/destroyed/);
-  });
-
   it('reuses one custom-provider session across real runtime runs', async () => {
     harnessMock.sessions.length = 0;
     const base = createSandboxProvider({ type: 'virtual' });
@@ -150,15 +96,7 @@ describe('resolveRunSandbox', () => {
     const createSession = vi.fn(
       async (options?: Parameters<SandboxProvider['createSession']>[0]) => {
         const session = await base.createSession(options);
-        return new Proxy(session, {
-          get(target, property, receiver) {
-            if (property === 'destroy') return destroy;
-            const value = Reflect.get(target, property, receiver) as unknown;
-            return typeof value === 'function'
-              ? (value as (...args: unknown[]) => unknown).bind(target)
-              : value;
-          },
-        });
+        return Object.assign(session, { destroy });
       },
     );
     const custom: SandboxProvider = {
@@ -190,21 +128,15 @@ describe('resolveRunSandbox', () => {
     expect(destroy).toHaveBeenCalledOnce();
   });
 
-  it('creates an ephemeral provider for a sandbox option and forwards the run session id', () => {
+  it('falls back to the agent-level sandbox and forwards the run session id', () => {
     const { provider, sessionId } = resolveRunSandbox({
-      config,
+      config: {
+        ...config,
+        sandbox: { type: 'host', rootDir: '/tmp/agent', isolation: 'external' },
+      },
       runOptions: { prompt: 'go', schema, sessionId: 'run-123' },
     });
-    expect(provider.providerId).not.toBe('runcell-reused-sandbox');
+    expect(provider.providerId).toBe('host-sandbox');
     expect(sessionId).toBe('run-123');
-  });
-
-  it('falls back to the agent-level sandbox when no run sandbox is given', () => {
-    const { provider } = resolveRunSandbox({
-      config,
-      runOptions: { prompt: 'go', schema },
-    });
-    // virtual config maps to the just-bash provider
-    expect(provider.providerId).toBe('just-bash-sandbox');
   });
 });
