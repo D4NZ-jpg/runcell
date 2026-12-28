@@ -148,7 +148,8 @@ export interface UIChatRunInput {
   files: { path: string; bytes: Uint8Array; mediaType?: string }[];
   /**
    * The same history as real user and assistant turns, or `undefined` when it
-   * cannot be sent that way. `prompt` always holds the complete transcript.
+   * cannot be sent that way. `prompt` always holds the complete transcript,
+   * which the harness sends to models that gain nothing from real turns.
    */
   priorTurns?: PiPriorTurns;
 }
@@ -190,7 +191,8 @@ function toPriorTurns(
   if (newest?.role !== 'user' || turns[0]?.role === 'assistant') {
     return undefined;
   }
-  if (turns.length === 0 && newest.text.startsWith('/')) {
+  // The runtime trims a prompt, so " /command" also runs as a command.
+  if (turns.length === 0 && newest.text.trimStart().startsWith('/')) {
     return undefined;
   }
   return { turns, prompt: newest.text };

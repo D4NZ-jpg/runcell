@@ -21,27 +21,43 @@ type Reply =
   | { tool: string; arguments: Record<string, unknown> }
   | { error: string };
 
+interface FakeModel {
+  provider: string;
+  id: string;
+  api: string;
+  compat?: { cacheControlFormat: 'anthropic' };
+}
+
+/** Pi's data for a model whose prompt cache reuses whole blocks only. */
+const CLAUDE: FakeModel = {
+  provider: 'fake',
+  id: 'claude-model',
+  api: 'anthropic-messages',
+};
+
 function contentText(content: unknown): string {
   return typeof content === 'string'
     ? content
     : (content as { text?: string }[]).map(part => part.text ?? '').join('');
 }
 
-/** Register `fake/model`, recording each request and answering with `script`. */
+/** Register `model`, recording each request and answering with `script`. */
 function fakeProvider(
   requests: Turn[][],
   script: (turns: Turn[], index: number) => Reply,
   contextWindow: number,
+  { provider, id, api, compat }: FakeModel = CLAUDE,
 ): ExtensionFactory {
   return pi => {
-    pi.registerProvider('fake', {
+    pi.registerProvider(provider, {
       baseUrl: 'http://fake.invalid',
       apiKey: 'fake-key',
-      api: 'fake-api',
+      api,
       models: [
         {
-          id: 'model',
+          id,
           name: 'Fake',
+          ...(compat ? { compat } : {}),
           reasoning: false,
           input: ['text'],
           cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
@@ -73,9 +89,9 @@ function fakeProvider(
                     },
                   ]
                 : [],
-          api: 'fake-api',
-          provider: 'fake',
-          model: 'model',
+          api,
+          provider,
+          model: id,
           usage: {
             input,
             output: 1,
@@ -118,21 +134,28 @@ function setup(
     tools?: Parameters<typeof createAgent>[0]['tools'];
     systemPrompt?: string;
     contextWindow?: number;
+    model?: FakeModel;
     credentials?: Parameters<typeof createAgent>[0]['credentials'];
   } = {},
 ) {
   const requests: Turn[][] = [];
+  const model = options.model ?? CLAUDE;
   const agent = createAgent({
-    model: 'fake/model',
+    model: `${model.provider}/${model.id}`,
     credentials: options.credentials ?? {
       type: 'apiKeys',
-      keys: { fake: 'fake-key' },
+      keys: { [model.provider]: 'fake-key' },
     },
     ...(options.tools ? { tools: options.tools } : {}),
     ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
     pi: {
       extensions: [
-        fakeProvider(requests, script, options.contextWindow ?? CONTEXT_WINDOW),
+        fakeProvider(
+          requests,
+          script,
+          options.contextWindow ?? CONTEXT_WINDOW,
+          model,
+        ),
         ...(options.extensions ?? []),
       ],
     },
@@ -472,6 +495,18 @@ describe('slash commands in a messages history', () => {
     expect(requests).toHaveLength(0);
   });
 
+  it('ignores whitespace in front of a command that is the only message', async () => {
+    const { agent, requests, wiped } = setupWipe();
+    await agent.run({ messages: [user(' \n/wipe now')] });
+    expect(wiped).toEqual(['now']);
+    expect(requests).toHaveLength(0);
+    await agent.run({
+      messages: [user('hi'), assistant('hello'), user(' /wipe all')],
+    });
+    expect(wiped).toEqual(['now']);
+    expect(conversation(requests[0]).at(-1)?.text).toBe(' /wipe all');
+  });
+
   it('does not turn an attachment into the argument of a command', async () => {
     const { agent, requests, wiped } = setupWipe();
     await agent.run({ messages: [withFile('/wipe', 'a.txt')] });
@@ -531,6 +566,122 @@ describe('slash commands in a messages history', () => {
       /SKILL BODY\n<\/skill>\n\n[\s\S]*send the invoice$/,
     );
   });
+});
+
+describe('the format of a messages history for each model', () => {
+  const messages = [
+    withFile('one', 'a.txt'),
+    assistant('first'),
+    withFile('two', 'b.txt'),
+  ];
+  const realTurns = [
+    { role: 'user', text: 'one [attached: attachments/a.txt]' },
+    { role: 'assistant', text: 'first' },
+    { role: 'user', text: 'two [attached: attachments/b.txt]' },
+  ];
+  const transcript = [
+    {
+      role: 'user',
+      text:
+        'Conversation so far:\nUser: one [attached: attachments/a.txt]\n' +
+        'Assistant: first\n\ntwo\n\n' +
+        'The user attached this file to the message:\n- attachments/b.txt',
+    },
+  ];
+
+  it.each<[string, FakeModel, Turn[]]>([
+    ['Claude through the Anthropic API', CLAUDE, realTurns],
+    [
+      'Claude through an API that takes Anthropic cache markers',
+      {
+        provider: 'fake',
+        id: 'anthropic/claude-model',
+        api: 'openai-completions',
+        compat: { cacheControlFormat: 'anthropic' },
+      },
+      realTurns,
+    ],
+    [
+      'Claude through an API without cache markers',
+      {
+        provider: 'fake',
+        id: 'anthropic/claude-model',
+        api: 'openai-completions',
+      },
+      transcript,
+    ],
+    [
+      'another model through the Anthropic API',
+      { provider: 'fake', id: 'openai/gpt-model', api: 'anthropic-messages' },
+      transcript,
+    ],
+    [
+      'a model behind an unknown API',
+      { provider: 'fake', id: 'claude-model', api: 'fake-api' },
+      transcript,
+    ],
+  ])('fits %s', async (_name, model, expected) => {
+    const { agent, requests } = setup(undefined, { model });
+    await agent.run({ messages });
+    expect(requests).toHaveLength(1);
+    expect(conversation(requests[0])).toEqual(expected);
+  });
+
+  /*
+   * With a gateway key, Pi's `vercel-ai-gateway` entry for the id wins over
+   * the direct provider, so a fallback can change the API within one run.
+   */
+  it.each<[string, string, string, Turn[], Turn[]]>([
+    [
+      'to a provider that matches inside a block',
+      'anthropic-messages',
+      'openai-completions',
+      realTurns,
+      transcript,
+    ],
+    [
+      'to a provider that matches whole blocks',
+      'openai-completions',
+      'anthropic-messages',
+      transcript,
+      realTurns,
+    ],
+  ])(
+    'changes when credentials fall back %s',
+    async (_name, directApi, gatewayApi, first, second) => {
+      const id = 'fake/claude-model';
+      const direct: Turn[][] = [];
+      const gateway: Turn[][] = [];
+      const agent = createAgent({
+        model: id,
+        credentials: [
+          { type: 'apiKeys', keys: { fake: 'fake-key' } },
+          { type: 'apiKeys', keys: { 'vercel-ai-gateway': 'fake-key' } },
+        ],
+        pi: {
+          extensions: [
+            fakeProvider(
+              direct,
+              () => ({ error: '401 unauthorized' }),
+              CONTEXT_WINDOW,
+              { provider: 'fake', id: 'claude-model', api: directApi },
+            ),
+            fakeProvider(gateway, () => ({ text: 'done' }), CONTEXT_WINDOW, {
+              provider: 'vercel-ai-gateway',
+              id,
+              api: gatewayApi,
+            }),
+          ],
+        },
+      });
+      const result = await agent.run({ messages });
+      expect(result.text).toBe('done');
+      expect(direct).toHaveLength(1);
+      expect(gateway).toHaveLength(1);
+      expect(conversation(direct[0])).toEqual(first);
+      expect(conversation(gateway[0])).toEqual(second);
+    },
+  );
 });
 
 describe('messages history that stays a transcript', () => {

@@ -5,6 +5,8 @@ type AssistantMessage = Extract<
   { role: 'assistant' }
 >;
 
+type PiModel = NonNullable<AgentSession['model']>;
+
 /** A conversation that did not run in this Pi session. */
 export interface PiPriorTurns {
   /**
@@ -18,6 +20,38 @@ export interface PiPriorTurns {
   }>;
   /** The newest user message, without any of the history. */
   readonly prompt: string;
+}
+
+/**
+ * Whether requests to this model reuse the prompt cache only up to the end of a
+ * whole content block, so that a transcript that grows inside one block is paid
+ * for again on every turn. That is Claude behind an API for which Pi sets cache
+ * markers. Other models match inside a block and gain nothing from real turns.
+ *
+ * Neither the API nor the name is enough: gateways serve other vendors' models
+ * through the Anthropic Messages API, and Claude is also sold behind APIs for
+ * which Pi sets no markers. Anything unknown counts as `false`.
+ */
+export function cachesWholeBlocks(
+  model: Pick<PiModel, 'api' | 'id' | 'compat'>,
+): boolean {
+  // `claude-...`, `anthropic/claude-...`, or `us.anthropic.claude-...`.
+  if (!/(?:^|[/.])claude-/i.test(model.id)) {
+    return false;
+  }
+  switch (model.api) {
+    case 'anthropic-messages':
+    case 'bedrock-converse-stream':
+      return true;
+    case 'openai-completions':
+      return (
+        model.compat !== undefined &&
+        'cacheControlFormat' in model.compat &&
+        model.compat.cacheControlFormat === 'anthropic'
+      );
+    default:
+      return false;
+  }
 }
 
 /**

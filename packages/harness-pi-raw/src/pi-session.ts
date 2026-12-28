@@ -52,6 +52,7 @@ import {
   type PiTranslatorState,
 } from './pi-translate';
 import {
+  cachesWholeBlocks,
   insertPriorTurns,
   priorTurnsFit,
   type PiPriorTurns,
@@ -360,8 +361,9 @@ export interface PiSessionSettings {
   /**
    * An earlier conversation to send as real turns before the first prompt of a
    * fresh session. The caller's prompt text must also contain that history: it
-   * is sent instead when the history is too long for the model (see
-   * {@link priorTurnsFit}). Resumed sessions ignore this.
+   * is sent instead when real turns would not save prompt cache cost on the
+   * resolved model (see {@link cachesWholeBlocks}) or the history is too long
+   * for it (see {@link priorTurnsFit}). Resumed sessions ignore this.
    */
   readonly priorTurns?: PiPriorTurns;
 
@@ -1551,9 +1553,11 @@ export async function createPiSession(
       const priorTurns =
         !instructionsApplied &&
         input.settings.priorTurns &&
+        resolvedModel &&
+        cachesWholeBlocks(resolvedModel) &&
         priorTurnsFit(
           input.settings.priorTurns,
-          resolvedModel?.contextWindow ?? 0,
+          resolvedModel.contextWindow,
           settingsManager.getCompactionReserveTokens(resolvedModel),
         )
           ? input.settings.priorTurns

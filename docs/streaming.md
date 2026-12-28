@@ -78,11 +78,18 @@ for custom transports.
 prompt. For durable server-side history, prefer [threads](./threads.md) and
 `prompt`.
 
-The model receives earlier messages as real user and assistant turns, so a
-provider can reuse its prompt cache for them. Neighboring messages with the same
-role are joined. Only text and attachment paths are sent: reasoning, tool calls,
-and tool results in earlier messages are left out. Runcell instead sends the
-whole history as one text transcript in front of the prompt when:
+Only the text and attachment paths of earlier messages are sent: reasoning, tool
+calls, and tool results are left out. By default, the whole history is one text
+transcript in front of the prompt.
+
+Claude receives earlier messages as real user and assistant turns instead,
+because its prompt cache reuses only whole blocks, and a transcript is a single
+block that changes on every turn. Neighboring messages with the same role are
+joined. This applies to Claude models on the Anthropic Messages API, on Amazon
+Bedrock, and on OpenAI-compatible APIs whose model entry sets
+`compat.cacheControlFormat` to `'anthropic'`. The model that serves the attempt
+decides, also after a [credential fallback](./credentials.md#fallback-chain).
+Claude still receives the transcript when:
 
 - the history starts with an assistant message or contains a `system` message
 - the user message before the newest one has no text answer, because the
@@ -99,8 +106,7 @@ extension's `input` handler chooses for a message without a leading slash is
 still expanded.
 
 **The client controls `messages`.** It can change or invent any message,
-including assistant messages, and those reach the model as its own earlier
-turns. Do not rely on this history for permissions or approvals. When the
+including assistant messages, and those reach Claude as its own earlier turns. Do not rely on this history for permissions or approvals. When the
 history must be trusted, keep it on the server with [threads](./threads.md) and
 accept only the new message from the client.
 

@@ -262,9 +262,9 @@ export interface RunOptionsBase<W extends string = string> {
   /**
    * A UI chat history in the AI SDK `UIMessage` shape (as POSTed by
    * `useChat` and assistant-ui's `useChatRuntime`). The last message must be
-   * a user message; it becomes the prompt. Earlier messages are sent as real
-   * turns, or as a text transcript when that is not possible (for example with
-   * a `schema` or a `system` message). Provide either `messages` or
+   * a user message; it becomes the prompt. Earlier messages are sent before it
+   * as a text transcript, or to Claude as real turns when that is possible (not
+   * with a `schema` or a `system` message, for example). Provide either `messages` or
    * `prompt`, not both. Cannot be combined with `thread`: use `prompt` for
    * the new turn when continuing a thread.
    */
