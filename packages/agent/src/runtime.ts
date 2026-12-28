@@ -682,9 +682,8 @@ async function runAttemptWithHarness({
   // A thread carries its own compressed journal, so it can resume the exact
   // conversation in any sandbox. Without one, or with one whose bytes no
   // longer decode, fall back to neutral replay.
-  const continuation = decodePiContinuation(
-    readPiContinuation(threadInternals?.continuation),
-  );
+  const storedContinuation = readPiContinuation(threadInternals?.continuation);
+  const continuation = decodePiContinuation(storedContinuation);
   const resumeFrom = continuation?.resume;
   const threadContext =
     threadInternals && continuation === undefined
@@ -987,7 +986,13 @@ async function runAttemptWithHarness({
       // A failed capture destroys the session, and an owned sandbox is
       // disposed regardless of how the capture went.
       const captured = await bestEffort(() =>
-        captureContinuation({ session, sandboxContext, interrupted }),
+        captureContinuation({
+          session,
+          sandboxContext,
+          interrupted,
+          // A stored journal that did not decode must not be extended.
+          previous: continuation && storedContinuation,
+        }),
       );
       if (captured) {
         threadInternals.continuation = captured;
@@ -1147,6 +1152,7 @@ async function captureContinuation({
   session,
   sandboxContext,
   interrupted,
+  previous,
 }: {
   session: {
     hasUnfinishedTurn(): boolean;
@@ -1154,14 +1160,16 @@ async function captureContinuation({
   };
   sandboxContext: SandboxContext | undefined;
   interrupted: boolean;
+  /** The capture this run resumed from; only its new bytes are compressed. */
+  previous: PiContinuation | undefined;
 }): Promise<PiContinuation | undefined> {
   if (interrupted && session.hasUnfinishedTurn()) {
     return undefined;
   }
   const capture = (async () => {
     const resume = await session.detach();
-    const journalGz = await readJournal(sandboxContext, resume);
-    return journalGz ? { engine: 'pi' as const, resume, journalGz } : undefined;
+    const journal = await readJournal(sandboxContext, resume, previous);
+    return journal ? { engine: 'pi' as const, resume, ...journal } : undefined;
   })();
   return interrupted
     ? withTimeout(capture, INTERRUPTED_CAPTURE_TIMEOUT_MS)
@@ -1256,7 +1264,37 @@ function safeEmit<TArgs extends unknown[]>(
   }
 }
 
-interface PiContinuation {
+/**
+ * A compressed Pi journal plus what it encodes: `journalGz` is a gzip stream
+ * of `journalMembers` concatenated members for the journal's first
+ * `journalBytes` bytes, identified by `journalPrefixHash` (see
+ * `hashJournalPrefix`). `journalFullGzBytes` is the stream's size the last
+ * time it was a single member. The cache fields let the next capture gzip
+ * only the bytes Pi appended, and decide when to re-gzip the whole journal.
+ */
+interface CapturedJournal {
+  journalGz: string;
+  journalBytes: number;
+  journalPrefixHash: string;
+  journalMembers: number;
+  journalFullGzBytes: number;
+}
+
+/** Bytes hashed at each end of a captured journal to recognise it next turn. */
+const JOURNAL_HASH_WINDOW_BYTES = 64 * 1024;
+/**
+ * A capture re-gzips the whole journal as one member once the stream would
+ * hold more than this many members, or would exceed its last single-member
+ * size by more than this factor. Every member restarts gzip's 32 KiB window,
+ * so an unbounded stream of small turns compresses noticeably worse than one
+ * member; the growth factor bounds that overhead, the member count bounds the
+ * stream for many tiny appends, and the full gzip stays amortised. Exported
+ * for testing.
+ */
+export const JOURNAL_MAX_MEMBERS = 64;
+export const JOURNAL_REGZIP_GROWTH = 1.25;
+
+interface PiContinuation extends Partial<CapturedJournal> {
   engine: 'pi';
   resume: HarnessAgentResumeSessionState;
   journalGz: string;
@@ -1288,7 +1326,9 @@ function decodePiContinuation(
  * Read a Pi continuation from a thread's opaque state, or `undefined` when
  * absent or malformed. A resume state that froze an unfinished turn is
  * unusable too: the harness would refuse a new prompt on it until the turn
- * is continued, so it falls back to replay. Exported for testing.
+ * is continued, so it falls back to replay. The incremental-capture cache
+ * fields are optional so a thread written before they existed still resumes
+ * (its next capture is a full gzip). Exported for testing.
  */
 export function readPiContinuation(
   continuation: ThreadContinuation | undefined,
@@ -1299,13 +1339,37 @@ export function readPiContinuation(
     continuation.resume != null &&
     (continuation.resume as { continueFrom?: unknown }).continueFrom == null
   ) {
+    const {
+      journalBytes,
+      journalPrefixHash,
+      journalMembers,
+      journalFullGzBytes,
+    } = continuation;
+    const cache =
+      isCount(journalBytes) &&
+      typeof journalPrefixHash === 'string' &&
+      isCount(journalMembers) &&
+      journalMembers >= 1 &&
+      isCount(journalFullGzBytes)
+        ? {
+            journalBytes,
+            journalPrefixHash,
+            journalMembers,
+            journalFullGzBytes,
+          }
+        : {};
     return {
       engine: 'pi',
       resume: continuation.resume as HarnessAgentResumeSessionState,
       journalGz: continuation.journalGz,
+      ...cache,
     };
   }
   return undefined;
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
 function continuationSessionId(
@@ -1351,7 +1415,8 @@ async function writeJournal({
 async function readJournal(
   sandboxContext: SandboxContext | undefined,
   resume: HarnessAgentResumeSessionState,
-): Promise<string | undefined> {
+  previous: PiContinuation | undefined,
+): Promise<CapturedJournal | undefined> {
   if (!sandboxContext) {
     return undefined;
   }
@@ -1360,7 +1425,91 @@ async function readJournal(
     return undefined;
   }
   const bytes = await sandboxContext.session.readBinaryFile({ path });
-  return bytes ? gzipToBase64(bytes) : undefined;
+  return bytes ? captureJournal(bytes, previous) : undefined;
+}
+
+/**
+ * Compress a journal, reusing the previous capture when the journal still
+ * starts with the bytes it encodes: only the appended tail is gzipped and
+ * added as a new gzip member, so per-turn cost tracks the turn, not the whole
+ * conversation. Any mismatch (journal rewritten, truncated, or no cache
+ * fields) and the member/growth limits fall back to a full gzip. The result
+ * always decodes with a plain `gunzipSync`. Exported for testing.
+ */
+export function captureJournal(
+  bytes: Uint8Array,
+  previous: Partial<CapturedJournal> | undefined,
+): CapturedJournal {
+  const prefixLength = previous?.journalBytes;
+  if (
+    previous?.journalGz !== undefined &&
+    previous.journalPrefixHash !== undefined &&
+    previous.journalMembers !== undefined &&
+    previous.journalFullGzBytes !== undefined &&
+    prefixLength !== undefined &&
+    prefixLength <= bytes.length &&
+    hashJournalPrefix(bytes, prefixLength) === previous.journalPrefixHash
+  ) {
+    if (prefixLength === bytes.length) {
+      return {
+        journalGz: previous.journalGz,
+        journalBytes: prefixLength,
+        journalPrefixHash: previous.journalPrefixHash,
+        journalMembers: previous.journalMembers,
+        journalFullGzBytes: previous.journalFullGzBytes,
+      };
+    }
+    if (previous.journalMembers < JOURNAL_MAX_MEMBERS) {
+      const stream = Buffer.concat([
+        Buffer.from(previous.journalGz, 'base64'),
+        gzipSync(bytes.subarray(prefixLength)),
+      ]);
+      if (
+        stream.length <=
+        previous.journalFullGzBytes * JOURNAL_REGZIP_GROWTH
+      ) {
+        return {
+          journalGz: stream.toString('base64'),
+          journalBytes: bytes.length,
+          journalPrefixHash: hashJournalPrefix(bytes, bytes.length),
+          journalMembers: previous.journalMembers + 1,
+          journalFullGzBytes: previous.journalFullGzBytes,
+        };
+      }
+    }
+  }
+  const journalGz = gzipSync(bytes);
+  return {
+    journalGz: journalGz.toString('base64'),
+    journalBytes: bytes.length,
+    journalPrefixHash: hashJournalPrefix(bytes, bytes.length),
+    journalMembers: 1,
+    journalFullGzBytes: journalGz.length,
+  };
+}
+
+/**
+ * Identify the first `length` bytes of a journal by hashing a bounded window
+ * at each end, so the per-turn check costs O(window), not O(journal). This
+ * relies on how Pi's `SessionManager` writes its session file: it creates the
+ * file once and then only appends entries (`appendFileSync`); its one in-place
+ * rewrite, the version migration on open, changes the header line, which the
+ * leading window covers; branching only moves the in-memory leaf and appends;
+ * forks and new sessions go to a different file name, with a different header
+ * on its first line. A truncation shrinks the file below `length`, and a
+ * truncate-then-append changes the trailing window. Only a same-length
+ * rewrite confined to the bytes between the two windows would go unnoticed,
+ * and nothing in Pi writes the file that way.
+ */
+function hashJournalPrefix(bytes: Uint8Array, length: number): string {
+  const hash = createHash('sha256');
+  if (length <= 2 * JOURNAL_HASH_WINDOW_BYTES) {
+    hash.update(bytes.subarray(0, length));
+  } else {
+    hash.update(bytes.subarray(0, JOURNAL_HASH_WINDOW_BYTES));
+    hash.update(bytes.subarray(length - JOURNAL_HASH_WINDOW_BYTES, length));
+  }
+  return hash.digest('hex');
 }
 
 /**
@@ -1379,10 +1528,6 @@ async function acquireSandboxSession(
   return resume && provider.resumeSession
     ? provider.resumeSession(options)
     : provider.createSession(options);
-}
-
-function gzipToBase64(bytes: Uint8Array): string {
-  return gzipSync(bytes).toString('base64');
 }
 
 function gunzipFromBase64(data: string): Uint8Array {
