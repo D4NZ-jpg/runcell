@@ -735,7 +735,7 @@ export async function createPiSession(
       settingsManager.setHttpIdleTimeoutMs(input.settings.httpIdleTimeoutMs);
     }
 
-    // Run-scoped env (for the model resolver's gateway fallback heuristic).
+    // Run-scoped env (for the model resolver's gateway routing).
     const resolverEnv = await resolvePiAuth(
       input.settings.auth,
       process.env,
