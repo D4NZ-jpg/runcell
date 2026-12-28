@@ -208,16 +208,25 @@ function buildRequiredDirectories(
   return directories;
 }
 
+/**
+ * Reconcile the host mirror with the sandbox's Pi-scoped entries. Calls
+ * `onChange` after each host file or directory it creates, rewrites, or
+ * removes, so callers can skip re-reading Pi's resources when nothing changed.
+ * Reported per change so that a sync that fails halfway is not missed.
+ */
 export async function syncHostWorkspaceFromSandbox(args: {
   sandbox: Experimental_SandboxSession;
   sandboxWorkDir: string;
   hostWorkDir: string;
+  onChange?: () => void;
 }): Promise<void> {
-  const { sandbox, sandboxWorkDir, hostWorkDir } = args;
+  const { sandbox, sandboxWorkDir, hostWorkDir, onChange } = args;
   const remoteEntries = await listRemoteWorkspaceEntries(
     sandbox,
     sandboxWorkDir,
   );
+  const hostEntries = await collectHostScopedEntries(hostWorkDir);
+  const hostDirectories = new Set(hostEntries.directories);
   const requiredDirectories = buildRequiredDirectories(
     remoteEntries.directories,
     remoteEntries.files,
@@ -225,11 +234,11 @@ export async function syncHostWorkspaceFromSandbox(args: {
 
   // An entry missing from an incomplete listing may still exist.
   if (remoteEntries.isComplete) {
-    const hostEntries = await collectHostScopedEntries(hostWorkDir);
     const remoteFiles = new Set(remoteEntries.files);
     for (const relativePath of hostEntries.files) {
       if (!remoteFiles.has(relativePath)) {
         await rm(path.join(hostWorkDir, relativePath), { force: true });
+        onChange?.();
       }
     }
 
@@ -241,6 +250,7 @@ export async function syncHostWorkspaceFromSandbox(args: {
         recursive: true,
         force: true,
       });
+      onChange?.();
     }
   }
 
@@ -248,6 +258,9 @@ export async function syncHostWorkspaceFromSandbox(args: {
     (a, b) => a.length - b.length,
   )) {
     await mkdir(path.join(hostWorkDir, relativePath), { recursive: true });
+    if (!hostDirectories.has(relativePath)) {
+      onChange?.();
+    }
   }
 
   for (const relativePath of remoteEntries.files) {
@@ -275,6 +288,7 @@ export async function syncHostWorkspaceFromSandbox(args: {
     if (shouldWrite) {
       await mkdir(path.dirname(hostPath), { recursive: true });
       await writeFile(hostPath, content);
+      onChange?.();
     }
   }
 }
