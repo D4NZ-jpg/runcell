@@ -8,6 +8,7 @@
  *   - against Zod 4 AND Zod 3 (the public schema surface is Standard Schema, so
  *     it must not lock consumers to one Zod major),
  *   - the optional `@ai-sdk/sandbox-vercel` peer is NOT pulled in,
+ *   - importing `runcell` does not load the Pi engine (that is a first-run cost),
  *   - the runtime works with no model: create sandbox, exec, snapshot, restore,
  *   - readPdfPages renders in its packed worker, and still renders from an
  *     esbuild bundle that ships without the worker file.
@@ -163,12 +164,20 @@ const TSCONFIG = JSON.stringify(
 );
 
 const RUNTIME_MJS = `
-import {
-  createVirtualSandbox,
-  restoreSandbox,
-  uiChatMessageAttachments,
-} from 'runcell';
 import assert from 'node:assert';
+import { registerHooks } from 'node:module';
+
+// Importing runcell must not load the Pi engine; a run pays for it instead.
+const piEngineLoads = [];
+registerHooks({
+  load(url, context, next) {
+    if (url.includes('/@earendil-works/pi-coding-agent/')) piEngineLoads.push(url);
+    return next(url, context);
+  },
+});
+const { createVirtualSandbox, restoreSandbox, uiChatMessageAttachments } =
+  await import('runcell');
+assert.deepEqual(piEngineLoads, []);
 
 const photo = (text) => ({
   type: 'file',

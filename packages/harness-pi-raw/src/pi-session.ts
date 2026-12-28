@@ -1,22 +1,14 @@
-import {
-  createAgentSession,
-  DEFAULT_MAX_BYTES,
-  DEFAULT_MAX_LINES,
+import type {
+  AgentSession,
+  AgentToolResult,
+  CreateModelRuntimeOptions,
   DefaultResourceLoader,
-  defineTool,
-  formatSize,
+  ExtensionFactory,
   ModelRuntime,
-  SessionManager,
+  ResourceLoader,
   SettingsManager,
-  truncateHead,
-  truncateTail,
-  type AgentSession,
-  type AgentToolResult,
-  type CreateModelRuntimeOptions,
-  type ExtensionFactory,
-  type ResourceLoader,
-  type Skill,
-  type ToolDefinition,
+  Skill,
+  ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -645,9 +637,39 @@ function applyPendingProviderRegistrations({
   extensionsResult.runtime.pendingProviderRegistrations = [];
 }
 
+type PiCodingAgentModule = typeof import('@earendil-works/pi-coding-agent');
+
+let piCodingAgentModule: Promise<PiCodingAgentModule> | undefined;
+
+/**
+ * Pi's engine is ~1.4 s CPU and ~1500 modules to load, and only sessions
+ * need it, so it is imported on the first session instead of at import time.
+ * A rejected load is not cached: the next session retries the import.
+ */
+export function loadPiCodingAgent(): Promise<PiCodingAgentModule> {
+  piCodingAgentModule ??= import('@earendil-works/pi-coding-agent').catch(
+    (error: unknown) => {
+      piCodingAgentModule = undefined;
+      throw error;
+    },
+  );
+  return piCodingAgentModule;
+}
+
 export async function createPiSession(
   input: CreatePiSessionInput,
 ): Promise<HarnessV1Session> {
+  const pi = await loadPiCodingAgent();
+  const {
+    createAgentSession,
+    DefaultResourceLoader,
+    defineTool,
+    ModelRuntime,
+    SessionManager,
+    SettingsManager,
+  } = pi;
+  // The first load takes seconds and cannot be interrupted.
+  input.abortSignal?.throwIfAborted();
   if (input.isResume) {
     const key = parkKey(input.sessionId, input.resumeSessionFileName);
     const parkedSession = parkedPiSessions.get(key);
@@ -1214,6 +1236,7 @@ export async function createPiSession(
           native,
           remoteOps,
           requestApproval: requestBuiltinToolApproval,
+          pi,
         }),
       ),
       ...userTools.map(spec =>
@@ -1222,6 +1245,7 @@ export async function createPiSession(
           early: earlyToolResults,
           isDuplicate: isDuplicateToolCall,
           settleOnAbort: () => !silentAbort,
+          defineTool,
         }),
       ),
     ];
@@ -1445,6 +1469,16 @@ export async function createPiSession(
       const unsubErr = session.subscribe(raw => {
         const ev = parseNativeEvent(raw);
         if (!ev) return;
+        // Pi ignores `abort()` while it runs input hooks and auth checks,
+        // because no agent run exists yet. Repeat it at the two points that
+        // precede a model request: the start of the run, and the start of a
+        // compaction, which can come before the run.
+        if (
+          (ev.type === 'agent_start' || ev.type === 'compaction_start') &&
+          turnOpts.abortSignal?.aborted
+        ) {
+          void session.abort().catch(() => {});
+        }
         if (ev.type === 'message_start' && ev.message?.role === 'assistant') {
           attemptStreamedText = false;
         } else if (
@@ -1899,6 +1933,16 @@ function countBufferLines(buffer: Buffer): number {
   return buffer[buffer.length - 1] === LINE_FEED ? count : count + 1;
 }
 
+/** Pi's own limits and helpers. Taken from the loaded engine, never imported. */
+type PiTruncation = Pick<
+  PiCodingAgentModule,
+  | 'DEFAULT_MAX_BYTES'
+  | 'DEFAULT_MAX_LINES'
+  | 'formatSize'
+  | 'truncateHead'
+  | 'truncateTail'
+>;
+
 /*
  * The model-visible `read` contract is Pi's stock one: at most
  * DEFAULT_MAX_LINES / DEFAULT_MAX_BYTES of the requested range, then a notice
@@ -1908,12 +1952,15 @@ function countBufferLines(buffer: Buffer): number {
  * string.
  */
 function formatReadOutput(input: {
+  pi: PiTruncation;
   buffer: Buffer;
   filePath: string;
   offset?: number;
   limit?: number;
 }): string {
   const { buffer, offset, limit } = input;
+  const { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } =
+    input.pi;
   const totalLines = countBufferLines(buffer);
   if (totalLines === 0) return '';
   const startLine = offset ? Math.max(0, offset - 1) : 0;
@@ -1984,7 +2031,11 @@ function formatReadOutput(input: {
  * there) and tell the model what was cut. The exit-code suffix stays after the
  * notice so it is never truncated away.
  */
-function formatBashOutput(output: string, exitCode: number | null): string {
+function formatBashOutput(
+  { DEFAULT_MAX_BYTES, formatSize, truncateTail }: PiTruncation,
+  output: string,
+  exitCode: number | null,
+): string {
   const truncation = truncateTail(output);
   let text = truncation.content;
   if (truncation.truncated) {
@@ -2086,7 +2137,9 @@ function buildBuiltinToolDefinition(input: {
     toolCallId: string;
     nativeName: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
   }) => Promise<{ approved: boolean; reason?: string }>;
+  pi: PiCodingAgentModule;
 }): ToolDefinition {
+  const { defineTool, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } = input.pi;
   switch (input.native) {
     case 'read':
       return defineTool({
@@ -2116,6 +2169,7 @@ function buildBuiltinToolDefinition(input: {
           if (imageMimeType) return readImageToolResult(buffer, imageMimeType);
           return asPiToolResult(
             formatReadOutput({
+              pi: input.pi,
               buffer,
               filePath: params.file_path,
               ...(params.offset !== undefined ? { offset: params.offset } : {}),
@@ -2198,7 +2252,7 @@ function buildBuiltinToolDefinition(input: {
               : {}),
           });
           const out = Buffer.concat(chunks).toString('utf8');
-          return asPiToolResult(formatBashOutput(out, result.exitCode));
+          return asPiToolResult(formatBashOutput(input.pi, out, result.exitCode));
         },
       });
     case 'grep':
@@ -2285,11 +2339,13 @@ function buildUserToolDefinition(
     early,
     isDuplicate,
     settleOnAbort,
+    defineTool,
   }: {
     pending: Map<string, PendingToolResult>;
     early: Map<string, HostToolResult>;
     isDuplicate: (toolCallId: string) => boolean;
     settleOnAbort: () => boolean;
+    defineTool: PiCodingAgentModule['defineTool'];
   },
 ): ToolDefinition {
   const schema = spec.inputSchema ?? {

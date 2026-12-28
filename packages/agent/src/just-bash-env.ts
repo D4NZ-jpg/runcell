@@ -1,4 +1,3 @@
-import { createJustBashNetworkSandboxSession } from '@ai-sdk/sandbox-just-bash';
 import { shellQuote } from './shell.js';
 
 /*
@@ -70,12 +69,34 @@ function withInlinedEnv<T extends object>(target: T): T {
   });
 }
 
+type JustBashSandboxModule = typeof import('@ai-sdk/sandbox-just-bash');
+type CreateJustBashNetworkSandboxSession =
+  JustBashSandboxModule['createJustBashNetworkSandboxSession'];
+
+let justBashSandboxModule: Promise<JustBashSandboxModule> | undefined;
+
+/**
+ * just-bash is a 600 KB emulated shell; only virtual sandbox sessions need
+ * it, so it is imported on the first session instead of at import time.
+ * A rejected load is not cached: the next session retries the import.
+ */
+function loadJustBashSandbox(): Promise<JustBashSandboxModule> {
+  justBashSandboxModule ??= import('@ai-sdk/sandbox-just-bash').catch(
+    (error: unknown) => {
+      justBashSandboxModule = undefined;
+      throw error;
+    },
+  );
+  return justBashSandboxModule;
+}
+
 /**
  * `createJustBashNetworkSandboxSession` with the env-inlining workaround
  * applied. Drop-in replacement for the upstream factory.
  */
 export async function createPatchedJustBashSandboxSession(
-  ...args: Parameters<typeof createJustBashNetworkSandboxSession>
-): ReturnType<typeof createJustBashNetworkSandboxSession> {
+  ...args: Parameters<CreateJustBashNetworkSandboxSession>
+): ReturnType<CreateJustBashNetworkSandboxSession> {
+  const { createJustBashNetworkSandboxSession } = await loadJustBashSandbox();
   return withInlinedEnv(await createJustBashNetworkSandboxSession(...args));
 }

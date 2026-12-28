@@ -2706,6 +2706,33 @@ async function executeUserTool(output: unknown): Promise<string> {
   return part.text ?? '';
 }
 
+describe('loadPiCodingAgent', () => {
+  it('imports Pi once and retries after a failed import', async () => {
+    // A fresh module instance: the one imported above already loaded Pi.
+    vi.resetModules();
+    let imports = 0;
+    vi.doMock('@earendil-works/pi-coding-agent', () => {
+      imports += 1;
+      if (imports === 1) {
+        throw new Error('pi-coding-agent is not installed');
+      }
+      return { getAgentDir: () => '/agent-dir' };
+    });
+    const { loadPiCodingAgent } = await import('./pi-session');
+
+    // vitest wraps factory errors, so only the rejection itself is checked.
+    await expect(loadPiCodingAgent()).rejects.toThrow();
+    expect(imports).toBe(1);
+
+    // The rejection is not cached, so the package is retried once installed.
+    const first = loadPiCodingAgent();
+    const second = loadPiCodingAgent();
+    expect(second).toBe(first);
+    expect((await first).getAgentDir()).toBe('/agent-dir');
+    expect(imports).toBe(2);
+  });
+});
+
 function createPiAgentSession(
   overrides: Record<string, unknown> = {},
 ): AgentSession {
