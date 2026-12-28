@@ -1,5 +1,5 @@
 export interface ConcurrentCalls<Item> {
-  /** Start the call for `item` as soon as fewer than `limit` are in flight. */
+  /** Start the call for `item` as soon as the limit allows it. */
   add(item: Item): void;
   /**
    * Resolves when every added item is consumed. After a failure it waits for
@@ -9,9 +9,10 @@ export interface ConcurrentCalls<Item> {
 }
 
 /**
- * Runs `call` for every added item with at most `limit` calls in flight, and
- * hands the results to `consume` one at a time in the order of the items. After
- * the first failure, reported through `onFailure`, no further call starts.
+ * Runs `call` for every added item and hands the results to `consume` one at a
+ * time in the order of the items. At most `limit` items are in flight or wait to
+ * be consumed, which bounds the results held in memory. After the first failure,
+ * reported through `onFailure`, no further call starts.
  */
 export function createConcurrentCalls<Item, Result>({
   limit,
@@ -27,6 +28,7 @@ export function createConcurrentCalls<Item, Result>({
   const items: Item[] = [];
   const inFlight = new Set<Promise<void>>();
   let nextIndex = 0;
+  let unconsumed = 0;
   let consumed = Promise.resolve();
   let failed = false;
 
@@ -37,15 +39,19 @@ export function createConcurrentCalls<Item, Result>({
   };
 
   const startCalls = () => {
-    while (!failed && inFlight.size < limit && nextIndex < items.length) {
+    while (!failed && unconsumed < limit && nextIndex < items.length) {
       const item = items[nextIndex] as Item;
       nextIndex += 1;
+      unconsumed += 1;
       const result = call(item);
-      consumed = consumed.then(async () => consume(await result, item));
+      consumed = consumed.then(async () => {
+        await consume(await result, item);
+        unconsumed -= 1;
+        startCalls();
+      });
       consumed.catch(fail);
       const settled: Promise<void> = result.then(() => {}, fail).then(() => {
         inFlight.delete(settled);
-        startCalls();
       });
       inFlight.add(settled);
     }
@@ -57,7 +63,11 @@ export function createConcurrentCalls<Item, Result>({
       startCalls();
     },
     async settled() {
-      while (inFlight.size > 0) await Promise.all(inFlight);
+      let latest: Promise<void>;
+      do {
+        latest = consumed;
+        await Promise.allSettled([latest, ...inFlight]);
+      } while (latest !== consumed);
       await consumed;
     },
   };

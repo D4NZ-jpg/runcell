@@ -209,14 +209,14 @@ describe('resolveSandboxConfig', () => {
     expect(
       limitsFor({ type: 'host', rootDir: '/work', isolation: 'external' }),
     ).toEqual({ reads: 1, writes: 1 });
-    expect(limitsFor({ type: 'vercel' })).toEqual({ reads: 16, writes: 8 });
+    expect(limitsFor({ type: 'vercel' })).toEqual({ reads: 16, writes: 4 });
     expect(limitsFor({ type: 'custom', provider })).toEqual({
-      reads: 16,
-      writes: 16,
+      reads: 1,
+      writes: 1,
     });
     expect(
-      limitsFor({ type: 'custom', provider, maxConcurrentFileCalls: 1 }),
-    ).toEqual({ reads: 1, writes: 1 });
+      limitsFor({ type: 'custom', provider, maxConcurrentFileCalls: 8 }),
+    ).toEqual({ reads: 8, writes: 8 });
     for (const maxConcurrentFileCalls of [0, -1, 1.5, Infinity, '4', null]) {
       expect(() =>
         resolveSandboxConfig({

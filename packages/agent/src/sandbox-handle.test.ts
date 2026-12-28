@@ -640,7 +640,9 @@ describe('snapshot and restoreSandbox', () => {
     /** A handle whose reads go through `onRead`, with the peak of reads at once. */
     async function createObservedSandbox(
       onRead: (input: Parameters<Read>[0], read: Read) => ReturnType<Read>,
-      options: { maxConcurrentFileCalls?: number } = {},
+      options: { maxConcurrentFileCalls?: number } = {
+        maxConcurrentFileCalls: 16,
+      },
     ) {
       const reads = { inFlight: 0, peak: 0, paths: [] as string[] };
       const base = createSandboxProvider({ type: 'virtual' });
@@ -693,8 +695,8 @@ describe('snapshot and restoreSandbox', () => {
     });
 
     it.each([
-      [undefined, 16],
-      [1, 1],
+      [undefined, 1],
+      [16, 16],
       [3, 3],
     ])(
       'reads files in path order with maxConcurrentFileCalls %s, %i at once',

@@ -5,7 +5,9 @@
  */
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { createAgent } from './create-agent.js';
 import { TurnError } from './errors.js';
 import { createSandbox } from './sandbox-handle.js';
@@ -476,8 +478,8 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
     }));
 
     it.each([
-      [undefined, 16],
-      [1, 1],
+      [undefined, 1],
+      [16, 16],
     ])(
       'seeds files with maxConcurrentFileCalls %s, %i at once, and names that differ in case in order',
       async (maxConcurrentFileCalls, expectedPeak) => {
@@ -536,8 +538,8 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
     );
 
     it.each([
-      [undefined, 16],
-      [1, 1],
+      [undefined, 1],
+      [16, 16],
     ])(
       'syncs skills with maxConcurrentFileCalls %s, %i at once',
       async (maxConcurrentFileCalls, expectedPeak) => {
@@ -587,6 +589,7 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
           model: 'fake/model',
           sandbox: {
             type: 'custom',
+            maxConcurrentFileCalls: 16,
             provider: customProvider(session =>
               overrideWrites(session, async ({ path, content }, write) => {
                 started += 1;
@@ -621,26 +624,189 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
       },
     );
 
+    it('works by default with a provider that allows 8 requests at once', async () => {
+      let inFlight = 0;
+      async function limited<T>(call: () => PromiseLike<T>): Promise<T> {
+        if (inFlight >= 8) throw new Error('429 too many requests');
+        inFlight += 1;
+        try {
+          await sleep(1);
+          return await call();
+        } finally {
+          inFlight -= 1;
+        }
+      }
+      const sandbox = await createSandbox({
+        type: 'custom',
+        provider: customProvider(session =>
+          overrideMethod(
+            overrideWrites(session, (input, write) =>
+              limited(() => write(input)),
+            ),
+            'readBinaryFile',
+            (input, read) => limited(() => read(input)),
+          ),
+        ),
+      });
+      try {
+        const agent = createAgent({
+          model: 'fake/model',
+          pi: { extensions: [toolCallingProvider([], [])] },
+        });
+        const skills = seeds.map((_, index) => ({
+          path: `.agents/skills/s${index}/SKILL.md`,
+          text: `---\nname: s${index}\ndescription: skill ${index}\n---\n`,
+        }));
+        await agent.run({
+          prompt: 'go',
+          sandbox,
+          files: [...seeds, ...skills],
+        });
+        // Syncs the skills of the first run.
+        await agent.run({ prompt: 'go', sandbox });
+        const { files } = await sandbox.snapshot();
+        expect(files).toHaveLength(120);
+      } finally {
+        await sandbox.destroy();
+      }
+    });
+
     /**
-     * Runs `steps` on a provider whose reads of files that a tool has written go
-     * through `onReadBack`.
+     * Seeds two names that differ in case, writes two files in turn, then sends text. Logs
+     * the file calls on a provider with the default limit, and the events.
      */
-    function runWithReadBack(
+    async function logDefaultRun(failingCall?: string) {
+      const log: string[] = [];
+      let failing = failingCall;
+      const logged = async <T>(name: string, call: () => PromiseLike<T>) => {
+        log.push(name);
+        await sleep(5);
+        if (name === failing) throw new Error('connection lost');
+        const result = await call();
+        log.push(`${name} done`);
+        return result;
+      };
+      const sandbox = await createSandbox({
+        type: 'custom',
+        provider: customProvider(session =>
+          overrideMethod(
+            overrideWrites(session, (input, write) =>
+              logged(`write ${path.basename(input.path)}`, () => write(input)),
+            ),
+            'readBinaryFile',
+            (input, read) =>
+              logged(`read ${path.basename(input.path)}`, () => read(input)),
+          ),
+        ),
+      });
+      try {
+        const error = await createAgent({
+          model: 'fake/model',
+          pi: {
+            extensions: [
+              toolCallingProvider(
+                [
+                  {
+                    name: 'write',
+                    arguments: { file_path: 'x', content: 'x' },
+                  },
+                  {
+                    name: 'write',
+                    arguments: { file_path: 'y', content: 'y' },
+                  },
+                ],
+                [],
+              ),
+            ],
+          },
+          events: {
+            onText: text => log.push(`text ${text}`),
+            onToolResult: result => log.push(`result ${result.id}`),
+            onFileChange: file => log.push(`change ${file.path}`),
+            onFinish: () => log.push('finish'),
+          },
+        })
+          .run({
+            prompt: 'go',
+            sandbox,
+            files: ['A', 'b', 'a', 'c'].map(name => ({
+              path: name,
+              text: name,
+            })),
+          })
+          .then(
+            () => undefined,
+            (failure: unknown) => failure,
+          );
+        // The agent writes x and y while runcell handles the events before.
+        const calls = log.filter(entry => !/^write [xy]/.test(entry));
+        failing = undefined;
+        const { files } = await sandbox.snapshot();
+        return { calls, error, files: files.map(file => file.path) };
+      } finally {
+        await sandbox.destroy();
+      }
+    }
+
+    it('makes the calls one after the other by default', async () => {
+      const run = await logDefaultRun();
+      expect(run.calls).toEqual([
+        'write A',
+        'write A done',
+        'write b',
+        'write b done',
+        'write a',
+        'write a done',
+        'write c',
+        'write c done',
+        'read x',
+        'read x done',
+        'change x',
+        'result call-0-0',
+        'read y',
+        'read y done',
+        'change y',
+        'result call-1-0',
+        'text done',
+        'finish',
+      ]);
+      expect(run.files).toEqual(['A', 'a', 'b', 'c', 'x', 'y']);
+    });
+
+    it('stops at a failed seed write by default', async () => {
+      const run = await logDefaultRun('write b');
+      expect(run.calls).toEqual(['write A', 'write A done', 'write b']);
+      expect(run.error).toMatchObject({ message: 'connection lost' });
+      expect(run.files).toEqual(['A']);
+    });
+
+    it('stops at a failed read of a changed file by default', async () => {
+      const run = await logDefaultRun('read x');
+      expect(run.calls.slice(8)).toEqual(['read x']);
+      expect(run.error).toBeInstanceOf(TurnError);
+      expect(run.error).toMatchObject({
+        cause: { message: 'connection lost' },
+      });
+    });
+
+    /**
+     * An agent that makes the calls of `steps` on a provider with 16 file calls
+     * at once, whose reads of files that a tool has written go through
+     * `onReadBack`.
+     */
+    function createReadBackAgent(
       steps: Parameters<typeof toolCallingProvider>[0],
       onReadBack: (
         path: string,
         read: () => PromiseLike<Uint8Array | null>,
       ) => Promise<Uint8Array | null>,
-      options: Pick<
-        Parameters<ReturnType<typeof createAgent>['run']>[0],
-        'events' | 'signal'
-      > = {},
     ) {
       const written = new Set<string>();
       return createAgent({
         model: 'fake/model',
         sandbox: {
           type: 'custom',
+          maxConcurrentFileCalls: 16,
           provider: customProvider(session =>
             overrideMethod(
               overrideWrites(session, async (input, write) => {
@@ -656,7 +822,21 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
           ),
         },
         pi: { extensions: [toolCallingProvider(steps, [])] },
-      }).run({ prompt: 'go', ...options });
+      });
+    }
+
+    function runWithReadBack(
+      steps: Parameters<typeof createReadBackAgent>[0],
+      onReadBack: Parameters<typeof createReadBackAgent>[1],
+      options: Pick<
+        Parameters<ReturnType<typeof createAgent>['run']>[0],
+        'events' | 'signal'
+      > = {},
+    ) {
+      return createReadBackAgent(steps, onReadBack).run({
+        prompt: 'go',
+        ...options,
+      });
     }
 
     const writeCall = (file_path: string, content: string): ToolCall => ({
@@ -709,6 +889,52 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
           seeds.slice(0, 40).map(file => [file.path, file.text]),
         ),
       );
+    });
+
+    it('reports each changed file before the result of the write, without holding the text back', async () => {
+      const order: string[] = [];
+      await runWithReadBack(
+        [writes],
+        async (_, read) => {
+          await sleep(20);
+          return read();
+        },
+        {
+          events: {
+            onText: () => order.push('text'),
+            onFileChange: file => order.push(file.path),
+            onToolResult: result => order.push(result.id),
+            onFinish: () => order.push('finish'),
+          },
+        },
+      );
+      writes.forEach((write, index) => {
+        const changed = order.indexOf(String(write.arguments['file_path']));
+        expect(changed).toBeGreaterThanOrEqual(0);
+        expect(order.indexOf(`call-0-${index}`)).toBeGreaterThan(changed);
+      });
+      expect(order.indexOf('text')).toBeLessThan(order.indexOf('call-0-39'));
+      expect(order.at(-1)).toBe('finish');
+    });
+
+    it('still reports onFinish when a read fails after an accepted submitResult', async () => {
+      const finished: unknown[] = [];
+      const result = await createReadBackAgent(
+        [
+          writeCall('note.txt', 'one'),
+          { name: 'submitResult', arguments: { answer: 42 } },
+        ],
+        async () => {
+          await sleep(100);
+          throw new Error('connection lost');
+        },
+      ).run({
+        prompt: 'go',
+        schema: z.object({ answer: z.number() }),
+        events: { onFinish: event => finished.push(event) },
+      });
+      expect(result.data).toEqual({ answer: 42 });
+      expect(finished).toHaveLength(1);
     });
 
     it('reports what the sandbox stored after several writes to one file', async () => {

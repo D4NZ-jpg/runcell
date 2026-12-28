@@ -34,6 +34,25 @@ describe('forEachConcurrent', () => {
     expect(consumed).toEqual(numbers(40));
   });
 
+  it('holds at most `limit` results that are not consumed yet', async () => {
+    let held = 0;
+    let peak = 0;
+    await forEachConcurrent(
+      numbers(20),
+      4,
+      async item => {
+        held += 1;
+        peak = Math.max(peak, held);
+        // The first call answers last.
+        await sleep(item === 0 ? 30 : 0);
+      },
+      () => {
+        held -= 1;
+      },
+    );
+    expect(peak).toBe(4);
+  });
+
   it('starts nothing after a failure and rejects when the rest has settled', async () => {
     const started: number[] = [];
     const finished: number[] = [];

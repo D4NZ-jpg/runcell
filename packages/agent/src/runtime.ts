@@ -22,7 +22,6 @@ import {
   getUnfinishedPiTurn,
   loadPiCodingAgent,
   PI_SILENT_TURN_ABORT_REASON,
-  type ConcurrentCalls,
   type PiCredentialStore,
   type PiEngineEvent,
   type PiHarnessSettings,
@@ -1953,7 +1952,8 @@ async function seedFiles({
       });
     }
   };
-  for (const round of toSeedRounds(files)) {
+  const rounds = maxConcurrentWrites === 1 ? [files] : toSeedRounds(files);
+  for (const round of rounds) {
     await forEachConcurrent(round, maxConcurrentWrites, writeSeedFile);
   }
 }
@@ -2130,7 +2130,7 @@ async function handleStreamPart({
 }: {
   part: { type: string; [key: string]: unknown };
   events: AgentOptions['events'];
-  fileChanges: ConcurrentCalls<FileChangePayload>;
+  fileChanges: FileChangeReader;
   sessionId: string;
   appendText: (delta: string) => void;
   setFinishReason: (reason: string) => void;
@@ -2172,15 +2172,18 @@ async function handleStreamPart({
       const name = typeof part['toolName'] === 'string' ? part['toolName'] : '';
       if (name === 'fileChange') {
         if (isFileChangePayload(part['output'])) {
-          fileChanges.add(part['output']);
+          await fileChanges.add(part['output']);
         }
         return;
       }
       if (name && name !== 'submitResult') {
-        safeEmit(events?.onToolResult, {
-          id: typeof part['toolCallId'] === 'string' ? part['toolCallId'] : '',
-          name,
-          output: part['output'],
+        fileChanges.reportAfterChanges(() => {
+          safeEmit(events?.onToolResult, {
+            id:
+              typeof part['toolCallId'] === 'string' ? part['toolCallId'] : '',
+            name,
+            output: part['output'],
+          });
         });
       }
       return;
@@ -2191,10 +2194,11 @@ async function handleStreamPart({
         typeof part['finishReason'] === 'string'
           ? part['finishReason']
           : 'unknown';
-      setFinishReason(reason);
       addUsage(readTurnUsage(part));
-      // `onFinish` reports a turn whose file changes are all reported.
+      // `onFinish` reports a turn whose file changes are all reported. A failed
+      // read throws before `setFinishReason` marks `onFinish` as emitted.
       await fileChanges.settled();
+      setFinishReason(reason);
       safeEmit(events?.onFinish, { sessionId, finishReason: reason });
       return;
     }
@@ -2205,9 +2209,18 @@ async function handleStreamPart({
   }
 }
 
+interface FileChangeReader {
+  /** Read a changed file back. With a limit of 1 it resolves when that is done. */
+  add(change: FileChangePayload): Promise<void>;
+  /** Call `report` when every change added so far is recorded and reported. */
+  reportAfterChanges(report: () => void): void;
+  /** Resolves when every change is recorded, or rejects with a failed read. */
+  settled(): Promise<void>;
+}
+
 /**
- * Reads changed files back from the sandbox while the stream goes on, and
- * records and reports them in the order of the changes.
+ * Reads changed files back from the sandbox, and records and reports them in the
+ * order of the changes. With a limit above 1 the stream goes on meanwhile.
  */
 function createFileChangeReader({
   sandboxContext,
@@ -2223,41 +2236,79 @@ function createFileChangeReader({
   abortSignal?: AbortSignal;
   onFileChange?: (file: ChangedFile) => void;
   onFailure: (error: unknown) => void;
-}): ConcurrentCalls<FileChangePayload> {
-  return createConcurrentCalls<FileChangePayload, Uint8Array | null>({
+}): FileChangeReader {
+  const read = async (
+    change: FileChangePayload,
+  ): Promise<Uint8Array | null> => {
+    if (!sandboxContext || change.event === 'delete') {
+      return null;
+    }
+    return sandboxContext.session.readBinaryFile({
+      path: path.posix.join(
+        sandboxContext.workDir,
+        assertSafeWorkspacePath(change.path),
+      ),
+      ...(abortSignal ? { abortSignal } : {}),
+    });
+  };
+  const record = (bytes: Uint8Array | null, change: FileChangePayload) => {
+    if (change.event === 'delete') {
+      changedFiles.delete(change.path);
+      return;
+    }
+    if (bytes == null) {
+      return;
+    }
+    const safePath = assertSafeWorkspacePath(change.path);
+    const previous = changedFiles.get(safePath);
+    const file: ChangedFile = {
+      path: safePath,
+      change: previous?.change === 'create' ? 'create' : change.event,
+      bytes,
+    };
+    changedFiles.set(safePath, file);
+    safeEmit(onFileChange, file);
+  };
+
+  if (maxConcurrentReads === 1) {
+    return {
+      async add(change) {
+        record(await read(change), change);
+      },
+      reportAfterChanges(report) {
+        report();
+      },
+      settled: () => Promise.resolve(),
+    };
+  }
+
+  interface PendingChange {
+    change: FileChangePayload;
+    reports: (() => void)[];
+  }
+  let latest: PendingChange | undefined;
+  const reads = createConcurrentCalls<PendingChange, Uint8Array | null>({
     limit: maxConcurrentReads,
     onFailure,
-    call: async change => {
-      if (!sandboxContext || change.event === 'delete') {
-        return null;
-      }
-      return sandboxContext.session.readBinaryFile({
-        path: path.posix.join(
-          sandboxContext.workDir,
-          assertSafeWorkspacePath(change.path),
-        ),
-        ...(abortSignal ? { abortSignal } : {}),
-      });
-    },
-    consume: (bytes, change) => {
-      if (change.event === 'delete') {
-        changedFiles.delete(change.path);
-        return;
-      }
-      if (bytes == null) {
-        return;
-      }
-      const safePath = assertSafeWorkspacePath(change.path);
-      const previous = changedFiles.get(safePath);
-      const file: ChangedFile = {
-        path: safePath,
-        change: previous?.change === 'create' ? 'create' : change.event,
-        bytes,
-      };
-      changedFiles.set(safePath, file);
-      safeEmit(onFileChange, file);
+    call: pending => read(pending.change),
+    consume: (bytes, pending) => {
+      record(bytes, pending.change);
+      if (latest === pending) latest = undefined;
+      for (const report of pending.reports) report();
     },
   });
+  return {
+    add(change) {
+      latest = { change, reports: [] };
+      reads.add(latest);
+      return Promise.resolve();
+    },
+    reportAfterChanges(report) {
+      if (latest) latest.reports.push(report);
+      else report();
+    },
+    settled: () => reads.settled(),
+  };
 }
 
 interface FileChangePayload {

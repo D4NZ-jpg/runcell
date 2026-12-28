@@ -261,9 +261,9 @@ export interface CustomSandboxOption {
   provider: SandboxProvider;
   /**
    * Most file reads or writes runcell starts at once on a session when it seeds
-   * files, syncs skills, reads changed files back, or takes a snapshot. Tool
-   * calls of the model are not limited. Set it to `1` for a provider that cannot
-   * handle concurrent calls. Default: `16`.
+   * files, syncs skills, reads changed files back, or takes a snapshot. Raise it
+   * only for a provider that accepts that many calls at once. Tool calls of the
+   * model are not limited. Default: `1`.
    */
   maxConcurrentFileCalls?: number;
 }
@@ -367,8 +367,6 @@ export interface FileCallLimits {
   writes: number;
 }
 
-const DEFAULT_MAX_CONCURRENT_FILE_CALLS = 16;
-
 export function fileCallLimitsFor(config: SandboxConfig): FileCallLimits {
   switch (config.type) {
     // In-process calls have no round trip to wait for.
@@ -377,13 +375,13 @@ export function fileCallLimitsFor(config: SandboxConfig): FileCallLimits {
       return { reads: 1, writes: 1 };
 
     // `@ai-sdk/sandbox-vercel` sends two requests per write, and the first of
-    // them is not retried when the service answers 429.
+    // them is not retried when the service answers 429. Reads are retried.
     case 'vercel':
-      return { reads: DEFAULT_MAX_CONCURRENT_FILE_CALLS, writes: 8 };
+      return { reads: 16, writes: 4 };
 
+    // The session contract does not promise that concurrent calls work.
     case 'custom': {
-      const limit =
-        config.maxConcurrentFileCalls ?? DEFAULT_MAX_CONCURRENT_FILE_CALLS;
+      const limit = config.maxConcurrentFileCalls ?? 1;
       return { reads: limit, writes: limit };
     }
   }

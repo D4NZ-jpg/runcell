@@ -1,5 +1,4 @@
 export { createConcurrentCalls, forEachConcurrent } from './concurrent-calls';
-export type { ConcurrentCalls } from './concurrent-calls';
 export { createPi } from './pi-harness';
 export { HARNESS_ID } from './pi-harness-id';
 export type { PiHarnessSettings } from './pi-harness';

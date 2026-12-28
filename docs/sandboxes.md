@@ -263,22 +263,29 @@ await agent.run({ prompt, sandbox: { type: 'custom', provider } });
 `provider` implements the sandbox provider interface; see
 [API reference](./api.md#sandboxprovider).
 
-runcell calls one session several times at once: when the model asks for
-several tools in one message, when runs share a handle, and for its own file
-work. When it seeds `files`, syncs skills, reads changed files back, or takes a
-snapshot, it starts at most 16 reads or writes at once. If your backend allows
-fewer requests at once, or cannot handle concurrent file calls, lower that
-number:
+By default runcell does its own file work on a custom sandbox one call at a
+time: it seeds `files`, syncs skills, reads changed files back, and takes
+snapshots. If every call is a network round trip, raise the limit:
 
 ```ts
 await agent.run({
   prompt,
-  sandbox: { type: 'custom', provider, maxConcurrentFileCalls: 1 },
+  sandbox: { type: 'custom', provider, maxConcurrentFileCalls: 16 },
 });
 ```
 
+Raise it only if one session of your provider accepts that many file calls at
+once, and your backend allows that many requests. A call that the backend
+rejects, for example with status 429, fails the run or the snapshot. With 1000
+files and a simulated 50 ms per call, a limit of 16 cut a snapshot from about 51
+to 3.5 seconds. A provider without round trips gains nothing.
+
+With a limit above 1, `onToolResult` can arrive later than the text that follows
+it; see [Events](./files-tools-events.md#events).
+
 `maxConcurrentFileCalls` does not limit the tool calls of the model or the
-number of runs on a handle. Limit those in the provider itself.
+number of runs on a handle. Both can call one session several times at once, also
+with a limit of 1.
 
 ## Using runcell with Next.js and other bundlers
 
