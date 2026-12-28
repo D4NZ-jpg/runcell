@@ -31,6 +31,23 @@ export interface ThreadContinuation {
   resume: unknown;
   /** Base64 of the gzipped engine journal. */
   journalGz: string;
+  /**
+   * Byte length of the journal that `journalGz` encodes. Lets the engine append
+   * only new journal bytes on the next turn; absent on older threads.
+   */
+  journalBytes?: number;
+  /**
+   * SHA-256 hex of the first and last 64 KiB of those `journalBytes`; absent
+   * on older threads.
+   */
+  journalPrefixHash?: string;
+  /** Number of gzip members in `journalGz`; absent on older threads. */
+  journalMembers?: number;
+  /**
+   * Size of `journalGz` in bytes the last time the whole journal was gzipped
+   * as one member; absent on older threads.
+   */
+  journalFullGzBytes?: number;
 }
 
 /**
