@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { deflateSync } from 'node:zlib';
+import { crc32, deflateSync } from 'node:zlib';
 import { createAgent, toolContent, type ToolDefinition } from 'runcell';
 import { z } from 'zod';
 import { exampleCredentials, exampleModel, runExample } from './_shared.js';
@@ -9,17 +9,6 @@ const colorSchema = z.object({
 });
 
 const renderBadgeSchema = z.object({});
-
-function crc32(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) {
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
 
 function pngChunk(type: string, data: Uint8Array): Buffer {
   const typeBytes = Buffer.from(type, 'ascii');

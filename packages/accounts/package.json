@@ -34,7 +34,6 @@
   "scripts": {
     "build": "npm run clean && tsup --tsconfig tsconfig.build.json",
     "clean": "del-cli dist *.tsbuildinfo",
-    "type-check": "npm run typecheck",
     "typecheck": "node ../../node_modules/@typescript/native/bin/tsc --noEmit",
     "test": "vitest --config vitest.node.config.js --run"
   },
@@ -57,7 +56,6 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.4",
-    "@types/jsdom": "^30.0.0",
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.4",

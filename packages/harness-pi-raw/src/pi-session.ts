@@ -2,12 +2,9 @@ import type {
   AgentSession,
   AgentToolResult,
   CreateModelRuntimeOptions,
-  DefaultResourceLoader,
   ExtensionFactory,
   ModelRuntime,
   ResourceLoader,
-  SettingsManager,
-  Skill,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { mkdir, rm } from 'node:fs/promises';
@@ -20,17 +17,14 @@ import type {
   HarnessV1PromptControl,
   HarnessV1PromptTurnOptions,
   HarnessV1NetworkSandboxSession,
-  HarnessV1PermissionMode,
   HarnessV1ResumeSessionState,
   HarnessV1Session,
-  HarnessV1Skill,
   HarnessV1StreamPart,
   HarnessV1ToolSpec,
 } from '@ai-sdk/harness';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import { resolvePiAuth, type PiAuthOptions } from './pi-auth';
 import {
-  disableCacheWarming,
   installProviderRequestDefaults,
   installProviderRequestGate,
   type PiProviderRequestGate,
@@ -45,9 +39,8 @@ import {
 import { getPiTerminalError, parseNativeEvent } from './pi-events';
 import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
-import { createPiPathMapper } from './pi-paths';
+import { createPiPathMapper, isInsidePath } from './pi-paths';
 import { createPiRemoteOps, type PiRemoteOps } from './pi-remote-ops';
-import { writePiSkills } from './pi-skills';
 import {
   persistSessionFileToSandbox,
   pullSessionFileFromSandbox,
@@ -58,7 +51,6 @@ import {
   translatePiEvent,
   type PiTranslatorState,
 } from './pi-translate';
-import { toolSpecToTypeBoxParameters } from './pi-typebox-adapter';
 import {
   isToolContent,
   MAX_IMAGE_BYTES,
@@ -68,7 +60,6 @@ import {
 import {
   extractUserText,
   frameInstructions,
-  safePiMetadataSegment,
   serializeToolOutput,
 } from './pi-utils';
 import { PiWorkspaceVfs } from './pi-workspace-vfs';
@@ -90,27 +81,6 @@ import {
  */
 const parkedPiSessions = new Map<string, PiHarnessSession>();
 
-/**
- * Raw `resourceLoaderOptions` a session may set and still use the shared
- * empty resource loader: the resource switches (checked by value where the
- * decision is made), plus the append-system-prompt override that the
- * session's loader view applies itself.
- */
-const SHAREABLE_RESOURCE_LOADER_OPTIONS: ReadonlySet<string> = new Set([
-  'appendSystemPromptOverride',
-  'noExtensions',
-  'noThemes',
-  'noPromptTemplates',
-]);
-
-/*
- * Extension runtimes already handed to a Pi session. Disposing that session
- * invalidates its runtime for good, and only `resourceLoader.reload()` makes a
- * new one, so a loader still holding one of these must reload before the next
- * build. Module-level because a caller-supplied loader can serve many sessions.
- */
-const boundExtensionRuntimes = new WeakSet<object>();
-
 /*
  * Parked sessions hold live resources (VFS mount, host tmpdir, live Pi
  * session), so a session that is never resumed would otherwise leak for the
@@ -127,33 +97,19 @@ const MAX_PARKED_PI_SESSIONS = 8;
  */
 const FILE_CHANGE_TOOL_NAME = 'fileChange';
 
-/*
- * Concurrent runs sharing a caller-owned sandbox share a pinned session id, so
- * the id alone cannot address a parked session. The per-session journal file
- * name disambiguates; a pre-first-turn park has no journal yet and keys on the
- * id alone, matching the empty resume descriptor it hands back.
- */
 /**
- * Normalized snapshot of Pi's cumulative session counters. `cost` is the
+ * Normalized snapshot of Pi's cumulative session counters. `costUsd` is the
  * as-if-API dollar amount Pi derives from its models.dev-based catalog; it is
  * `0` for models the catalog does not price.
  */
-interface StatsSnapshot {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  cost: number;
-}
-
-function snapshotStats(session: AgentSession): StatsSnapshot {
+function snapshotStats(session: AgentSession): PiSessionUsageTotals {
   const stats = session.getSessionStats();
   return {
-    input: stats.tokens.input,
-    output: stats.tokens.output,
-    cacheRead: stats.tokens.cacheRead,
-    cacheWrite: stats.tokens.cacheWrite,
-    cost: stats.cost ?? 0,
+    inputTokens: stats.tokens.input,
+    outputTokens: stats.tokens.output,
+    cacheReadTokens: stats.tokens.cacheRead,
+    cacheWriteTokens: stats.tokens.cacheWrite,
+    costUsd: stats.cost ?? 0,
   };
 }
 
@@ -236,16 +192,20 @@ export function getPiSessionUsageTotals(
 
 function accumulateSessionUsageTotals(
   totals: PiSessionUsageTotals,
-  start: StatsSnapshot,
-  end: StatsSnapshot,
+  start: PiSessionUsageTotals,
+  end: PiSessionUsageTotals,
 ): void {
-  totals.inputTokens += Math.max(0, end.input - start.input);
-  totals.outputTokens += Math.max(0, end.output - start.output);
-  totals.cacheReadTokens += Math.max(0, end.cacheRead - start.cacheRead);
-  totals.cacheWriteTokens += Math.max(0, end.cacheWrite - start.cacheWrite);
-  totals.costUsd += Math.max(0, end.cost - start.cost);
+  for (const key of Object.keys(totals) as (keyof PiSessionUsageTotals)[]) {
+    totals[key] += Math.max(0, end[key] - start[key]);
+  }
 }
 
+/*
+ * Concurrent runs sharing a caller-owned sandbox share a pinned session id, so
+ * the id alone cannot address a parked session. The per-session journal file
+ * name disambiguates; a pre-first-turn park has no journal yet and keys on the
+ * id alone, matching the empty resume descriptor it hands back.
+ */
 function parkKey(
   sessionId: string,
   sessionFileName: string | undefined,
@@ -264,15 +224,15 @@ function parkPiSession(key: string, session: PiHarnessSession): void {
   }
 }
 
+export const PI_SILENT_TURN_ABORT_REASON = Symbol.for(
+  'runcell.pi.silent-turn-abort',
+);
+
 /**
  * An explicitly supplied Pi extension failed to load. Fatal by design: a
  * partially loaded extension set (e.g. an auth or provider extension) must
  * fail the session before any model request is attempted.
  */
-export const PI_SILENT_TURN_ABORT_REASON = Symbol.for(
-  'runcell.pi.silent-turn-abort',
-);
-
 export class PiExtensionError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
@@ -350,17 +310,6 @@ function acquireHostRootLease(hostRoot: string): {
 }
 
 /**
- * Whether a discovered resource path belongs to a specific directory.
- */
-function isWithinDirectory(parent: string, child: string): boolean {
-  const rel = path.relative(parent, child);
-  return (
-    rel === '' ||
-    (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
-  );
-}
-
-/**
  * Whether a discovered resource path belongs to the session workspace — either
  * the sandbox-side working directory the model sees (`sessionWorkDir`) or its
  * host-side mirror (`hostWorkDir`).
@@ -371,57 +320,9 @@ function isWithinWorkspace(
   hostWorkDir: string,
 ): boolean {
   return (
-    isWithinDirectory(sessionWorkDir, candidate) ||
-    isWithinDirectory(hostWorkDir, candidate)
+    isInsidePath(sessionWorkDir, candidate) ||
+    isInsidePath(hostWorkDir, candidate)
   );
-}
-
-function createHarnessPiSkills({
-  skills,
-  sandboxSkillRootDir,
-}: {
-  skills: ReadonlyArray<HarnessV1Skill>;
-  sandboxSkillRootDir: string;
-}): Skill[] {
-  return skills.map(skill => {
-    const name = safePiMetadataSegment(skill.name, 'skill');
-    const baseDir = path.posix.join(sandboxSkillRootDir, name);
-    const filePath = path.posix.join(baseDir, 'SKILL.md');
-    return {
-      name: skill.name,
-      description: skill.description,
-      filePath,
-      baseDir,
-      sourceInfo: {
-        path: filePath,
-        source: 'harness',
-        scope: 'temporary',
-        origin: 'top-level',
-        baseDir,
-      },
-      disableModelInvocation: false,
-    };
-  });
-}
-
-async function resolveSandboxHomeDir({
-  sandbox,
-  abortSignal,
-}: {
-  sandbox: Experimental_SandboxSession;
-  abortSignal?: AbortSignal;
-}): Promise<string> {
-  const result = await sandbox.run({
-    command: 'printf "%s" "$HOME"',
-    ...(abortSignal ? { abortSignal } : {}),
-  });
-  const homeDir = result.stdout.trim();
-  if (result.exitCode !== 0 || !homeDir || !path.posix.isAbsolute(homeDir)) {
-    throw new Error(
-      `Unable to resolve sandbox HOME directory: ${result.stderr || result.stdout}`,
-    );
-  }
-  return homeDir;
 }
 
 const PI_NATIVE_BUILTIN_NAMES = [
@@ -438,18 +339,6 @@ const NATIVE_TO_COMMON: Readonly<Record<string, string>> = {
   find: 'glob',
 };
 
-const PI_NATIVE_TOOL_KINDS: Readonly<
-  Record<(typeof PI_NATIVE_BUILTIN_NAMES)[number], 'readonly' | 'edit' | 'bash'>
-> = {
-  read: 'readonly',
-  write: 'edit',
-  edit: 'edit',
-  bash: 'bash',
-  grep: 'readonly',
-  find: 'readonly',
-  ls: 'readonly',
-};
-
 /**
  * pi-ai's `CredentialStore` contract, extracted from `ModelRuntime.create`
  * options so downstream packages type against Pi's SDK surface without a
@@ -464,13 +353,6 @@ export type PiThinkingLevel =
 
 export type PiTransport = 'auto' | 'sse' | 'websocket';
 
-export type PiResourceLoaderOptions = Partial<
-  Omit<
-    ConstructorParameters<typeof DefaultResourceLoader>[0],
-    'cwd' | 'agentDir' | 'settingsManager'
-  >
->;
-
 export interface PiSessionSettings {
   readonly auth?: PiAuthOptions;
   readonly model?: string;
@@ -478,14 +360,10 @@ export interface PiSessionSettings {
   /**
    * Preferred provider transport, for providers that have more than one.
    * Applied to every request of the session's runtime, including compaction
-   * and summaries, so it needs an adapter-owned runtime. Pi's default is
-   * 'auto'.
+   * and summaries. Pi's default is 'auto'.
    */
   readonly transport?: PiTransport;
-  /**
-   * Milliseconds a provider HTTP request may stay idle before Pi aborts it.
-   * Applied to an adapter-owned settings manager only.
-   */
+  /** Milliseconds a provider HTTP request may stay idle before Pi aborts it. */
   readonly httpIdleTimeoutMs?: number;
   /** Cache/session identity for fresh Pi journals only; resumes retain their id. */
   readonly providerSessionId?: string;
@@ -497,66 +375,35 @@ export interface PiSessionSettings {
    */
   readonly agentDir?: string;
 
-  /** Bring your own raw Pi SDK services. */
-  readonly modelRuntime?: ModelRuntime;
-  readonly settingsManager?: SettingsManager;
-  readonly resourceLoader?: ResourceLoader;
-
   /**
-   * Credential storage backing the adapter-created `ModelRuntime`. Ignored
-   * when `modelRuntime` is supplied (a runtime carries its own store). Use
-   * this to keep secrets out of the agent-dir `auth.json` — e.g. runcell's
-   * shared credential store.
+   * Credential storage backing the adapter-created `ModelRuntime`. Use this
+   * to keep secrets out of the agent-dir `auth.json` — e.g. runcell's shared
+   * credential store.
    */
   readonly piCredentials?: PiCredentialStore;
 
-  /** Raw `DefaultResourceLoader` knobs for extensions, prompts, themes, etc. */
-  readonly resourceLoaderOptions?: PiResourceLoaderOptions;
+  /** Replaces the sections Pi appends to its system prompt; none by default. */
+  readonly appendSystemPromptOverride?: (sections: string[]) => string[];
 
-  /** Convenience extension knobs merged into `resourceLoaderOptions`. */
   readonly extensionFactories?: ReadonlyArray<ExtensionFactory>;
-  readonly additionalExtensionPaths?: ReadonlyArray<string>;
-
-  /**
-   * Extension-registered tool names to activate. The stock adapter only
-   * activates harness built-ins plus AI SDK user tools.
-   */
-  readonly extensionToolNames?: ReadonlyArray<string>;
 
   /** Activate every registered Pi tool after the raw SDK session starts. */
   readonly activateAllExtensionTools?: boolean;
 
   /**
-   * Admission gate for every provider request in the session. The gate wraps
-   * the session's own `ModelRuntime`, so it cannot be combined with a
-   * caller-supplied `modelRuntime`. Cache warming is turned off on an
-   * adapter-owned settings manager, so background requests take no slots.
+   * Admission gate for every provider request in the session. Cache warming
+   * is turned off, so background requests take no slots.
    */
   readonly providerRequestGate?: PiProviderRequestGate;
-  /** Content-free, best-effort observations. Requires an adapter-owned runtime. */
+  /** Content-free, best-effort observations. */
   readonly onProviderRequest?: (event: PiProviderRequestEvent) => void;
   readonly onEngineEvent?: (event: PiEngineEvent) => void;
   /**
    * Status and headers of every provider response of the session's runtime,
    * including compaction and summaries, before the body is read. Best-effort;
-   * not every transport reports responses. Requires an adapter-owned runtime.
+   * not every transport reports responses.
    */
   readonly onProviderResponse?: (response: PiProviderResponse) => void;
-
-  /**
-   * Opt-in resource discovery. Defaults keep the stock adapter's safe mode.
-   * Discovery covers `agentDir` and the project `.pi` directory, which is
-   * mirrored from the sandbox workspace on every sandbox type and which the
-   * agent can write to. The mirror never contains workspace
-   * `.pi/extensions`, so extension discovery reaches `agentDir` only;
-   * workspace themes and prompt templates are discovered with their flags.
-   * `.pi/SYSTEM.md`, `.pi/APPEND_SYSTEM.md` and project skills are read
-   * regardless of these flags.
-   */
-  readonly enableExtensions?: boolean;
-  readonly enableThemes?: boolean;
-  readonly enablePromptTemplates?: boolean;
-  readonly allowGlobalSkills?: boolean;
 }
 
 export interface CreatePiSessionInput {
@@ -568,10 +415,8 @@ export interface CreatePiSessionInput {
   readonly sandboxSession:
     HarnessV1NetworkSandboxSession | Experimental_SandboxSession;
   readonly sessionWorkDir: string;
-  readonly skills: ReadonlyArray<HarnessV1Skill>;
   readonly settings: PiSessionSettings;
   readonly isResume: boolean;
-  readonly permissionMode?: HarnessV1PermissionMode;
   readonly resumeSessionFileName?: string;
   readonly abortSignal?: AbortSignal;
 }
@@ -592,15 +437,6 @@ const DUPLICATE_TOOL_CALL_RESULT: HostToolResult = {
 
 interface PendingToolResult {
   resolve: (value: HostToolResult) => void;
-}
-
-interface PendingToolApproval {
-  resolve: (value: { approved: boolean; reason?: string }) => void;
-}
-
-interface ActivePiTurn {
-  readonly token: object;
-  readonly done: Promise<void>;
 }
 
 /**
@@ -796,7 +632,6 @@ export async function createPiSession(
     'restricted' in input.sandboxSession
       ? input.sandboxSession.restricted()
       : input.sandboxSession;
-  const permissionMode = input.permissionMode ?? 'allow-all';
 
   // Constructed up front (the mount happens mid-acquisition below) so a
   // failed init can always unwind the process-global fs patches a partial
@@ -821,32 +656,6 @@ export async function createPiSession(
     await mkdir(hostWorkDir, { recursive: true });
     await mkdir(hostAgentDir, { recursive: true });
     await mkdir(hostSessionDir, { recursive: true });
-
-    let sandboxSkillRootDir: string | undefined;
-    let harnessSkills: Skill[] = [];
-
-    // Materialise harness-provided skills into sandbox HOME, not the workspace.
-    if (input.skills.length > 0) {
-      const sandboxHomeDir = await resolveSandboxHomeDir({
-        sandbox,
-        ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
-      });
-      sandboxSkillRootDir = path.posix.join(
-        sandboxHomeDir,
-        '.agents',
-        'skills',
-      );
-      harnessSkills = createHarnessPiSkills({
-        skills: input.skills,
-        sandboxSkillRootDir,
-      });
-      await writePiSkills({
-        sandbox,
-        sandboxHomeDir,
-        skills: input.skills,
-        ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
-      });
-    }
 
     // On resume: pull the Pi session file out of the sandbox into the fresh
     // host mirror so SessionManager.open can read it.
@@ -876,43 +685,24 @@ export async function createPiSession(
     const paths = createPiPathMapper({
       hostWorkDir,
       sandboxWorkDir: sessionWorkDir,
-      readableRoots: sandboxSkillRootDir
-        ? [{ sandboxDir: sandboxSkillRootDir }]
-        : [],
     });
 
     // Pi auth + model catalog are global to this Pi session. These live on the
     // real host filesystem (`hostAgentDir`), never in the sandbox/workspace.
-    if (
-      (input.settings.providerRequestGate ||
-        input.settings.onProviderRequest ||
-        input.settings.onProviderResponse ||
-        input.settings.transport ||
-        input.settings.httpIdleTimeoutMs !== undefined) &&
-      input.settings.modelRuntime
-    ) {
-      throw new Error(
-        'providerRequestGate/onProviderRequest/onProviderResponse/transport/' +
-          'httpIdleTimeoutMs cannot be combined with a caller-supplied modelRuntime: they wrap ' +
-          'the runtime, and a shared runtime would apply them to other sessions.',
-      );
-    }
-    const modelRuntime =
-      input.settings.modelRuntime ??
-      (await ModelRuntime.create({
-        authPath: path.join(hostAgentDir, 'auth.json'),
-        // The adapter's own agent dir never holds model files; `null` keeps Pi
-        // from reading and writing its model store there for every provider.
-        modelsPath: input.settings.agentDir
-          ? path.join(hostAgentDir, 'models.json')
-          : null,
-        // runcell is a server library: do not make unrequested network calls,
-        // mutate the caller's agentDir, or risk a 15-second startup stall.
-        allowModelNetwork: false,
-        ...(input.settings.piCredentials
-          ? { credentials: input.settings.piCredentials }
-          : {}),
-      }));
+    const modelRuntime = await ModelRuntime.create({
+      authPath: path.join(hostAgentDir, 'auth.json'),
+      // The adapter's own agent dir never holds model files; `null` keeps Pi
+      // from reading and writing its model store there for every provider.
+      modelsPath: input.settings.agentDir
+        ? path.join(hostAgentDir, 'models.json')
+        : null,
+      // runcell is a server library: do not make unrequested network calls,
+      // mutate the caller's agentDir, or risk a 15-second startup stall.
+      allowModelNetwork: false,
+      ...(input.settings.piCredentials
+        ? { credentials: input.settings.piCredentials }
+        : {}),
+    });
     if (
       input.settings.transport ||
       input.settings.httpIdleTimeoutMs !== undefined ||
@@ -934,107 +724,58 @@ export async function createPiSession(
         () => gateHolder.onRequest,
       );
     }
-    const settingsManager =
-      input.settings.settingsManager ?? SettingsManager.inMemory();
-    if (!input.settings.settingsManager) {
-      if (input.settings.providerRequestGate) {
-        disableCacheWarming(settingsManager);
-      }
-      if (input.settings.httpIdleTimeoutMs !== undefined) {
-        settingsManager.setHttpIdleTimeoutMs(input.settings.httpIdleTimeoutMs);
-      }
+    const settingsManager = SettingsManager.inMemory();
+    if (input.settings.providerRequestGate) {
+      // Pi's cache warmer sends background requests through the model runtime,
+      // where they would take slots of the gate.
+      settingsManager.setCacheWarmingMode('off');
+    }
+    if (input.settings.httpIdleTimeoutMs !== undefined) {
+      settingsManager.setHttpIdleTimeoutMs(input.settings.httpIdleTimeoutMs);
     }
 
-    // Run-scoped env (for the model resolver's gateway fallback heuristic).
+    // Run-scoped env (for the model resolver's gateway routing).
     const resolverEnv = await resolvePiAuth(
       input.settings.auth,
       process.env,
       modelRuntime,
     );
 
-    const resourceLoaderOptions = input.settings.resourceLoaderOptions ?? {};
-    const userSkillsOverride = resourceLoaderOptions.skillsOverride;
-    const extensionFactories = [
-      ...(resourceLoaderOptions.extensionFactories ?? []),
-      ...(input.settings.extensionFactories ?? []),
-    ];
-    const additionalExtensionPaths = [
-      ...(resourceLoaderOptions.additionalExtensionPaths ?? []),
-      ...(input.settings.additionalExtensionPaths ?? []),
-    ];
-    // Pi runs in the host process. Keep stock safe defaults unless callers
-    // explicitly opt into raw SDK resource loading.
-    const noExtensions =
-      resourceLoaderOptions.noExtensions ??
-      !(input.settings.enableExtensions ?? false);
-    const noThemes =
-      resourceLoaderOptions.noThemes ?? !(input.settings.enableThemes ?? false);
-    const noPromptTemplates =
-      resourceLoaderOptions.noPromptTemplates ??
-      !(input.settings.enablePromptTemplates ?? false);
+    const extensionFactories = [...(input.settings.extensionFactories ?? [])];
     const appendSystemPromptOverride =
-      resourceLoaderOptions.appendSystemPromptOverride ?? (() => []);
-
-    // Extensions bind a loader to their session, so they keep it private.
-    const extensionsPossible =
-      !noExtensions ||
-      extensionFactories.length > 0 ||
-      additionalExtensionPaths.length > 0;
-
-    const sessionSkillsOverride: NonNullable<
-      PiResourceLoaderOptions['skillsOverride']
-    > = base => {
-      const overridden = userSkillsOverride ? userSkillsOverride(base) : base;
-      return {
-        ...overridden,
-        skills: [
-          ...(input.settings.allowGlobalSkills
-            ? overridden.skills
-            : overridden.skills.filter(skill =>
-                isWithinWorkspace(skill.filePath, sessionWorkDir, hostWorkDir),
-              )),
-          ...harnessSkills,
-        ],
-      };
-    };
+      input.settings.appendSystemPromptOverride ?? (() => []);
+    // Pi runs in the host process: extensions, themes and prompt templates are
+    // never discovered. `.pi/SYSTEM.md` and workspace skills still are.
     const createResourceLoader = (
-      overrides: Pick<
-        PiResourceLoaderOptions,
-        'skillsOverride' | 'appendSystemPromptOverride'
-      >,
+      appendOverride: (sections: string[]) => string[],
     ) =>
       new DefaultResourceLoader({
-        ...resourceLoaderOptions,
         cwd: sessionWorkDir,
         agentDir: hostAgentDir,
         settingsManager,
         extensionFactories,
-        additionalExtensionPaths,
-        noExtensions,
-        noThemes,
-        noPromptTemplates,
-        ...overrides,
+        noExtensions: true,
+        noThemes: true,
+        noPromptTemplates: true,
+        skillsOverride: base => ({
+          ...base,
+          skills: base.skills.filter(skill =>
+            isWithinWorkspace(skill.filePath, sessionWorkDir, hostWorkDir),
+          ),
+        }),
+        appendSystemPromptOverride: appendOverride,
       });
 
     /*
      * The shared loader is empty, so a session may use it only when its own
      * would load nothing but context files from above the workspace: an
-     * adapter-owned (empty) agent dir, no Pi config in the workspace mirror,
-     * no harness or global skills, themes and prompt templates off, and no
-     * other raw loader option.
+     * adapter-owned (empty) agent dir and no Pi config in the workspace
+     * mirror. Extensions bind a loader to their session, so they keep it
+     * private.
      */
     const useEmptyResourceLoader =
-      input.settings.resourceLoader === undefined &&
-      !extensionsPossible &&
-      noThemes &&
-      noPromptTemplates &&
+      extensionFactories.length === 0 &&
       input.settings.agentDir === undefined &&
-      input.settings.settingsManager === undefined &&
-      harnessSkills.length === 0 &&
-      !(input.settings.allowGlobalSkills ?? false) &&
-      Object.keys(resourceLoaderOptions).every(key =>
-        SHAREABLE_RESOURCE_LOADER_OPTIONS.has(key),
-      ) &&
       !(await hostWorkspaceHasPiConfig(hostWorkDir));
 
     let resourceLoader: ResourceLoader;
@@ -1047,21 +788,12 @@ export async function createPiSession(
           agentDir: hostAgentDir,
           appendSystemPromptOverride,
           // The view applies the append override on top of either loader.
-          createPrivateLoader: () =>
-            createResourceLoader({
-              skillsOverride: sessionSkillsOverride,
-              appendSystemPromptOverride: sections => sections,
-            }),
+          createPrivateLoader: () => createResourceLoader(sections => sections),
           workspaceHasPiConfig: () => hostWorkspaceHasPiConfig(hostWorkDir),
         },
       );
     } else {
-      resourceLoader =
-        input.settings.resourceLoader ??
-        createResourceLoader({
-          skillsOverride: sessionSkillsOverride,
-          appendSystemPromptOverride,
-        });
+      resourceLoader = createResourceLoader(appendSystemPromptOverride);
       await resourceLoader.reload();
     }
 
@@ -1137,6 +869,12 @@ export async function createPiSession(
   let piSession: AgentSession | undefined;
   let unsubscribe: (() => void) | undefined;
   let lastToolsSignature: string | undefined;
+  /*
+   * The extension runtime last handed to a Pi session. Disposing that session
+   * invalidates its runtime for good, and only `resourceLoader.reload()` makes
+   * a new one, so the loader must reload before the next build.
+   */
+  let boundExtensionRuntime: object | undefined;
   let sessionFileName: string | undefined;
   let stopped = false;
   /*
@@ -1176,12 +914,11 @@ export async function createPiSession(
    * without running.
    */
   const earlyToolResults = new Map<string, HostToolResult>();
-  const pendingToolApprovals = new Map<string, PendingToolApproval>();
 
   // Emit channel set at the start of every doPromptTurn and cleared on end.
   let currentEmit: ((part: HarnessV1StreamPart) => void) | undefined;
   let translatorState: PiTranslatorState | undefined;
-  let activeTurn: ActivePiTurn | undefined;
+  let activeTurn: Promise<void> | undefined;
   /*
    * Compaction parts produced while no turn is active. Pi's `compact()` aborts
    * the current turn before it summarizes, so a manually triggered compaction
@@ -1206,13 +943,6 @@ export async function createPiSession(
     }
     pendingToolResults.clear();
     earlyToolResults.clear();
-  }
-
-  function settlePendingToolApprovals(reason: string): void {
-    for (const pending of pendingToolApprovals.values()) {
-      pending.resolve({ approved: false, reason });
-    }
-    pendingToolApprovals.clear();
   }
 
   function isDuplicateToolCall(toolCallId: string): boolean {
@@ -1325,15 +1055,6 @@ export async function createPiSession(
         }
         pending.resolve(result);
       },
-      async submitToolApproval(args) {
-        const pending = pendingToolApprovals.get(args.approvalId);
-        if (!pending) return;
-        pendingToolApprovals.delete(args.approvalId);
-        pending.resolve({
-          approved: args.approved,
-          reason: args.reason,
-        });
-      },
       async submitUserMessage(text) {
         await piSession?.steer(text);
       },
@@ -1341,38 +1062,14 @@ export async function createPiSession(
     };
   }
 
-  async function requestBuiltinToolApproval(args: {
-    toolCallId: string;
-    nativeName: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
-  }): Promise<{ approved: boolean; reason?: string }> {
-    if (
-      !piBuiltinToolRequiresApproval({
-        permissionMode,
-        kind: PI_NATIVE_TOOL_KINDS[args.nativeName],
-      })
-    ) {
-      return { approved: true };
-    }
-    currentEmit?.({
-      type: 'tool-approval-request',
-      approvalId: args.toolCallId,
-      toolCallId: args.toolCallId,
-    });
-    return new Promise(resolve => {
-      pendingToolApprovals.set(args.toolCallId, { resolve });
-    });
-  }
-
-  function buildToolDefinitions(userTools: ReadonlyArray<HarnessV1ToolSpec>): {
-    customTools: ToolDefinition[];
-    builtinNames: string[];
-  } {
-    const customTools: ToolDefinition[] = [
+  function buildToolDefinitions(
+    userTools: ReadonlyArray<HarnessV1ToolSpec>,
+  ): ToolDefinition[] {
+    return [
       ...PI_NATIVE_BUILTIN_NAMES.map(native =>
         buildBuiltinToolDefinition({
           native,
           remoteOps,
-          requestApproval: requestBuiltinToolApproval,
           pi,
         }),
       ),
@@ -1386,10 +1083,6 @@ export async function createPiSession(
         }),
       ),
     ];
-    return {
-      customTools,
-      builtinNames: [...PI_NATIVE_BUILTIN_NAMES],
-    };
   }
 
   async function rebuildPiSession(
@@ -1409,7 +1102,7 @@ export async function createPiSession(
       await new Promise(resolve => setTimeout(resolve, 25));
     }
 
-    const { customTools, builtinNames } = buildToolDefinitions(userTools);
+    const customTools = buildToolDefinitions(userTools);
 
     /*
      * Extension-vs-extension shadowing follows Pi semantics, but a name shared
@@ -1432,10 +1125,7 @@ export async function createPiSession(
       }
     }
 
-    const explicitToolNames = [
-      ...customTools.map(t => t.name),
-      ...(input.settings.extensionToolNames ?? []),
-    ];
+    const explicitToolNames = customTools.map(t => t.name);
     const activateAllExtensionTools =
       input.settings.activateAllExtensionTools ?? false;
 
@@ -1456,7 +1146,7 @@ export async function createPiSession(
               : undefined,
           );
 
-    boundExtensionRuntimes.add(resourceLoader.getExtensions().runtime);
+    boundExtensionRuntime = resourceLoader.getExtensions().runtime;
     const { session } = await createAgentSession({
       cwd: sessionWorkDir,
       agentDir: hostAgentDir,
@@ -1491,7 +1181,7 @@ export async function createPiSession(
     }
 
     translatorState = createPiTranslatorState({
-      builtinToolNames: builtinNames,
+      builtinToolNames: PI_NATIVE_BUILTIN_NAMES,
       hostToolNames: userTools.map(spec => spec.name),
       nativeToCommon: NATIVE_TO_COMMON,
     });
@@ -1567,7 +1257,7 @@ export async function createPiSession(
     if (
       mirrorVersion !== loadedMirrorVersion ||
       (needsRebuild &&
-        boundExtensionRuntimes.has(resourceLoader.getExtensions().runtime))
+        boundExtensionRuntime === resourceLoader.getExtensions().runtime)
     ) {
       await resourceLoader.reload();
       loadedMirrorVersion = mirrorVersion;
@@ -1592,7 +1282,7 @@ export async function createPiSession(
     // Fresh translator state for the new turn — keep the tool sets the
     // session was built with.
     translatorState = createPiTranslatorState({
-      builtinToolNames: [...PI_NATIVE_BUILTIN_NAMES],
+      builtinToolNames: PI_NATIVE_BUILTIN_NAMES,
       hostToolNames: userTools.map(spec => spec.name),
       nativeToCommon: NATIVE_TO_COMMON,
     });
@@ -1677,9 +1367,10 @@ export async function createPiSession(
         // V4 usage semantics: `total` covers every prompt token (cached or
         // not); `noCache` is the share billed at the full input rate. Pi's
         // `tokens.input` excludes cache buckets, so it maps to `noCache`.
-        const noCache = endStats.input - startStats.input;
-        const cacheRead = endStats.cacheRead - startStats.cacheRead;
-        const cacheWrite = endStats.cacheWrite - startStats.cacheWrite;
+        const noCache = endStats.inputTokens - startStats.inputTokens;
+        const cacheRead = endStats.cacheReadTokens - startStats.cacheReadTokens;
+        const cacheWrite =
+          endStats.cacheWriteTokens - startStats.cacheWriteTokens;
         const usage = {
           inputTokens: {
             total: noCache + cacheRead + cacheWrite,
@@ -1688,7 +1379,7 @@ export async function createPiSession(
             cacheWrite,
           },
           outputTokens: {
-            total: endStats.output - startStats.output,
+            total: endStats.outputTokens - startStats.outputTokens,
             text: undefined,
             reasoning: undefined,
           },
@@ -1697,7 +1388,7 @@ export async function createPiSession(
         // (including tiered pricing), so the turn's cost is the stats delta.
         // `LanguageModelV4Usage` has no cost slot; ride `harnessMetadata`.
         const harnessMetadata = {
-          pi: { costUsd: endStats.cost - startStats.cost },
+          pi: { costUsd: endStats.costUsd - startStats.costUsd },
         };
         // `finish-step` populates the step's finishReason + usage (the
         // agent's result builder reads this); `finish` marks the turn end
@@ -1719,50 +1410,24 @@ export async function createPiSession(
       try {
         await session.prompt(turnOpts.text);
 
-        if (terminalError) {
-          /*
-           * A `doSuspendTurn` aborts the in-flight turn on purpose. Pi surfaces
-           * that abort as a *resolved* prompt with a recorded terminal error
-           * ("This operation was aborted") rather than a thrown exception, so the
-           * `catch` guard below never sees it. Swallow it here too — but only if
-           * it's actually the abort: the stream then closes cleanly (no spurious
-           * `error` chunk) and the next slice rerun-continues from the journal.
-           * Any other terminal error mid-suspend is unanticipated and must
-           * surface.
-           */
-          if (
-            (suspending ||
-              turnOpts.abortSignal?.reason === PI_SILENT_TURN_ABORT_REASON) &&
-            isAbortError(terminalError)
-          ) {
-            // The structured-result abort ends the run here — flush the
-            // turn's usage before settling so it isn't lost. A suspend
-            // rerun-continues the same turn later, so it must not emit
-            // finish parts mid-flight.
-            if (!suspending) {
-              emitTurnFinish();
-            }
-            return;
-          }
-          currentEmit?.({ type: 'error', error: new Error(terminalError) });
-          return;
-        }
+        // Pi can surface an abort or a provider error as a resolved prompt
+        // with a recorded terminal error.
+        if (terminalError) throw new Error(terminalError);
 
         emitTurnFinish();
       } catch (err) {
         // A `doSuspendTurn` aborts the in-flight turn on purpose — settle silently
         // so the stream closes cleanly without a spurious `error` chunk; the
-        // next slice rerun-continues from the persisted journal.
-        // Same rule as the resolved-with-terminalError path: only swallow the
-        // abort our own suspend caused; surface anything unanticipated.
+        // next slice rerun-continues from the persisted journal. Only swallow
+        // the abort we caused; surface anything unanticipated.
         if (
           (suspending ||
             turnOpts.abortSignal?.reason === PI_SILENT_TURN_ABORT_REASON) &&
           isAbortError(err)
         ) {
-          // Same as the resolved-with-terminalError path: the
-          // structured-result abort still reports the turn's usage; a
-          // suspend does not.
+          // The structured-result abort ends the run here, so it still reports
+          // the turn's usage. A suspend rerun-continues the same turn later, so
+          // it must not emit finish parts mid-flight.
           if (!suspending) {
             emitTurnFinish();
           }
@@ -1783,18 +1448,14 @@ export async function createPiSession(
       }
     })();
 
-    const activeTurnToken = {};
-    const done = turnPromise.finally(() => {
-      if (activeTurn?.token === activeTurnToken) {
+    const done: Promise<void> = turnPromise.finally(() => {
+      if (activeTurn === done) {
         activeTurn = undefined;
       }
       currentEmit = undefined;
       earlyToolResults.clear();
     });
-    activeTurn = {
-      token: activeTurnToken,
-      done,
-    };
+    activeTurn = done;
 
     return createPromptControl({
       done,
@@ -1809,7 +1470,6 @@ export async function createPiSession(
     stopped = true;
     parkedPiSessions.delete(parkKey(input.sessionId, sessionFileName));
     settlePendingToolResults('Pi session stopped');
-    settlePendingToolApprovals('Pi session stopped');
 
     // Persist the Pi session file into the sandbox so a future process
     // can pick it up after `provider.resumeSession({ sessionId })` reattaches.
@@ -1842,7 +1502,7 @@ export async function createPiSession(
   const sessionImpl: PiHarnessSession = {
     sessionId: input.sessionId,
     [PI_SESSION_USAGE_TOTALS]: () => ({ ...sessionUsageTotals }),
-    [PI_UNFINISHED_TURN]: () => activeTurn?.done,
+    [PI_UNFINISHED_TURN]: () => activeTurn,
     [PI_REPLACE_PROVIDER_GATE]: (
       gate,
       onRequest,
@@ -1898,7 +1558,7 @@ export async function createPiSession(
       if (activeTurn != null) {
         currentEmit = continueOpts.emit;
         return createPromptControl({
-          done: activeTurn.done,
+          done: activeTurn,
           abortSignal: continueOpts.abortSignal,
         });
       }
@@ -1937,7 +1597,6 @@ export async function createPiSession(
         stopped = true;
         parkedPiSessions.delete(parkKey(input.sessionId, sessionFileName));
         settlePendingToolResults('Pi session stopped');
-        settlePendingToolApprovals('Pi session stopped');
       }
       // Stop sets `stopped` before it persists the journal; a sandbox write
       // that never resolves must not keep the host resources until exit.
@@ -1949,17 +1608,10 @@ export async function createPiSession(
     doDetach: async (): Promise<HarnessV1ResumeSessionState> => {
       if (activeTurn != null || pendingToolResults.size > 0) {
         parkPiSession(parkKey(input.sessionId, sessionFileName), sessionImpl);
-        if (sessionFileName) {
-          try {
-            await persistSessionFile();
-          } catch {
-            /*
-             * The parked in-process session is the authoritative continuation
-             * path while the live turn is waiting on host input. Persistence is
-             * only a fallback for later non-live resumes.
-             */
-          }
-        }
+        // The parked in-process session is the authoritative continuation path
+        // while the live turn is waiting on host input. Persistence is only a
+        // fallback for later non-live resumes.
+        if (sessionFileName) await persistSessionFile().catch(() => {});
         return {
           type: 'resume-session',
           harnessId: HARNESS_ID,
@@ -1974,22 +1626,12 @@ export async function createPiSession(
       if (stopped) {
         throw new Error('Pi session has been stopped.');
       }
-      if (
-        activeTurn != null &&
-        (pendingToolResults.size > 0 || pendingToolApprovals.size > 0)
-      ) {
+      if (activeTurn != null && pendingToolResults.size > 0) {
         parkPiSession(parkKey(input.sessionId, sessionFileName), sessionImpl);
-        if (sessionFileName) {
-          try {
-            await persistSessionFile();
-          } catch {
-            /*
-             * While waiting on host input, the live parked session is the
-             * authoritative same-process continuation path. The sandbox copy
-             * remains a best-effort fallback for a later cold resume.
-             */
-          }
-        }
+        // While waiting on host input, the live parked session is the
+        // authoritative same-process continuation path. The sandbox copy
+        // remains a best-effort fallback for a later cold resume.
+        if (sessionFileName) await persistSessionFile().catch(() => {});
         return {
           type: 'continue-turn',
           harnessId: HARNESS_ID,
@@ -2010,20 +1652,14 @@ export async function createPiSession(
       suspending = true;
       await Promise.resolve(piSession?.abort()).catch(() => {});
 
-      if (sessionFileName) {
-        try {
-          await persistSessionFile();
-        } catch {
-          // Best-effort: a missing/failed copy leaves the previously persisted
-          // journal in place, so the next slice resumes from a slightly older
-          // (still valid) state.
-        }
-      }
+      // Best-effort: a missing/failed copy leaves the previously persisted
+      // journal in place, so the next slice resumes from a slightly older
+      // (still valid) state.
+      if (sessionFileName) await persistSessionFile().catch(() => {});
 
       stopped = true;
       parkedPiSessions.delete(parkKey(input.sessionId, sessionFileName));
       settlePendingToolResults('Pi session suspended');
-      settlePendingToolApprovals('Pi session suspended');
       await releaseLocalResources();
 
       return {
@@ -2039,10 +1675,10 @@ export async function createPiSession(
 }
 
 /**
- * Whether a terminal error (string from Pi's event stream, or a thrown error)
- * is an abort — the expected result of `doSuspendTurn` aborting the in-flight
- * turn. Only these are safe to swallow while `suspending`; any other error is
- * unanticipated and must surface as an `error` chunk.
+ * Whether a turn's error is an abort — the expected result of
+ * `doSuspendTurn` aborting the in-flight turn. Only these are safe to swallow
+ * while `suspending`; any other error is unanticipated and must surface as an
+ * `error` chunk.
  */
 function isAbortError(value: unknown): boolean {
   if (value == null) return false;
@@ -2286,43 +1922,9 @@ function readImageToolResult(
   };
 }
 
-async function maybeDenyPiBuiltinTool(input: {
-  toolCallId: string;
-  nativeName: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
-  requestApproval: (args: {
-    toolCallId: string;
-    nativeName: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
-  }) => Promise<{ approved: boolean; reason?: string }>;
-}): Promise<AgentToolResult<unknown> | undefined> {
-  const decision = await input.requestApproval({
-    toolCallId: input.toolCallId,
-    nativeName: input.nativeName,
-  });
-  if (decision.approved) return undefined;
-  return asPiToolResult(
-    serializeToolOutput({
-      type: 'execution-denied',
-      reason: decision.reason,
-    }),
-  );
-}
-
-function piBuiltinToolRequiresApproval(input: {
-  permissionMode: HarnessV1PermissionMode;
-  kind: 'readonly' | 'edit' | 'bash';
-}): boolean {
-  if (input.permissionMode === 'allow-all') return false;
-  if (input.permissionMode === 'allow-edits') return input.kind === 'bash';
-  return input.kind === 'edit' || input.kind === 'bash';
-}
-
 function buildBuiltinToolDefinition(input: {
   native: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
   remoteOps: PiRemoteOps;
-  requestApproval: (args: {
-    toolCallId: string;
-    nativeName: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
-  }) => Promise<{ approved: boolean; reason?: string }>;
   pi: PiCodingAgentModule;
 }): ToolDefinition {
   const { defineTool, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } = input.pi;
@@ -2343,13 +1945,7 @@ function buildBuiltinToolDefinition(input: {
             Type.Number({ description: 'Maximum number of lines to read.' }),
           ),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'read',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           const buffer = await input.remoteOps.readBuffer(params.file_path);
           const imageMimeType = detectImageMimeType(buffer);
           if (imageMimeType) return readImageToolResult(buffer, imageMimeType);
@@ -2373,13 +1969,7 @@ function buildBuiltinToolDefinition(input: {
           file_path: Type.String(),
           content: Type.String(),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'write',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           await input.remoteOps.writeFile(params.file_path, params.content);
           return asPiToolResult(`Wrote ${params.file_path}`);
         },
@@ -2394,13 +1984,7 @@ function buildBuiltinToolDefinition(input: {
           old_string: Type.String(),
           new_string: Type.String(),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'edit',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           await input.remoteOps.editFile(
             params.file_path,
             params.old_string,
@@ -2420,13 +2004,7 @@ function buildBuiltinToolDefinition(input: {
             Type.Number({ description: 'Timeout in seconds.' }),
           ),
         }),
-        async execute(toolCallId, params, signal) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'bash',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params, signal) {
           const output = { stdout: '', stderr: '' };
           const result = await input.remoteOps.exec(params.command, '.', {
             onData(data, stream) {
@@ -2457,13 +2035,7 @@ function buildBuiltinToolDefinition(input: {
           context: Type.Optional(Type.Number()),
           limit: Type.Optional(Type.Number()),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'grep',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           const out = await input.remoteOps.grepFiles(params.pattern, params);
           return asPiToolResult(out);
         },
@@ -2478,13 +2050,7 @@ function buildBuiltinToolDefinition(input: {
           path: Type.Optional(Type.String()),
           limit: Type.Optional(Type.Number()),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'find',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           const matches = await input.remoteOps.findFiles(
             params.pattern,
             params.path ?? '.',
@@ -2502,13 +2068,7 @@ function buildBuiltinToolDefinition(input: {
           path: Type.Optional(Type.String()),
           limit: Type.Optional(Type.Number()),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'ls',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           const entries = await input.remoteOps.listDirectory(
             params.path ?? '.',
             params.limit ?? 500,
@@ -2544,7 +2104,8 @@ function buildUserToolDefinition(
     name: spec.name,
     label: spec.name,
     description: spec.description ?? `User-registered tool ${spec.name}`,
-    parameters: toolSpecToTypeBoxParameters(schema),
+    // Pi treats `parameters` as opaque schema metadata at runtime.
+    parameters: Type.Unsafe(schema as object),
     async execute(toolCallId, _params, signal) {
       if (isDuplicate(toolCallId)) {
         return toPiUserToolResult(DUPLICATE_TOOL_CALL_RESULT);

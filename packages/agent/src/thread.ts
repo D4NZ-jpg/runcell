@@ -154,16 +154,16 @@ export function getThreadInternals(
  */
 export function appendThreadMessages(
   internals: ThreadInternalState,
-  messages: readonly (Omit<ThreadMessage, 'createdAt'> & {
-    createdAt?: string;
-  })[],
+  messages: readonly Omit<ThreadMessage, 'createdAt'>[],
 ): void {
   // Deep-copied so callers mutating the recorded payload (e.g. result.data)
   // afterwards cannot rewrite conversation history.
   const recorded = messages.map(message => {
-    const createdAt = message.createdAt ?? new Date().toISOString();
     try {
-      return structuredClone({ ...message, createdAt });
+      return structuredClone({
+        ...message,
+        createdAt: new Date().toISOString(),
+      });
     } catch (error) {
       throw new Error(
         `Thread messages must be structured-cloneable, but the ${message.role} ` +

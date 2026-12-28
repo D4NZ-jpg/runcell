@@ -1,9 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { emitObservation } from './pi-telemetry';
-import type {
-  ModelRuntime,
-  SettingsManager,
-} from '@earendil-works/pi-coding-agent';
+import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
 
 type PiStreamSimple = ModelRuntime['streamSimple'];
 type PiModel = Parameters<PiStreamSimple>[0];
@@ -97,25 +94,6 @@ export interface PiProviderRequestDefaults {
  */
 export const PI_PROVIDER_REQUEST_DENIED_MESSAGE =
   'Provider request was not admitted.';
-
-export class PiProviderRequestDeniedError extends Error {
-  constructor(options?: { cause?: unknown }) {
-    super(PI_PROVIDER_REQUEST_DENIED_MESSAGE, options);
-    this.name = 'PiProviderRequestDeniedError';
-  }
-}
-
-/**
- * Pi's cache warmer sends background requests through the model runtime.
- * They are gated like any other request, so they would take slots. An
- * adapter-owned settings manager is switched off to keep background
- * requests out of the limit; a caller-supplied one keeps its setting.
- */
-export function disableCacheWarming(settingsManager: SettingsManager): void {
-  if (settingsManager.getCacheWarmingMode() !== 'off') {
-    settingsManager.setCacheWarmingMode('off');
-  }
-}
 
 /*
  * Pi's `api` id for virtual models (`VIRTUAL_MODEL_API` in pi-coding-agent,
@@ -347,7 +325,7 @@ async function admitRequest(
 function denialError(error: unknown, callerSignal: AbortSignal | undefined) {
   const aborted = callerSignal?.aborted === true;
   return {
-    error: aborted ? error : new PiProviderRequestDeniedError({ cause: error }),
+    error: aborted ? error : PI_PROVIDER_REQUEST_DENIED_MESSAGE,
     aborted,
   };
 }

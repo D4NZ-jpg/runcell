@@ -1,11 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { HarnessCapabilityUnsupportedError } from '@ai-sdk/harness';
-import { parseFrontmatter } from '@earendil-works/pi-coding-agent';
 import {
   extractUserText,
   frameInstructions,
-  renderPiSkillFile,
-  safePiMetadataSegment,
   serializeToolOutput,
   shellQuote,
 } from './pi-utils';
@@ -89,46 +86,5 @@ describe('serializeToolOutput', () => {
 
   it('returns "null" for undefined', () => {
     expect(serializeToolOutput(undefined)).toBe('null');
-  });
-});
-
-describe('safePiMetadataSegment', () => {
-  it('accepts alphanumeric, dots, dashes, underscores', () => {
-    expect(safePiMetadataSegment('my-skill_1.0', 'skill')).toBe('my-skill_1.0');
-  });
-
-  it('rejects path traversal attempts', () => {
-    expect(() => safePiMetadataSegment('..', 'skill')).toThrow();
-    expect(() => safePiMetadataSegment('.', 'skill')).toThrow();
-    expect(() => safePiMetadataSegment('a/b', 'skill')).toThrow();
-    expect(() => safePiMetadataSegment('a b', 'skill')).toThrow();
-  });
-});
-
-describe('renderPiSkillFile', () => {
-  it('emits YAML frontmatter followed by content', () => {
-    const rendered = renderPiSkillFile({
-      name: 'refactor',
-      description: 'Refactor carefully.',
-      content: 'Make small changes.',
-    });
-    expect(rendered).toBe(
-      `---\nname: "refactor"\ndescription: "Refactor carefully."\n---\n\nMake small changes.`,
-    );
-  });
-
-  it.each([
-    ['Review: check types'],
-    ['Help #1'],
-    ['Line one\nLine two'],
-    ['Quotes "double" and \'single\' and \\backslash'],
-    ['- not a list'],
-    [' padded '],
-  ])("round-trips the description %j through Pi's parser", description => {
-    const { frontmatter, body } = parseFrontmatter(
-      renderPiSkillFile({ name: '1.5', description, content: 'Body.' }),
-    );
-    expect(frontmatter).toEqual({ name: '1.5', description });
-    expect(body).toBe('Body.');
   });
 });

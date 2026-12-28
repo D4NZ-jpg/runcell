@@ -1,4 +1,4 @@
-import { createAgent, type ChangedFile } from 'runcell';
+import { createAgent } from 'runcell';
 import { z } from 'zod';
 import { exampleCredentials, exampleModel, runExample } from './_shared.js';
 
@@ -46,26 +46,12 @@ export async function runFileOutputValidationExample(): Promise<
     schema: reportSchema,
   });
 
-  return validateRunOutput({
-    data: result.data,
-    files: result.files,
-    finishReason,
-  });
-}
-
-function validateRunOutput({
-  data,
-  files,
-  finishReason,
-}: {
-  data: z.infer<typeof reportSchema>;
-  files: ChangedFile[];
-  finishReason: string | undefined;
-}): z.infer<typeof validatedRunSchema> {
-  const file = files.find(candidate => candidate.path === data.reportPath);
+  const file = result.files.find(
+    candidate => candidate.path === result.data.reportPath,
+  );
   const text = file ? new TextDecoder().decode(file.bytes) : '';
   return validatedRunSchema.parse({
-    data,
+    data: result.data,
     file: file ? { path: file.path, text } : undefined,
     finishReason,
   });

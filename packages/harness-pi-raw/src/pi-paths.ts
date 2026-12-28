@@ -2,8 +2,6 @@ import { realpathSync } from 'node:fs';
 import path from 'node:path';
 
 export interface PiPathMapper {
-  /** The host-side mirror directory Pi reads/writes through the workspace VFS. */
-  readonly hostWorkDir: string;
   /** The sandbox-side working directory where tools actually operate. */
   readonly sandboxWorkDir: string;
   /**
@@ -12,42 +10,27 @@ export interface PiPathMapper {
    * if the path would escape the workspace.
    */
   toSandboxPath(inputPath: string): string;
-  /**
-   * Translate a path for read-only tools. In addition to the workspace, this
-   * allows explicitly configured sandbox roots such as `$HOME/.agents/skills`.
-   */
-  toReadableSandboxPath(inputPath: string): string;
-  /** Translate any path to its POSIX-relative form under `sandboxWorkDir`. */
+  /** Translate an absolute sandbox path to its form relative to `sandboxWorkDir`. */
   toRelativePath(inputPath: string): string;
 }
 
-export interface PiReadablePathRoot {
-  readonly sandboxDir: string;
-}
-
 export interface CreatePiPathMapperOptions {
+  /** The host-side mirror directory Pi reads/writes through the workspace VFS. */
   readonly hostWorkDir: string;
   readonly sandboxWorkDir: string;
-  readonly readableRoots?: ReadonlyArray<PiReadablePathRoot>;
 }
 
-function isInsidePath(parent: string, candidate: string): boolean {
-  const relative = path.relative(parent, candidate);
+export function isInsidePath(
+  parent: string,
+  candidate: string,
+  api = path,
+): boolean {
+  const relative = api.relative(parent, candidate);
   return (
     relative === '' ||
     (relative !== '..' &&
-      !relative.startsWith(`..${path.sep}`) &&
-      !path.isAbsolute(relative))
-  );
-}
-
-function isInsidePosixPath(parent: string, candidate: string): boolean {
-  const relative = path.posix.relative(parent, candidate);
-  return (
-    relative === '' ||
-    (relative !== '..' &&
-      !relative.startsWith('../') &&
-      !path.posix.isAbsolute(relative))
+      !relative.startsWith(`..${api.sep}`) &&
+      !api.isAbsolute(relative))
   );
 }
 
@@ -72,15 +55,11 @@ export function createPiPathMapper(
   const normalizedHost = path.resolve(options.hostWorkDir);
   const normalizedSandbox = path.posix.normalize(options.sandboxWorkDir);
   const canonicalHost = canonicalizeForContainment(normalizedHost);
-  const readableRoots =
-    options.readableRoots?.map(root => ({
-      sandboxDir: path.posix.normalize(root.sandboxDir),
-    })) ?? [];
 
   const toWorkspaceSandboxPath = (inputPath: string): string => {
     if (path.posix.isAbsolute(inputPath)) {
       const normalizedInput = path.posix.normalize(inputPath);
-      if (isInsidePosixPath(normalizedSandbox, normalizedInput)) {
+      if (isInsidePath(normalizedSandbox, normalizedInput, path.posix)) {
         return normalizedInput;
       }
     }
@@ -106,35 +85,10 @@ export function createPiPathMapper(
   };
 
   return {
-    hostWorkDir: normalizedHost,
     sandboxWorkDir: normalizedSandbox,
-    toSandboxPath(inputPath: string) {
-      return toWorkspaceSandboxPath(inputPath);
-    },
-    toReadableSandboxPath(inputPath: string) {
-      if (path.posix.isAbsolute(inputPath)) {
-        const normalizedInput = path.posix.normalize(inputPath);
-        if (
-          isInsidePosixPath(normalizedSandbox, normalizedInput) ||
-          readableRoots.some(root =>
-            isInsidePosixPath(root.sandboxDir, normalizedInput),
-          )
-        ) {
-          return normalizedInput;
-        }
-      }
-
-      return toWorkspaceSandboxPath(inputPath);
-    },
+    toSandboxPath: toWorkspaceSandboxPath,
     toRelativePath(inputPath: string) {
-      const sandboxPath = path.posix.isAbsolute(inputPath)
-        ? path.posix.normalize(inputPath)
-        : path.posix.join(
-            normalizedSandbox,
-            inputPath.split(path.sep).join('/'),
-          );
-      const relative = path.posix.relative(normalizedSandbox, sandboxPath);
-      return relative || '.';
+      return path.posix.relative(normalizedSandbox, inputPath) || '.';
     },
   };
 }

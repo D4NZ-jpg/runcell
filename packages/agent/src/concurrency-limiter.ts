@@ -23,6 +23,7 @@ import {
   setLongTimeout,
   type LongTimeout,
 } from './long-timeout.js';
+import { minDefined } from './run-context.js';
 
 export interface ConcurrencyLimiterOptions<
   W extends string = string,
@@ -158,13 +159,17 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
     armExpiryTimer();
   };
 
-  const configError = (error: unknown): Error =>
-    error instanceof ConcurrencyConfigError
-      ? new ConcurrencyConfigError(error.message, {
-          limiter: name,
-          ...(error.workload !== undefined ? { workload: error.workload } : {}),
-        })
-      : (error as Error);
+  const resolveTarget = (request: { workload: W | undefined }) => {
+    try {
+      return resolveWorkload(limits, request.workload);
+    } catch (error) {
+      if (!(error instanceof ConcurrencyConfigError)) throw error;
+      throw new ConcurrencyConfigError(error.message, {
+        limiter: name,
+        ...(error.workload !== undefined ? { workload: error.workload } : {}),
+      });
+    }
+  };
 
   return {
     name,
@@ -172,32 +177,22 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
     limits,
 
     validateWorkload(workload) {
-      try {
-        resolveWorkload(limits, workload);
-      } catch (error) {
-        throw configError(error);
-      }
+      resolveTarget({ workload });
     },
 
     acquire(request: ConcurrencyRequest<W>) {
       return new Promise<ConcurrencyLease<W>>((resolve, reject) => {
-        let workload: ReturnType<typeof resolveWorkload>;
-        try {
-          workload = resolveWorkload(limits, request.workload);
-        } catch (error) {
-          reject(configError(error));
-          return;
-        }
+        const workload = resolveTarget(request);
         const { signal } = request;
         if (signal.aborted) {
           reject(signal.reason as Error);
           return;
         }
         let timer: LongTimeout | undefined;
-        const onAbort = () => {
+        // The error is made only when the waiter is still queued.
+        const abandon = (getError: () => Error) => {
           if (waiters.delete(waiter.id)) {
-            // Abort reasons are rejected unchanged, whatever their type.
-            waiter.settle({ error: signal.reason as Error });
+            waiter.settle({ error: getError() });
             armExpiryTimer();
           }
         };
@@ -218,21 +213,23 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
         waiters.set(waiter.id, waiter);
         // Unlike `addEventListener`, this still fires when another listener
         // on the signal calls `stopImmediatePropagation()`.
-        const abortListener = addAbortListener(signal, onAbort);
+        const abortListener = addAbortListener(signal, () => {
+          // Abort reasons are rejected unchanged, whatever their type.
+          abandon(() => signal.reason as Error);
+        });
         schedule();
         if (!waiters.has(waiter.id)) {
           return;
         }
 
         if (limits.maxQueued !== undefined && waiters.size > limits.maxQueued) {
-          waiters.delete(waiter.id);
-          waiter.settle({
-            error: new ConcurrencyQueueFullError(
-              `Concurrency queue "${name}" is full (${limits.maxQueued} waiting).`,
-              { limiter: name, workload: workload.name },
-            ),
-          });
-          armExpiryTimer();
+          abandon(
+            () =>
+              new ConcurrencyQueueFullError(
+                `Concurrency queue "${name}" is full (${limits.maxQueued} waiting).`,
+                { limiter: name, workload: workload.name },
+              ),
+          );
           return;
         }
 
@@ -243,16 +240,13 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
         if (waitMs !== undefined) {
           const enqueuedAt = Date.now();
           timer = setLongTimeout(() => {
-            if (!waiters.delete(waiter.id)) {
-              return;
-            }
-            waiter.settle({
-              error: new ConcurrencyTimeoutError(
-                `No "${name}" concurrency slot was free after ${Date.now() - enqueuedAt} ms.`,
-                { limiter: name, workload: workload.name },
-              ),
-            });
-            armExpiryTimer();
+            abandon(
+              () =>
+                new ConcurrencyTimeoutError(
+                  `No "${name}" concurrency slot was free after ${Date.now() - enqueuedAt} ms.`,
+                  { limiter: name, workload: workload.name },
+                ),
+            );
           }, waitMs);
         }
       });
@@ -300,12 +294,4 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
       });
     },
   };
-}
-
-function minDefined(
-  a: number | undefined,
-  b: number | undefined,
-): number | undefined {
-  if (a === undefined) return b;
-  return b === undefined ? a : Math.min(a, b);
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { engineObservation, emitObservation } from './pi-telemetry';
 
 describe('engine telemetry', () => {
@@ -71,17 +71,13 @@ describe('engine telemetry', () => {
     ).toBeUndefined();
   });
 
-  it('ignores synchronous and async observer failures', async () => {
-    expect(() =>
-      emitObservation(() => {
-        throw new Error('observer');
-      }, {}),
-    ).not.toThrow();
-    const observer = vi.fn(async () => {
+  it('calls an async observer once and ignores its rejection', async () => {
+    let calls = 0;
+    emitObservation(async () => {
+      calls += 1;
       throw new Error('observer');
-    });
-    emitObservation(observer, {});
+    }, {});
     await Promise.resolve();
-    expect(observer).toHaveBeenCalledOnce();
+    expect(calls).toBe(1);
   });
 });

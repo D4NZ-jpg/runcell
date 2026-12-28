@@ -10,7 +10,8 @@ describe('createPi adapter', () => {
     const harness = createPi();
     expect(harness.harnessId).toBe('pi');
     expect(harness.specificationVersion).toBe('harness-v1');
-    expect(harness.supportsBuiltinToolApprovals).toBe(true);
+    // Without approval support the framework refuses restricted modes.
+    expect(harness.supportsBuiltinToolApprovals).toBeUndefined();
     expect(Object.keys(harness.builtinTools).sort()).toEqual([
       'bash',
       'edit',

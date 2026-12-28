@@ -142,7 +142,6 @@ async function startSession(
     sessionId,
     sandboxSession: options.sandboxSession ?? createSandboxSession(),
     sessionWorkDir: `/sandbox/${sessionId}`,
-    skills: [],
     settings: {
       model: 'fake/model',
       auth: { customEnv: { FAKE_API_KEY: 'x' } },
@@ -166,7 +165,6 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     const control = await session.doPromptTurn({
       prompt: 'go',
       tools: [{ name: 'ping' }],
-      skills: [],
       emit: part => {
         parts.push(part);
         if (part.type === 'tool-call') {
@@ -204,7 +202,6 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     const control = await session.doPromptTurn({
       prompt: 'go',
       tools: [{ name: 'hidden' }],
-      skills: [],
       emit: part => {
         parts.push(part);
         if (part.type === 'tool-call' && part.toolName === 'hidden') {
@@ -249,7 +246,6 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     const control = await session.doPromptTurn({
       prompt: 'go',
       tools: [{ name: 'hidden' }, { name: 'visible' }],
-      skills: [],
       emit: part => {
         parts.push(part);
         if (part.type === 'tool-call') {
@@ -290,7 +286,6 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     const control = await session.doPromptTurn({
       prompt: 'go',
       tools: [{ name: 'hidden' }, { name: 'visible' }],
-      skills: [],
       emit: part => {
         parts.push(part);
         // The host finishes `hidden` only after Pi blocked it and started
@@ -345,7 +340,6 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     const control = await session.doPromptTurn({
       prompt: 'go',
       tools: [{ name: 'lookup' }],
-      skills: [],
       emit: part => {
         parts.push(part);
         // The first result arrives after its call ended, before the next step.
@@ -379,7 +373,6 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     const control = await session.doPromptTurn({
       prompt: 'go',
       tools: [{ name: 'hidden' }, { name: 'visible' }],
-      skills: [],
       emit: part => {
         parts.push(part);
         if (part.type !== 'tool-call') return;
@@ -428,7 +421,6 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     const first = await session.doPromptTurn({
       prompt: 'go',
       tools: [],
-      skills: [],
       emit: () => undefined,
     });
     await first.done;
@@ -443,7 +435,6 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     const control = await session.doPromptTurn({
       prompt: 'go',
       tools: [{ name: 'ping' }],
-      skills: [],
       emit: part => {
         parts.push(part);
       },
@@ -469,7 +460,6 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     const control = await session.doPromptTurn({
       prompt: 'go',
       tools: [{ name: 'lookup' }],
-      skills: [],
       emit: part => {
         if (part.type === 'tool-call') {
           // Give Pi time to await the tool before the time budget ends.

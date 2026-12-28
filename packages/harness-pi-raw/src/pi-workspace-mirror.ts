@@ -26,10 +26,9 @@ import { shellQuote } from './pi-utils';
  * no `-L` and does not descend into links at all: there, only regular files
  * and directories are mirrored and links are skipped.
  *
- * `.pi/extensions` is code that Pi imports into the host process when
- * extension discovery is on. The agent can write it, so it never enters the
- * mirror on any sandbox type; trusted extensions come from the host
- * `agentDir`, `extensionFactories` and `additionalExtensionPaths`.
+ * `.pi/extensions` is code that Pi would import into the host process if
+ * extension discovery were on. The agent can write it, so it never enters the
+ * mirror on any sandbox type; extensions come from `extensionFactories` only.
  *
  * The context file names are the candidates of Pi's `loadContextFileFromDir`;
  * every one present is mirrored and Pi applies its own precedence.
@@ -202,24 +201,6 @@ export async function hostWorkspaceHasPiConfig(
   return files.length > 0;
 }
 
-function buildRequiredDirectories(
-  remoteDirectories: string[],
-  remoteFiles: string[],
-): Set<string> {
-  const directories = new Set<string>();
-  for (const directory of remoteDirectories) {
-    directories.add(normalizeRelativePath(directory));
-  }
-  for (const file of remoteFiles) {
-    let current = path.dirname(normalizeRelativePath(file));
-    while (current !== '.' && current !== path.sep && current.length > 0) {
-      directories.add(current);
-      current = path.dirname(current);
-    }
-  }
-  return directories;
-}
-
 /**
  * Reconcile the host mirror with the sandbox's Pi-scoped entries. Calls
  * `onChange` after each host file or directory it creates, rewrites, or
@@ -239,10 +220,14 @@ export async function syncHostWorkspaceFromSandbox(args: {
   );
   const hostEntries = await collectHostScopedEntries(hostWorkDir);
   const hostDirectories = new Set(hostEntries.directories);
-  const requiredDirectories = buildRequiredDirectories(
-    remoteEntries.directories,
-    remoteEntries.files,
-  );
+  const requiredDirectories = new Set(remoteEntries.directories);
+  for (const file of remoteEntries.files) {
+    let current = path.dirname(file);
+    while (current !== '.' && current !== path.sep && current.length > 0) {
+      requiredDirectories.add(current);
+      current = path.dirname(current);
+    }
+  }
 
   // An entry missing from an incomplete listing may still exist.
   if (remoteEntries.isComplete) {
@@ -293,9 +278,7 @@ export async function syncHostWorkspaceFromSandbox(args: {
     try {
       const existing = await readFile(hostPath);
       shouldWrite = !existing.equals(content);
-    } catch {
-      shouldWrite = true;
-    }
+    } catch {}
 
     if (shouldWrite) {
       await mkdir(path.dirname(hostPath), { recursive: true });
@@ -303,15 +286,4 @@ export async function syncHostWorkspaceFromSandbox(args: {
       onChange?.();
     }
   }
-}
-
-export async function writeHostWorkspaceFile(
-  hostWorkDir: string,
-  relativePath: string,
-  content: Buffer,
-): Promise<void> {
-  const normalizedPath = normalizeRelativePath(relativePath);
-  const hostPath = path.join(hostWorkDir, normalizedPath);
-  await mkdir(path.dirname(hostPath), { recursive: true });
-  await writeFile(hostPath, content);
 }

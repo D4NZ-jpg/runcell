@@ -1,11 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
+import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import {
-  SettingsManager,
-  type ModelRuntime,
-} from '@earendil-works/pi-coding-agent';
-import {
-  disableCacheWarming,
   installProviderRequestDefaults,
   installProviderRequestGate,
   PI_PROVIDER_REQUEST_DENIED_MESSAGE,
@@ -878,14 +874,5 @@ describe('installProviderRequestDefaults', () => {
       expect(onResponse).toHaveBeenCalledExactlyOnceWith(throttled);
       expect(log).toEqual(['admit', 'release:failed']);
     });
-  });
-});
-
-describe('disableCacheWarming', () => {
-  it('turns cache warming off', () => {
-    const settings = SettingsManager.inMemory();
-    expect(settings.getCacheWarmingMode()).not.toBe('off');
-    disableCacheWarming(settings);
-    expect(settings.getCacheWarmingMode()).toBe('off');
   });
 });

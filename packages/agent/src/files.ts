@@ -26,10 +26,6 @@ export type NormalizedFile =
   | { kind: 'text'; path: string; text: string }
   | { kind: 'binary'; path: string; bytes: Uint8Array; mediaType?: string };
 
-function isBinaryFileInput(file: FileInput): file is BinaryFileInput {
-  return 'bytes' in file;
-}
-
 /**
  * Validate a list of file inputs, normalizing paths and rejecting duplicates.
  *
@@ -47,7 +43,7 @@ export function normalizeFiles(files: readonly FileInput[]): NormalizedFile[] {
     }
     seen.add(path);
 
-    if (isBinaryFileInput(file)) {
+    if ('bytes' in file) {
       if (!(file.bytes instanceof Uint8Array)) {
         throw new InvalidOptionError(
           `Binary file "${path}" must provide bytes as a Uint8Array.`,

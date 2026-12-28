@@ -172,7 +172,7 @@ class MockHarnessAgent {
     this.streamCalls.push({ prompt: input.prompt });
     const script = state.scripts.shift();
     const parts = script ? script(this) : [];
-    return Promise.resolve({ stream: toAsyncIterable(parts) });
+    return Promise.resolve({ stream: ReadableStream.from(parts) });
   }
 
   submit(value: unknown): void {
@@ -180,27 +180,35 @@ class MockHarnessAgent {
   }
 }
 
-function installMocks(): void {
-  vi.doMock('@ai-sdk/harness/agent', () => ({
-    HarnessAgent: MockHarnessAgent,
-  }));
-  vi.doMock('@local/harness-pi-raw', () => ({
-    HARNESS_ID: 'pi',
-    PI_SILENT_TURN_ABORT_REASON: Symbol.for('runcell.pi.silent-turn-abort'),
-    createPi: (settings: unknown) => ({ settings }),
-    getPiSessionUsageTotals: () => undefined,
-    getUnfinishedPiTurn: () => undefined,
-    loadPiCodingAgent: () => import('@earendil-works/pi-coding-agent'),
-  }));
-  vi.doMock('@earendil-works/pi-coding-agent', () => ({
-    getAgentDir: () => '/agent-dir',
-  }));
-  // '@ai-sdk/sandbox-just-bash' is intentionally left real.
-}
+vi.doMock('@ai-sdk/harness/agent', () => ({
+  HarnessAgent: MockHarnessAgent,
+}));
+vi.doMock('@local/harness-pi-raw', () => ({
+  HARNESS_ID: 'pi',
+  PI_SILENT_TURN_ABORT_REASON: Symbol.for('runcell.pi.silent-turn-abort'),
+  createPi: (settings: unknown) => ({ settings }),
+  getPiSessionUsageTotals: () => undefined,
+  getUnfinishedPiTurn: () => undefined,
+  loadPiCodingAgent: () => import('@earendil-works/pi-coding-agent'),
+}));
+vi.doMock('@earendil-works/pi-coding-agent', () => ({
+  getAgentDir: () => '/agent-dir',
+}));
+// '@ai-sdk/sandbox-just-bash' is intentionally left real.
+
+const {
+  captureJournal,
+  defaultRuntime,
+  JOURNAL_MAX_MEMBERS,
+  JOURNAL_REGZIP_GROWTH,
+  readPiContinuation,
+} = await import('./runtime.js');
+const { createThread, getThreadInternals, threadFromJSON } =
+  await import('./thread.js');
+const { createVirtualSandbox, getSandboxInternals } =
+  await import('./sandbox-handle.js');
 
 beforeEach(() => {
-  vi.resetModules();
-  vi.clearAllMocks();
   state = { instances: [], scripts: [] };
 });
 
@@ -262,10 +270,6 @@ function extendsGz(
 
 describe('thread continuation lifecycle', () => {
   it('captures a compressed journal on success and detaches (not destroys)', async () => {
-    installMocks();
-    const { defaultRuntime, readPiContinuation } = await import('./runtime.js');
-    const { createThread, getThreadInternals } = await import('./thread.js');
-
     const thread: Thread = createThread({ id: 'chat' });
     state.scripts = [okScript('one')];
 
@@ -286,10 +290,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('resumes from the thread journal in a fresh sandbox on the next run', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
-    const { createThread, getThreadInternals } = await import('./thread.js');
-
     const thread = createThread({ id: 'chat' });
     let journalAtSecondTurn: Uint8Array | undefined;
     state.scripts = [
@@ -323,10 +323,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('appends a gzip member per turn instead of re-gzipping the whole journal', async () => {
-    installMocks();
-    const { defaultRuntime, readPiContinuation } = await import('./runtime.js');
-    const { createThread, getThreadInternals } = await import('./thread.js');
-
     const thread = createThread({ id: 'chat' });
     state.scripts = [okScript('one'), okScript('two'), okScript('three')];
 
@@ -353,11 +349,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('re-engages incremental capture after a toJSON/threadFromJSON round trip', async () => {
-    installMocks();
-    const { defaultRuntime, readPiContinuation } = await import('./runtime.js');
-    const { createThread, threadFromJSON, getThreadInternals } =
-      await import('./thread.js');
-
     const original = createThread({ id: 'chat' });
     state.scripts = [okScript('one'), okScript('two')];
     await defaultRuntime.run(makeInput('first', { thread: original }));
@@ -386,10 +377,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('resumes an old-format continuation without cache fields and goes incremental on the turn after', async () => {
-    installMocks();
-    const { defaultRuntime, readPiContinuation } = await import('./runtime.js');
-    const { threadFromJSON, getThreadInternals } = await import('./thread.js');
-
     const thread = threadFromJSON({
       version: 1,
       id: 'chat',
@@ -431,10 +418,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('replays messages and captures a fresh journal when the saved one is corrupt', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
-    const { createThread, threadFromJSON } = await import('./thread.js');
-
     const thread = createThread({ id: 'chat' });
     state.scripts = [okScript('one'), okScript('two')];
     await defaultRuntime.run(makeInput('first', { thread }));
@@ -483,10 +466,6 @@ describe('thread continuation lifecycle', () => {
   ])(
     'replays messages when the saved journal is $damage',
     async ({ damageStream }) => {
-      installMocks();
-      const { defaultRuntime } = await import('./runtime.js');
-      const { createThread, threadFromJSON } = await import('./thread.js');
-
       const thread = createThread({ id: 'chat' });
       state.scripts = [okScript('one'), okScript('two'), okScript('three')];
       await defaultRuntime.run(makeInput('first', { thread }));
@@ -526,10 +505,6 @@ describe('thread continuation lifecycle', () => {
   );
 
   it('appends the interrupted turn to the capture and keeps extending it', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
-    const { createThread } = await import('./thread.js');
-
     const thread = createThread({ id: 'chat' });
     const controller = new AbortController();
     state.scripts = [
@@ -563,10 +538,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('still fails the run when the journal cannot be written to the sandbox', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
-    const { createThread } = await import('./thread.js');
-
     const thread = createThread({ id: 'chat' });
     state.scripts = [okScript('one'), okScript('two')];
     await defaultRuntime.run(makeInput('first', { thread }));
@@ -584,12 +555,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('keeps a caller-owned sandbox pinned to one workspace across thread resumes', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
-    const { createThread } = await import('./thread.js');
-    const { createVirtualSandbox, getSandboxInternals } =
-      await import('./sandbox-handle.js');
-
     const thread = createThread({ id: 'chat' });
     const sandbox = await createVirtualSandbox();
     const token = getSandboxInternals(sandbox)?.sessionToken;
@@ -611,10 +576,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('clears the continuation and disposes an owned sandbox when journal capture fails', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
-    const { createThread, getThreadInternals } = await import('./thread.js');
-
     const thread = createThread({ id: 'chat' });
     const owned = fakeOwnedSandbox();
     state.scripts = [
@@ -641,10 +602,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('destroys the session and disposes an owned sandbox when detach fails', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
-    const { createThread, getThreadInternals } = await import('./thread.js');
-
     const thread = createThread({ id: 'chat' });
     const owned = fakeOwnedSandbox();
     state.scripts = [
@@ -668,10 +625,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('leaves the thread unchanged when the result data cannot be recorded', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
-    const { createThread } = await import('./thread.js');
-
     const thread = createThread({ id: 'chat' });
     const uncloneable = z.object({ ok: z.boolean() }).transform(value => ({
       ...value,
@@ -704,10 +657,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('keeps the interrupted conversation when the caller aborts', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
-    const { createThread, getThreadInternals } = await import('./thread.js');
-
     const thread = createThread({ id: 'chat' });
     const controller = new AbortController();
     const stop = new Error('caller stop');
@@ -747,10 +696,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('destroys the session and keeps the previous continuation when the capture of an interrupted turn fails', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
-    const { createThread } = await import('./thread.js');
-
     const thread = createThread({ id: 'chat' });
     const controller = new AbortController();
     state.scripts = [
@@ -786,10 +731,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('destroys a turn that is still running when the caller aborts instead of freezing it', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
-    const { createThread } = await import('./thread.js');
-
     const thread = createThread({ id: 'chat' });
     const controller = new AbortController();
     state.scripts = [
@@ -821,12 +762,8 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('stops waiting for the journal of an interrupted turn when the sandbox does not answer', async () => {
-    installMocks();
     vi.useFakeTimers();
     try {
-      const { defaultRuntime } = await import('./runtime.js');
-      const { createThread } = await import('./thread.js');
-
       const thread = createThread({ id: 'chat' });
       const controller = new AbortController();
       const stop = new Error('caller stop');
@@ -855,12 +792,8 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('destroys the session of an interrupted turn whose detach does not finish', async () => {
-    installMocks();
     vi.useFakeTimers();
     try {
-      const { defaultRuntime } = await import('./runtime.js');
-      const { createThread } = await import('./thread.js');
-
       const thread = createThread({ id: 'chat' });
       const controller = new AbortController();
       const stop = new Error('caller stop');
@@ -892,8 +825,6 @@ describe('thread continuation lifecycle', () => {
   });
 
   it('destroys the session and stores nothing without a thread', async () => {
-    installMocks();
-    const { defaultRuntime } = await import('./runtime.js');
     state.scripts = [okScript('one')];
 
     await defaultRuntime.run(makeInput('first', {}));
@@ -904,18 +835,14 @@ describe('thread continuation lifecycle', () => {
 });
 
 describe('readPiContinuation', () => {
-  it('parses a valid Pi continuation', async () => {
-    installMocks();
-    const { readPiContinuation } = await import('./runtime.js');
+  it('parses a valid Pi continuation', () => {
     const resume = { type: 'resume-session', data: { sessionFileName: 'x' } };
     expect(
       readPiContinuation({ engine: 'pi', resume, journalGz: 'AAAA' }),
     ).toEqual({ engine: 'pi', resume, journalGz: 'AAAA' });
   });
 
-  it('carries the incremental-capture cache only when every field is valid', async () => {
-    installMocks();
-    const { readPiContinuation } = await import('./runtime.js');
+  it('carries the incremental-capture cache only when every field is valid', () => {
     const resume = { type: 'resume-session', data: { sessionFileName: 'x' } };
     const cache = {
       journalBytes: 12,
@@ -948,9 +875,7 @@ describe('readPiContinuation', () => {
     }
   });
 
-  it('rejects a resume state that froze an unfinished turn', async () => {
-    installMocks();
-    const { readPiContinuation } = await import('./runtime.js');
+  it('rejects a resume state that froze an unfinished turn', () => {
     const resume = {
       type: 'resume-session',
       data: { sessionFileName: 'x' },
@@ -961,9 +886,7 @@ describe('readPiContinuation', () => {
     ).toBeUndefined();
   });
 
-  it('rejects absent or malformed continuations', async () => {
-    installMocks();
-    const { readPiContinuation } = await import('./runtime.js');
+  it('rejects absent or malformed continuations', () => {
     expect(readPiContinuation(undefined)).toBeUndefined();
     expect(
       readPiContinuation({ engine: 'other', resume: {}, journalGz: 'x' }),
@@ -985,9 +908,7 @@ describe('captureJournal', () => {
     );
   const base64Length = (gz: string) => Buffer.from(gz, 'base64').length;
 
-  it('gzips only the appended tail and the stream gunzips to the full journal', async () => {
-    installMocks();
-    const { captureJournal } = await import('./runtime.js');
+  it('gzips only the appended tail and the stream gunzips to the full journal', () => {
     const start = journal(16);
     const one = captureJournal(start, undefined);
     const oneTwo = concatBytes(start, turn(2));
@@ -1011,16 +932,12 @@ describe('captureJournal', () => {
     ).toEqual(gzipSync(turn(3)));
   });
 
-  it('keeps the previous capture verbatim when the journal did not grow', async () => {
-    installMocks();
-    const { captureJournal } = await import('./runtime.js');
+  it('keeps the previous capture verbatim when the journal did not grow', () => {
     const one = captureJournal(journal(4), undefined);
     expect(captureJournal(journal(4), one)).toEqual(one);
   });
 
-  it('falls back to a full gzip when the journal was rewritten or truncated', async () => {
-    installMocks();
-    const { captureJournal } = await import('./runtime.js');
+  it('falls back to a full gzip when the journal was rewritten or truncated', () => {
     const start = journal(16);
     const two = captureJournal(concatBytes(start, turn(2)), undefined);
 
@@ -1040,9 +957,7 @@ describe('captureJournal', () => {
     );
   });
 
-  it('detects same-length rewrites of the header line and of the tail', async () => {
-    installMocks();
-    const { captureJournal } = await import('./runtime.js');
+  it('detects same-length rewrites of the header line and of the tail', () => {
     const start = journal(16);
     const one = captureJournal(start, undefined);
 
@@ -1073,9 +988,7 @@ describe('captureJournal', () => {
     );
   });
 
-  it('does a full gzip for a continuation without cache fields', async () => {
-    installMocks();
-    const { captureJournal } = await import('./runtime.js');
+  it('does a full gzip for a continuation without cache fields', () => {
     const start = journal(16);
     const bytes = concatBytes(start, turn(2));
     const captured = captureJournal(bytes, {
@@ -1086,10 +999,7 @@ describe('captureJournal', () => {
     expect(captured.journalMembers).toBe(1);
   });
 
-  it('re-gzips the whole journal once the stream outgrows the last full gzip', async () => {
-    installMocks();
-    const { captureJournal, JOURNAL_REGZIP_GROWTH } =
-      await import('./runtime.js');
+  it('re-gzips the whole journal once the stream outgrows the last full gzip', () => {
     const start = journal(4);
     const one = captureJournal(start, undefined);
     // A turn as large as the whole journal so far cannot stay a member.
@@ -1104,10 +1014,7 @@ describe('captureJournal', () => {
     expect(grown.journalFullGzBytes).toBeGreaterThan(one.journalFullGzBytes);
   });
 
-  it('re-gzips the whole journal once the stream holds the maximum members', async () => {
-    installMocks();
-    const { captureJournal, JOURNAL_MAX_MEMBERS } =
-      await import('./runtime.js');
+  it('re-gzips the whole journal once the stream holds the maximum members', () => {
     // A big journal with tiny appends: the growth limit never triggers.
     let bytes: Uint8Array = journal(256);
     let captured = captureJournal(bytes, undefined);
@@ -1125,10 +1032,7 @@ describe('captureJournal', () => {
     expect(gunzipBase64(captured.journalGz)).toEqual(Buffer.from(bytes));
   });
 
-  it('fuzz: decodes to the journal across random append/rewrite/truncate sequences', async () => {
-    installMocks();
-    const { captureJournal, JOURNAL_MAX_MEMBERS, JOURNAL_REGZIP_GROWTH } =
-      await import('./runtime.js');
+  it('fuzz: decodes to the journal across random append/rewrite/truncate sequences', () => {
     for (const seed of [11, 22, 33, 44]) {
       const random = seededRandom(seed);
       let text = journalLines(random, 1, '{"type":"session","version":1}\n');
@@ -1211,25 +1115,4 @@ function fakeOwnedSandbox(): {
     } as unknown as SandboxProvider,
   };
   return { option, destroyCount: () => destroyed };
-}
-
-function toAsyncIterable(
-  parts: readonly StreamPart[],
-): AsyncIterable<StreamPart> {
-  return {
-    [Symbol.asyncIterator]() {
-      let index = 0;
-      return {
-        next(): Promise<IteratorResult<StreamPart>> {
-          const value = parts[index];
-          index += 1;
-          return Promise.resolve(
-            value === undefined
-              ? { done: true, value: undefined }
-              : { done: false, value },
-          );
-        },
-      };
-    },
-  };
 }
