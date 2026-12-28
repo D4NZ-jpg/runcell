@@ -3,17 +3,21 @@
  * extension registers a scripted in-process provider, so usage accounting
  * and stream normalization follow the same path production uses.
  */
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createAgent } from './create-agent.js';
 import { TurnError } from './errors.js';
-import { createSandbox } from './sandbox-handle.js';
+import { createSandbox, type Sandbox } from './sandbox-handle.js';
 import {
   createVirtualSandboxProvider,
+  type SandboxOption,
   type SandboxProvider,
 } from './sandbox.js';
 import { createThread } from './thread.js';
@@ -430,9 +434,9 @@ describe('runtime through the real harness agent', { timeout: 30_000 }, () => {
           })),
         })
         .catch((e: unknown) => e);
-      // Resuming a session fails with the abort reason itself, unreported.
-      expect(failure).toBe(stop);
-      expect(reported).toEqual([]);
+      expect(failure).toBeInstanceOf(TurnError);
+      expect((failure as TurnError).cause).toBe(stop);
+      expect(reported).toEqual([failure]);
       expect(seeded).toHaveLength(2);
       expect(thread.toJSON()).toEqual(before);
 
@@ -442,7 +446,186 @@ describe('runtime through the real harness agent', { timeout: 30_000 }, () => {
       expect(requests).toEqual([['first'], ['first', 'third']]);
     },
   );
+
+  describe('on a resumed thread', () => {
+    /** A thread with one completed turn, and a second run that must fail. */
+    async function failSecondRun(
+      sandbox: SandboxOption | Sandbox,
+      options: { signal?: AbortSignal; timeoutMs?: number },
+      beforeSecondRun: () => void = () => undefined,
+    ) {
+      const requests: string[][] = [];
+      const reported: unknown[] = [];
+      const agent = createAgent({
+        model: 'fake/model',
+        pi: {
+          extensions: [
+            fakeProvider(index => ({ text: `reply-${index}` }), requests),
+          ],
+        },
+      });
+      const thread = createThread();
+      await agent.run({ prompt: 'first', thread, sandbox });
+      const before = thread.toJSON();
+      beforeSecondRun();
+      const failure: unknown = await agent
+        .run({
+          prompt: 'second',
+          thread,
+          sandbox,
+          ...options,
+          // Enough writes that a budget of 1 ms ends before the last one.
+          files: Array.from({ length: 200 }, (_, index) => ({
+            path: `file-${index}.txt`,
+            text: 'x',
+          })),
+          events: { onError: error => reported.push(error) },
+        })
+        .catch((error: unknown) => error);
+      expect(requests).toEqual([['first']]);
+      expect(thread.toJSON()).toEqual(before);
+      return { agent, thread, requests, failure, reported };
+    }
+
+    /** Run `body` with a sandbox of each kind that a run can start in. */
+    async function withSandbox(
+      kind: 'host' | 'virtual' | 'custom',
+      body: (sandbox: SandboxOption | Sandbox) => Promise<void>,
+    ) {
+      if (kind === 'custom') {
+        await body({ type: 'custom', provider: signalIgnoringProvider() });
+        return;
+      }
+      if (kind === 'virtual') {
+        // The caller's own: runcell cannot create one for an aborted run.
+        const sandbox = await createSandbox('virtual');
+        try {
+          await body(sandbox);
+        } finally {
+          await sandbox.destroy();
+        }
+        return;
+      }
+      const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-host-'));
+      try {
+        await body({ type: 'host', rootDir, isolation: 'external' });
+      } finally {
+        await rm(rootDir, { recursive: true, force: true });
+      }
+    }
+
+    it.each(['host', 'virtual', 'custom'] as const)(
+      'reports an already aborted signal as one TurnError in a %s sandbox',
+      async kind => {
+        await withSandbox(kind, async sandbox => {
+          const stop = new Error('caller stop');
+          const { agent, thread, requests, failure, reported } =
+            await failSecondRun(sandbox, { signal: AbortSignal.abort(stop) });
+
+          expect(failure).toBeInstanceOf(TurnError);
+          expect((failure as TurnError).cause).toBe(stop);
+          expect(reported).toEqual([failure]);
+
+          await agent.run({ prompt: 'third', thread, sandbox });
+          expect(requests[1]).toEqual(['first', 'third']);
+        });
+      },
+    );
+
+    it.each(['host', 'virtual', 'custom'] as const)(
+      'reports a timeout during the setup as one TurnError in a %s sandbox',
+      async kind => {
+        await withSandbox(kind, async sandbox => {
+          const { failure, reported } = await failSecondRun(sandbox, {
+            timeoutMs: 1,
+          });
+
+          expect(failure).toBeInstanceOf(TurnError);
+          expect((failure as TurnError).cause).toMatchObject({
+            name: 'TimeoutError',
+          });
+          expect(reported).toEqual([failure]);
+        });
+      },
+    );
+
+    it('reports an abort while Pi reads the journal back as one TurnError', async () => {
+      const controller = new AbortController();
+      const stop = new Error('caller stop');
+      let armed = false;
+      const provider = interceptingSandboxProvider(file => {
+        if (armed && file.includes('/.pi-sessions/')) controller.abort(stop);
+      });
+      const { failure, reported } = await failSecondRun(
+        { type: 'custom', provider },
+        { signal: controller.signal },
+        () => {
+          armed = true;
+        },
+      );
+
+      expect(failure).toBeInstanceOf(TurnError);
+      expect((failure as TurnError).cause).toBe(stop);
+      expect(reported).toEqual([failure]);
+    });
+
+    it.each(['seeding a file', 'reading the journal back'])(
+      'rejects with the error itself when %s fails without an abort',
+      async step => {
+        const broken = new Error('disk full');
+        let armed = false;
+        const failAt = (fails: boolean) => {
+          if (armed && fails) throw broken;
+        };
+        const provider = interceptingSandboxProvider(
+          file => {
+            failAt(
+              step !== 'seeding a file' && file.includes('/.pi-sessions/'),
+            );
+          },
+          () => {
+            failAt(step === 'seeding a file');
+          },
+        );
+        const { failure, reported } = await failSecondRun(
+          { type: 'custom', provider },
+          { signal: new AbortController().signal },
+          () => {
+            armed = true;
+          },
+        );
+
+        expect(failure).toBe(broken);
+        expect(reported).toEqual([]);
+      },
+    );
+  });
 });
+
+/** A virtual sandbox that never sees the abort signal of a run. */
+function signalIgnoringProvider(): SandboxProvider {
+  const inner = createVirtualSandboxProvider();
+  const withoutSignal = <T extends object>(session: T): T =>
+    new Proxy(session, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (typeof value !== 'function') return value;
+        const method = (value as (...args: unknown[]) => unknown).bind(target);
+        if (prop === 'restricted') {
+          return () => withoutSignal(method() as object);
+        }
+        return (input?: object) =>
+          method(input && { ...input, abortSignal: undefined });
+      },
+    });
+  return {
+    ...inner,
+    createSession: async options =>
+      withoutSignal(
+        await inner.createSession({ ...options, abortSignal: undefined }),
+      ),
+  };
+}
 
 /**
  * A virtual sandbox whose sessions let `onRead` observe every binary file

@@ -878,11 +878,15 @@ async function runAttemptInWorkDir({
   } catch (error) {
     await concurrency?.dispose();
     await disposeOwnedSandbox();
-    // Resuming a session fails with the abort reason itself. A new session
-    // fails as for an abort during the turn.
-    if (!setup.aborted || resumeFrom) throw error;
+    // An abort fails the run as during the turn. Pi reads the journal of a
+    // resumed thread after `onSession`; an abort there throws the reason itself.
+    const abortReason: unknown = runOptions.signal?.reason;
+    const aborted =
+      setup.aborted ||
+      (runOptions.signal?.aborted === true && error === abortReason);
+    if (!aborted) throw error;
     const failure = toRunFailure(
-      runOptions.signal?.reason as unknown,
+      abortReason,
       withPriorUsage(runAttempt?.priorUsage, usage),
       undefined,
     );
