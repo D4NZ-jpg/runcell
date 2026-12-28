@@ -64,12 +64,12 @@ export interface PostgresCredentialStoreOptions {
 
   /**
    * When set, blobs are encrypted at rest with AES-256-GCM using a key
-   * derived from this secret (scrypt, random salt per write). Existing
-   * plaintext rows stay readable and are encrypted on their next write.
-   * Reading an encrypted row without the secret — or with the wrong one —
-   * throws {@link CredentialDecryptError}. Losing the secret means losing the
-   * stored credentials: log in again and save the new login with
-   * {@link PostgresCredentialStore.replace}.
+   * derived from this secret (scrypt, random salt per store instance, random
+   * IV per write). Existing plaintext rows stay readable and are encrypted on
+   * their next write. Reading an encrypted row without the secret — or with
+   * the wrong one — throws {@link CredentialDecryptError}. Losing the secret
+   * means losing the stored credentials: log in again and save the new login
+   * with {@link PostgresCredentialStore.replace}.
    */
   encryptionKey?: string;
 
@@ -470,6 +470,12 @@ interface Snapshot {
 /** Distinct salts whose derived key stays cached per store. */
 const DERIVED_KEY_CACHE_SIZE = 1024;
 
+/**
+ * Writes that share one salt, and so one AES-GCM key. Random 96-bit IVs are
+ * safe for up to 2^32 writes per key (NIST SP 800-38D, section 8.3).
+ */
+const WRITES_PER_SALT = 10_000;
+
 /** Marker property of an encrypted blob envelope. */
 const ENCRYPTED_MARKER = '__runcell_encrypted';
 
@@ -501,14 +507,20 @@ function createBlobCipher(secret: string): BlobCipher {
     throw new Error('encryptionKey must be a non-empty string.');
   }
   // scrypt is deliberately slow; cache derivations per salt so reads of a
-  // row pay the cost once per process, not once per credential access.
-  // Every write uses a fresh salt, so the cache drops its least recently
-  // used entry once it is full.
+  // row pay the cost once per process, not once per credential access. The
+  // cache drops its least recently used entry once it is full.
   const derivedKeys = new Map<string, Promise<Buffer>>();
   const keyFor = (saltBase64: string): Promise<Buffer> => {
     let derived = derivedKeys.get(saltBase64);
     if (derived === undefined) {
-      derived = scrypt(secret, Buffer.from(saltBase64, 'base64'), 32);
+      const derivation = scrypt(secret, Buffer.from(saltBase64, 'base64'), 32);
+      derivation.catch(() => {
+        // Later writes use the same salt, so they must be able to retry.
+        if (derivedKeys.get(saltBase64) === derivation) {
+          derivedKeys.delete(saltBase64);
+        }
+      });
+      derived = derivation;
       if (derivedKeys.size >= DERIVED_KEY_CACHE_SIZE) {
         const [oldest] = derivedKeys.keys();
         derivedKeys.delete(oldest);
@@ -520,9 +532,22 @@ function createBlobCipher(secret: string): BlobCipher {
     return derived;
   };
 
+  let writeSalt = '';
+  let writesLeft = 0;
+  const nextWriteSalt = (): string => {
+    if (writesLeft === 0) {
+      writeSalt = randomBytes(16).toString('base64');
+      writesLeft = WRITES_PER_SALT;
+    }
+    writesLeft -= 1;
+    return writeSalt;
+  };
+
   return {
     async encrypt(blob) {
-      const salt = randomBytes(16).toString('base64');
+      const salt = nextWriteSalt();
+      // Never reuse an IV: writes share a key, and GCM breaks when a key
+      // sees the same IV twice.
       const iv = randomBytes(12);
       const key = await keyFor(salt);
       const cipher = createCipheriv('aes-256-gcm', key, iv);

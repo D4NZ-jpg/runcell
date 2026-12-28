@@ -111,8 +111,10 @@ const store = createPostgresCredentialStore({
 ```
 
 Blobs are encrypted with AES-256-GCM using a key derived from the secret via
-scrypt, with a random salt and IV per write. The `jsonb` column then holds an
-opaque envelope instead of token material. Pre-encryption plaintext rows stay
+scrypt, with a random IV per write. Each store instance picks a random salt and
+replaces it every 10,000 writes, so it derives a key once instead of on every
+write. The `jsonb` column then holds an opaque envelope instead of token
+material. Pre-encryption plaintext rows stay
 readable and are encrypted on their next write, so the option can be
 introduced on an existing table.
 
