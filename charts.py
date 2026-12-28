@@ -251,7 +251,54 @@ def image(t):
     return c
 
 
+def duration_label(ms):
+    for size, unit in ((24 * 3_600_000, 'day'), (3_600_000, 'hour'), (1000, 'second')):
+        if round(ms / size, 1) >= 1:
+            count = round(ms / size)
+            return f'{count} {unit}' + ('' if count == 1 else 's')
+    raise ValueError(ms)
+
+
+def wait(t):
+    c = Chart(t, 'wait', 330)
+    old, new = measured(OLD), measured(NEW)
+    full = RIGHT - LABEL - 84
+    longest = max(result['outForMs'] for result in (old['shortQuotaUsedUp'], old['slowDown']))
+    for y, label, key in ((114, 'label_quota', 'shortQuotaUsedUp'), (226, 'label_slow', 'slowDown')):
+        c.text(PAD, y, c.copy[label], BODY, weight=600)
+        for i, (name, result) in enumerate((('0.1.0', old[key]), ('0.2.0', new[key]))):
+            middle, is_new = y + 28 + i * 32, i == 1
+            w = max(full * result['outForMs'] / longest, 3)
+            c.version(middle, name, is_new)
+            if is_new:
+                c.rect(LABEL, middle - 11, w, 22, t['ink'], min(3, w / 2))
+            else:
+                c.out.append(f'<rect x="{LABEL + 1}" y="{middle - 10}" width="{w - 2:.1f}" height="20" rx="3" fill="{t["bad"]}" fill-opacity=".12" stroke="{t["bad"]}" stroke-width="2"/>')
+            if not is_new:
+                c.text(LABEL + 14, middle + 4.5, c.copy[label.replace('label', 'note')], SMALL, t['bad'], 500)
+            c.text(LABEL + w + 12, middle + 5.5, duration_label(result['outForMs']), VALUE, None if is_new else t['bad'], 650)
+    return c
+
+
+def picks(t):
+    c = Chart(t, 'picks', 314)
+    old, new = measured(OLD), measured(NEW)
+    for y, label, good in (
+        (114, 'label_busy', lambda data: [name == 'free' for name in data['busyAccount']]),
+        (222, 'label_child', lambda data: data['childRuns']),
+    ):
+        c.text(PAD, y, c.copy[label], BODY, weight=600)
+        for i, (name, data) in enumerate((('0.1.0', old), ('0.2.0', new))):
+            c.dots(y + 27 + i * 28, name, i == 1, len(good(data)), sum(good(data)))
+    c.key(*KEY_AT[VERSION])
+    return c
+
+
+# Distances of the two words of the dot key from the right margin.
+KEY_AT = {'accounts-0.2.0': (326, 255)}
+
 CHARTS = {
+    'accounts-0.2.0': (wait, picks),
     '1.16.1': (runs, usage, cancel, limit, startup),
     '1.17.0': (responses, image, tool),
 }

@@ -1,0 +1,49 @@
+{
+  "wait": {
+    "title": "Codex accounts get runs again sooner",
+    "subtitle": "Each bar shows how long the account gets no runs.",
+    "label_quota": "A quota ran out. Codex gives no reset time. The 5-hour quota resets in 1 hour",
+    "label_slow": "Codex asks to slow down (HTTP 429) but gives no retry time",
+    "note_quota": "Waited for the weekly quota to reset",
+    "note_slow": "Treated “slow down” as if a quota had run out",
+    "alt": "In our test, the 5-hour quota was 97% used and due to reset in 1 hour, and the weekly quota was 40% used and due to reset in 4 days. When Codex gave no retry time, 0.1.0 paused the account for 4 days in both cases; 0.2.0 waited 1 hour when a quota ran out and 30 seconds when Codex asked to slow down (HTTP 429)."
+  },
+  "picks": {
+    "title": "Runs can use a free account or inherit one",
+    "subtitle": "Each dot is one run.",
+    "label_busy": "A run should use the free account",
+    "label_child": "A subagent should use its parent’s account",
+    "count_word": "did",
+    "key_good": "Did",
+    "key_bad": "Didn’t",
+    "alt": "With a limit of 1 request at a time per account, 15 of 20 runs got the free account in 0.1.0 and 20 of 20 in 0.2.0. With 4 accounts, 1 of 20 subagents got its parent’s account by chance in 0.1.0 and 20 of 20 did in 0.2.0 with inheritance turned on."
+  },
+  "panel": {
+    "alt": "The React panel shows six sample accounts. Four have separate meters for the 5-hour and weekly quotas, and one is blocked by its 5-hour quota."
+  },
+  "release": {
+    "intro": "`@runcell/accounts` 0.2.0 changes how the pool picks an account for a run and how long it waits after a Codex error. You can also import an existing login and have subagents use their parent’s account.",
+    "wait_heading": "When an account gets runs again",
+    "wait": "Both versions use the retry time Codex gives. In our test, Codex gave none. When a quota ran out, 0.1.0 waited 4 days for the weekly reset. Version 0.2.0 waited 1 hour for the 5-hour quota to reset. When Codex asked us to slow down (HTTP 429), the wait went from 4 days to 30 seconds.",
+    "picks_heading": "Which account a run gets",
+    "picks": "With `limits: { maxConcurrent: 1 }`, each account takes one request at a time. In our test, all 20 runs got the free account even though the busy one had more quota left. In 0.1.0, 5 would have waited. Set `subagents: { account: 'inherit' }` so a run started by a tool uses its parent’s account.",
+    "panel_heading": "Quota meters in the React panel",
+    "panel": "The React panel shows a meter for each quota and tells you which one blocks the account. Here’s what the 5-hour and weekly quotas look like with sample data.",
+    "import_heading": "Importing an existing login",
+    "import": "`accounts.importAccount()` adds an account without a new device login. You can keep your own ID in `externalId` and add the account disabled. If you run the import again, it finds the account and keeps the stored login unless you set `replaceLogin`.",
+    "example": "Here’s how to import a login with your own account ID.",
+    "other_heading": "Other changes",
+    "other": [
+      "`failover` sets how many accounts a run may try, which failures let it move to another account and whether streaming runs, continued threads and subagents may move. Without it, the pool behaves as in 0.1.0.",
+      "The run result, run errors and the `onCredentialSelected` event tell you which account the run used."
+    ],
+    "upgrade_heading": "Before you update",
+    "upgrade": [
+      "`@runcell/accounts` 0.2.0 needs `runcell` 1.17.0.",
+      "The pool adds new columns to the accounts table on first use. If you set `ensureSchema: false`, run the new output of `accountsSql()` before you deploy. Processes on 0.1.0 can keep running while you update the table.",
+      "Before you import a login, stop the other system from using it. A Codex refresh token works only once."
+    ],
+    "changes_heading": "All changes",
+    "footnote": "We ran a script on a Mac with `@runcell/accounts` 0.1.0 from npm, a local build of 0.2.0, a local PostgreSQL 17 database and a stand-in for Codex. We didn’t use any real accounts."
+  }
+}
