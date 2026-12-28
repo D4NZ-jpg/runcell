@@ -4,6 +4,36 @@ All notable changes to `runcell` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.18.0 - 2026-12-28
+
+### Changed
+
+- The built-in `read` and `bash` tools return at most 2000 lines or 50 KB per
+  call, and `grep` cuts each match line at 500 characters. A notice tells the
+  model what was cut. `read` has new `offset` and `limit` parameters for the
+  rest. `onToolResult` and UI message streams receive the same cut text. The
+  results of your own tools are never cut.
+- Runs on the built-in virtual sandbox without a `sessionId` reuse the name of
+  their working directory, and a thread keeps its name on every turn. The path
+  is part of the prompt, so repeated runs now start with the same text, which
+  provider prompt caches need. Live runs in one process never share a name.
+- `just-bash` is now a direct dependency. It was installed before through
+  `@ai-sdk/sandbox-just-bash`.
+
+### Performance
+
+- Importing `runcell` no longer loads the Pi engine. The first run loads it.
+- PDF pages render in a worker thread, so one PDF no longer stops the other
+  runs in the process. Cancelling the run cancels the rendering.
+- Listing directories in the virtual sandbox no longer looks through every
+  file, which makes `find` and similar commands faster in large workspaces.
+- Seeding files creates the directories in batches instead of one command per
+  file. On a remote sandbox this saves requests.
+- A thread compresses only what a turn added, not the whole conversation.
+  Older versions can read the stored threads.
+- The first turn no longer copies the workspace and loads its resources a
+  second time, and runs without Pi configuration share one resource loader.
+
 ## 1.17.0 - 2026-12-27
 
 ### Added

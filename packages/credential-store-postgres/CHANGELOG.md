@@ -4,6 +4,14 @@ All notable changes to `@runcell/postgres-credentials` are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.3.2 - 2026-12-28
+
+### Performance
+
+- A store derives its encryption key once and uses it for up to 10,000 writes,
+  instead of deriving a new key for each write. Each write still gets its own
+  random IV. The stored format does not change, and older versions can read it.
+
 ## 0.3.1 - 2026-12-27
 
 ### Fixed

@@ -4,6 +4,21 @@ This file records all notable changes to `@runcell/accounts`. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.3.1 - 2026-12-28
+
+### Performance
+
+- Picking an account reads the running requests of all accounts with one query,
+  instead of one transaction for each account.
+- The tables for `limits` are created once per process, together with the
+  accounts tables, instead of once for each account.
+- `check()` reports each pool once, after all of its accounts.
+
+### Fixed
+
+- `limits` work for a database user that does not own the tables, when the
+  owner created them with `accountsSql()`.
+
 ## 0.3.0 - 2026-12-27
 
 **Upgrade the database.** The accounts table gets new columns again. With
