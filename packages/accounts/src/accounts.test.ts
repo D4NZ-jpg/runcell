@@ -737,7 +737,7 @@ describe('check', () => {
     const { accounts, actor, add, fake } = setup();
     const { id } = await add('a');
     await accounts.disable(id, { actor, reason: 'maintenance' });
-    fake.revoke('a');
+    fake.provider.readQuota = () => Promise.reject(new Error('503'));
 
     const { pool, failures } = await accounts.check();
     expect(pool).toMatchObject({ usable: 0, total: 0 });
