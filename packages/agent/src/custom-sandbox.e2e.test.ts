@@ -72,6 +72,28 @@ function overrideWrites<T extends object>(
   });
 }
 
+/** Drop `stderr` from command results, as a plain JavaScript provider may. */
+function withoutStderr<T extends object>(session: T): T {
+  return new Proxy(session, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target) as unknown;
+      if (typeof value !== 'function') return value;
+      const method = (value as (...args: unknown[]) => unknown).bind(target);
+      if (property === 'restricted') {
+        return () => withoutStderr(method() as object);
+      }
+      if (property !== 'run') return method;
+      return async (input: unknown) => {
+        const { exitCode, stdout } = (await method(input)) as {
+          exitCode: number;
+          stdout: string;
+        };
+        return { exitCode, stdout };
+      };
+    },
+  });
+}
+
 interface ToolCall {
   name: string;
   arguments: Record<string, unknown>;
@@ -195,6 +217,54 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
         { path: 'src/new.txt', change: 'create' },
         { path: 'existing.txt', change: 'modify' },
       ]);
+    } finally {
+      await sandbox.destroy();
+    }
+  });
+
+  it('runs the built-in tools when run returns no stderr', async () => {
+    const sandbox = await createSandbox({
+      type: 'custom',
+      provider: customProvider(withoutStderr),
+    });
+    const toolResults: string[] = [];
+    try {
+      await createAgent({
+        model: 'fake/model',
+        pi: {
+          extensions: [
+            toolCallingProvider(
+              [
+                {
+                  name: 'write',
+                  arguments: { file_path: 'a.txt', content: 'one' },
+                },
+                {
+                  name: 'edit',
+                  arguments: {
+                    file_path: 'a.txt',
+                    old_string: 'one',
+                    new_string: 'two',
+                  },
+                },
+                { name: 'bash', arguments: { command: 'cat a.txt' } },
+                { name: 'grep', arguments: { pattern: 'two' } },
+                { name: 'find', arguments: { pattern: '*.txt' } },
+              ],
+              toolResults,
+            ),
+          ],
+        },
+      }).run({ prompt: 'go', sandbox });
+
+      expect(toolResults).toEqual([
+        expect.stringContaining('Wrote a.txt'),
+        expect.stringContaining('Edited a.txt'),
+        expect.stringContaining('two'),
+        expect.stringContaining('a.txt:1:two'),
+        expect.stringContaining('a.txt'),
+      ]);
+      expect(toolResults.join()).not.toContain('undefined');
     } finally {
       await sandbox.destroy();
     }
