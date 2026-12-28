@@ -1,8 +1,8 @@
 /* eslint-disable @typescript-eslint/require-await --
  * `CredentialStore.withLock` callbacks must return a Promise, so async
  * arrows without awaits are inherent to exercising the contract. */
-import { scrypt } from 'node:crypto';
-import { describe, expect, it, vi } from 'vitest';
+import { createDecipheriv, scrypt, scryptSync } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CredentialError, type AuthBlob } from 'runcell';
 import {
   createPostgresCredentialStore,
@@ -757,15 +757,20 @@ describe('createPostgresCredentialStore', () => {
       callback(null, Buffer.alloc(keylen, salt));
     }) as typeof scrypt);
 
+    // Writes of one store share a salt, so each write comes from its own
+    // store, and `store` caches the salt when it reads the row.
+    const writeAndRead = async (next: AuthBlob) => {
+      await createPostgresCredentialStore({
+        pool: db.pool,
+        encryptionKey: 'secret',
+      }).withLock('agent-1', async () => ({ result: 0, next }));
+      await store.withLock('agent-1', async () => ({ result: 0 }));
+    };
+
     try {
-      await store.withLock('agent-1', async () => ({ result: 0, next: blobA }));
+      await writeAndRead(blobA);
       const first = db.rows.get('agent-1') ?? null;
-      for (let i = 0; i < 1024; i++) {
-        await store.withLock('agent-1', async () => ({
-          result: 0,
-          next: blobB,
-        }));
-      }
+      for (let i = 0; i < 1024; i++) await writeAndRead(blobB);
 
       derive.mockClear();
       const seen = await store.withLock('agent-1', async current => ({
@@ -812,6 +817,219 @@ describe('createPostgresCredentialStore', () => {
       db.queries.some(q => q.sql.includes('"auth"."runcell_credentials"')),
     ).toBe(true);
   });
+});
+
+interface Envelope {
+  __runcell_encrypted: number;
+  v: number;
+  kdf: string;
+  salt: string;
+  iv: string;
+  tag: string;
+  data: string;
+}
+
+/** `blobA` as version 0.3.0 stored it with the secret `secret`. */
+const ROW_FROM_0_3_0: Envelope = {
+  __runcell_encrypted: 1,
+  v: 1,
+  kdf: 'scrypt',
+  salt: 'BlTyP6PioUmerPqQFrjmtQ==',
+  iv: 'SiBN9Li4Fn/e5Utq',
+  tag: 'LVBlZ5Vr2FSDmzn6hpwYNQ==',
+  data: 'mWoHbGt86COdYrY+PYR0oaxH7FpLXrMMU/n5/qvg+z/T3EWJaw/yMUm33GIlBL3eltPkAbBDQVE8lJrfeOEi1QqAB7fzhtc=',
+};
+
+type ScryptCallback = (err: Error | null, key: Buffer) => void;
+
+describe('derived key reuse', () => {
+  const derive = vi.mocked(scrypt);
+  const realScrypt = derive.getMockImplementation() as typeof scrypt;
+
+  /** Replaces scrypt with a cheap function of the secret and the salt. */
+  const deriveCheaply = () =>
+    derive.mockImplementation(((
+      secret: string,
+      salt: Buffer,
+      keylen: number,
+      callback: ScryptCallback,
+    ) => {
+      callback(null, Buffer.alloc(keylen, `${secret}${salt.toString('hex')}`));
+    }) as typeof scrypt);
+
+  afterEach(() => {
+    derive.mockReset();
+    derive.mockImplementation(realScrypt);
+  });
+
+  const open = (db: FakeDb, encryptionKey = 'secret') =>
+    createPostgresCredentialStore({ pool: db.pool, encryptionKey });
+  const save = (
+    store: ReturnType<typeof open>,
+    key: string,
+    blob: AuthBlob = blobA,
+  ) => store.withLock(key, async () => ({ result: 0, next: blob }));
+  const load = (store: ReturnType<typeof open>, key: string) =>
+    store.withLock(key, async current => ({ result: current }));
+  const envelopeOf = (db: FakeDb, key: string) =>
+    db.rows.get(key) as unknown as Envelope;
+
+  it('derives one key for concurrent first writes and later reads', async () => {
+    derive.mockClear();
+    const db = createFakeDb();
+    const store = open(db);
+    const keys = Array.from({ length: 50 }, (_, i) => `agent-${i}`);
+
+    await Promise.all(keys.map(key => save(store, key)));
+    for (const key of keys) expect(await load(store, key)).toEqual(blobA);
+
+    expect(derive).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses a fresh IV for every write and replaces the salt after 10,000', async () => {
+    deriveCheaply();
+    const db = createFakeDb();
+    const store = open(db);
+    const ivs = new Set<string>();
+    const writesPerSalt = new Map<string, number>();
+
+    for (let i = 0; i < 10_001; i++) {
+      await save(store, 'agent-1');
+      const { iv, salt } = envelopeOf(db, 'agent-1');
+      ivs.add(iv);
+      writesPerSalt.set(salt, (writesPerSalt.get(salt) ?? 0) + 1);
+      db.queries.length = 0;
+    }
+
+    expect(ivs.size).toBe(10_001);
+    expect([...writesPerSalt.values()]).toEqual([10_000, 1]);
+  }, 30_000);
+
+  it('keeps the stored format that earlier versions read', async () => {
+    const db = createFakeDb();
+    const store = open(db);
+    await save(store, 'agent-1');
+    await save(store, 'agent-2', blobB);
+
+    // What 0.3.0 does with a row: derive from the salt stored in it.
+    for (const [key, blob] of [
+      ['agent-1', blobA],
+      ['agent-2', blobB],
+    ] as const) {
+      const envelope = envelopeOf(db, key);
+      expect(Object.keys(envelope).sort()).toEqual(
+        ['__runcell_encrypted', 'data', 'iv', 'kdf', 'salt', 'tag', 'v'].sort(),
+      );
+      expect(envelope).toMatchObject({
+        __runcell_encrypted: 1,
+        v: 1,
+        kdf: 'scrypt',
+      });
+      expect(Buffer.from(envelope.iv, 'base64')).toHaveLength(12);
+      const salt = Buffer.from(envelope.salt, 'base64');
+      expect(salt).toHaveLength(16);
+      const decipher = createDecipheriv(
+        'aes-256-gcm',
+        scryptSync('secret', salt, 32),
+        Buffer.from(envelope.iv, 'base64'),
+      );
+      decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
+      const plain =
+        decipher.update(envelope.data, 'base64', 'utf8') +
+        decipher.final('utf8');
+      expect(JSON.parse(plain)).toEqual(blob);
+    }
+  });
+
+  it('reads a row that version 0.3.0 wrote', async () => {
+    const db = createFakeDb();
+    db.rows.set('agent-1', ROW_FROM_0_3_0 as unknown as AuthBlob);
+    const store = open(db);
+    await save(store, 'agent-2', blobB);
+
+    expect(await load(store, 'agent-1')).toEqual(blobA);
+  });
+
+  it('never shares a key between stores or secrets', async () => {
+    const db = createFakeDb();
+    const first = open(db, 'secret-1');
+    const second = open(db, 'secret-2');
+    const sameSecret = open(db, 'secret-1');
+    await save(first, 'first');
+    await save(second, 'second');
+    await save(sameSecret, 'same-secret');
+
+    const salts = ['first', 'second', 'same-secret'].map(
+      key => envelopeOf(db, key).salt,
+    );
+    expect(new Set(salts).size).toBe(3);
+
+    // The salt is stored in the row, so only the secret keeps it closed.
+    expect(await load(sameSecret, 'first')).toEqual(blobA);
+    await expect(load(second, 'first')).rejects.toBeInstanceOf(
+      CredentialDecryptError,
+    );
+    await expect(load(first, 'second')).rejects.toBeInstanceOf(
+      CredentialDecryptError,
+    );
+  });
+
+  it.each(['data', 'tag', 'iv', 'salt'] as const)(
+    'rejects a row with a tampered %s while the key is cached',
+    async field => {
+      const db = createFakeDb();
+      const store = open(db);
+      await save(store, 'agent-1');
+      const envelope = envelopeOf(db, 'agent-1');
+      const bytes = Buffer.from(envelope[field], 'base64');
+      bytes.writeUInt8(bytes.readUInt8(0) ^ 1, 0);
+      db.rows.set('agent-1', {
+        ...envelope,
+        [field]: bytes.toString('base64'),
+      } as unknown as AuthBlob);
+
+      await expect(load(store, 'agent-1')).rejects.toBeInstanceOf(
+        CredentialDecryptError,
+      );
+    },
+  );
+
+  it('retries a failed derivation on the next write', async () => {
+    const db = createFakeDb();
+    const store = open(db);
+    derive.mockImplementationOnce(((
+      _secret: string,
+      _salt: Buffer,
+      _keylen: number,
+      callback: ScryptCallback,
+    ) => {
+      callback(new Error('scrypt failed'), Buffer.alloc(0));
+    }) as typeof scrypt);
+
+    await expect(store.replace('agent-1', blobA)).rejects.toThrow(
+      'scrypt failed',
+    );
+    await store.replace('agent-1', blobA);
+
+    expect(await load(store, 'agent-1')).toEqual(blobA);
+  });
+
+  it('bounds the derived-key cache and drops the least recently used', async () => {
+    deriveCheaply();
+    const db = createFakeDb();
+    // One store per row, so every row has its own salt.
+    for (let i = 0; i < 1025; i++) await save(open(db), `agent-${i}`);
+    const reader = open(db);
+    for (let i = 0; i < 1024; i++) await load(reader, `agent-${i}`);
+    await load(reader, 'agent-0');
+
+    derive.mockClear();
+    await load(reader, 'agent-1024'); // Drops agent-1.
+    await load(reader, 'agent-0');
+    expect(derive).toHaveBeenCalledTimes(1);
+    await load(reader, 'agent-1');
+    expect(derive).toHaveBeenCalledTimes(2);
+  }, 30_000);
 });
 
 describe('postgresCredentialStoreSql', () => {
