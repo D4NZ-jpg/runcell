@@ -12,23 +12,13 @@ export interface PiPathMapper {
    * if the path would escape the workspace.
    */
   toSandboxPath(inputPath: string): string;
-  /**
-   * Translate a path for read-only tools. In addition to the workspace, this
-   * allows explicitly configured sandbox roots such as `$HOME/.agents/skills`.
-   */
-  toReadableSandboxPath(inputPath: string): string;
   /** Translate any path to its POSIX-relative form under `sandboxWorkDir`. */
   toRelativePath(inputPath: string): string;
-}
-
-export interface PiReadablePathRoot {
-  readonly sandboxDir: string;
 }
 
 export interface CreatePiPathMapperOptions {
   readonly hostWorkDir: string;
   readonly sandboxWorkDir: string;
-  readonly readableRoots?: ReadonlyArray<PiReadablePathRoot>;
 }
 
 export function isInsidePath(
@@ -66,10 +56,6 @@ export function createPiPathMapper(
   const normalizedHost = path.resolve(options.hostWorkDir);
   const normalizedSandbox = path.posix.normalize(options.sandboxWorkDir);
   const canonicalHost = canonicalizeForContainment(normalizedHost);
-  const readableRoots =
-    options.readableRoots?.map(root => ({
-      sandboxDir: path.posix.normalize(root.sandboxDir),
-    })) ?? [];
 
   const toWorkspaceSandboxPath = (inputPath: string): string => {
     if (path.posix.isAbsolute(inputPath)) {
@@ -103,21 +89,6 @@ export function createPiPathMapper(
     hostWorkDir: normalizedHost,
     sandboxWorkDir: normalizedSandbox,
     toSandboxPath: toWorkspaceSandboxPath,
-    toReadableSandboxPath(inputPath: string) {
-      if (path.posix.isAbsolute(inputPath)) {
-        const normalizedInput = path.posix.normalize(inputPath);
-        if (
-          isInsidePath(normalizedSandbox, normalizedInput, path.posix) ||
-          readableRoots.some(root =>
-            isInsidePath(root.sandboxDir, normalizedInput, path.posix),
-          )
-        ) {
-          return normalizedInput;
-        }
-      }
-
-      return toWorkspaceSandboxPath(inputPath);
-    },
     toRelativePath(inputPath: string) {
       const sandboxPath = path.posix.isAbsolute(inputPath)
         ? path.posix.normalize(inputPath)

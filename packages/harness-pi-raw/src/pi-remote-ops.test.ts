@@ -83,11 +83,7 @@ const sandboxWorkDir = '/sandbox/workspace';
 
 function makeOps(behaviors: Parameters<typeof makeMockSandbox>[0]) {
   const env = makeMockSandbox(behaviors);
-  const paths = createPiPathMapper({
-    hostWorkDir,
-    sandboxWorkDir,
-    readableRoots: [{ sandboxDir: '/home/vercel-sandbox/.agents/skills' }],
-  });
+  const paths = createPiPathMapper({ hostWorkDir, sandboxWorkDir });
   const ops = createPiRemoteOps({ sandbox: env.sandbox, paths });
   return { ...env, paths, ops };
 }
@@ -109,17 +105,6 @@ describe('createPiRemoteOps.readBuffer', () => {
     await expect(env.ops.readBuffer('nope.txt')).rejects.toThrow(
       /Path not found/,
     );
-  });
-
-  it('reads configured sandbox skill roots', async () => {
-    const skillPath =
-      '/home/vercel-sandbox/.agents/skills/weather-codes/SKILL.md';
-    const env = makeOps({
-      readBinary: p =>
-        p === skillPath ? new TextEncoder().encode('skill') : null,
-    });
-    const buf = await env.ops.readBuffer(skillPath);
-    expect(buf.toString('utf8')).toBe('skill');
   });
 });
 

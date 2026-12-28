@@ -7,7 +7,6 @@ import type {
   ModelRuntime,
   ResourceLoader,
   SettingsManager,
-  Skill,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { mkdir, rm } from 'node:fs/promises';
@@ -23,7 +22,6 @@ import type {
   HarnessV1PermissionMode,
   HarnessV1ResumeSessionState,
   HarnessV1Session,
-  HarnessV1Skill,
   HarnessV1StreamPart,
   HarnessV1ToolSpec,
 } from '@ai-sdk/harness';
@@ -47,7 +45,6 @@ import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
 import { createPiPathMapper, isInsidePath } from './pi-paths';
 import { createPiRemoteOps, type PiRemoteOps } from './pi-remote-ops';
-import { writePiSkills } from './pi-skills';
 import {
   persistSessionFileToSandbox,
   pullSessionFileFromSandbox,
@@ -68,7 +65,6 @@ import {
 import {
   extractUserText,
   frameInstructions,
-  safePiMetadataSegment,
   serializeToolOutput,
 } from './pi-utils';
 import { PiWorkspaceVfs } from './pi-workspace-vfs';
@@ -349,54 +345,6 @@ function isWithinWorkspace(
   );
 }
 
-function createHarnessPiSkills({
-  skills,
-  sandboxSkillRootDir,
-}: {
-  skills: ReadonlyArray<HarnessV1Skill>;
-  sandboxSkillRootDir: string;
-}): Skill[] {
-  return skills.map(skill => {
-    const name = safePiMetadataSegment(skill.name, 'skill');
-    const baseDir = path.posix.join(sandboxSkillRootDir, name);
-    const filePath = path.posix.join(baseDir, 'SKILL.md');
-    return {
-      name: skill.name,
-      description: skill.description,
-      filePath,
-      baseDir,
-      sourceInfo: {
-        path: filePath,
-        source: 'harness',
-        scope: 'temporary',
-        origin: 'top-level',
-        baseDir,
-      },
-      disableModelInvocation: false,
-    };
-  });
-}
-
-async function resolveSandboxHomeDir({
-  sandbox,
-  abortSignal,
-}: {
-  sandbox: Experimental_SandboxSession;
-  abortSignal?: AbortSignal;
-}): Promise<string> {
-  const result = await sandbox.run({
-    command: 'printf "%s" "$HOME"',
-    ...(abortSignal ? { abortSignal } : {}),
-  });
-  const homeDir = result.stdout.trim();
-  if (result.exitCode !== 0 || !homeDir || !path.posix.isAbsolute(homeDir)) {
-    throw new Error(
-      `Unable to resolve sandbox HOME directory: ${result.stderr || result.stdout}`,
-    );
-  }
-  return homeDir;
-}
-
 const PI_NATIVE_BUILTIN_NAMES = [
   'read',
   'write',
@@ -541,7 +489,6 @@ export interface CreatePiSessionInput {
   readonly sandboxSession:
     HarnessV1NetworkSandboxSession | Experimental_SandboxSession;
   readonly sessionWorkDir: string;
-  readonly skills: ReadonlyArray<HarnessV1Skill>;
   readonly settings: PiSessionSettings;
   readonly isResume: boolean;
   readonly permissionMode?: HarnessV1PermissionMode;
@@ -797,32 +744,6 @@ export async function createPiSession(
     await mkdir(hostAgentDir, { recursive: true });
     await mkdir(hostSessionDir, { recursive: true });
 
-    let sandboxSkillRootDir: string | undefined;
-    let harnessSkills: Skill[] = [];
-
-    // Materialise harness-provided skills into sandbox HOME, not the workspace.
-    if (input.skills.length > 0) {
-      const sandboxHomeDir = await resolveSandboxHomeDir({
-        sandbox,
-        ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
-      });
-      sandboxSkillRootDir = path.posix.join(
-        sandboxHomeDir,
-        '.agents',
-        'skills',
-      );
-      harnessSkills = createHarnessPiSkills({
-        skills: input.skills,
-        sandboxSkillRootDir,
-      });
-      await writePiSkills({
-        sandbox,
-        sandboxHomeDir,
-        skills: input.skills,
-        ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
-      });
-    }
-
     // On resume: pull the Pi session file out of the sandbox into the fresh
     // host mirror so SessionManager.open can read it.
     let resumeSessionFilePath: string | undefined;
@@ -851,9 +772,6 @@ export async function createPiSession(
     const paths = createPiPathMapper({
       hostWorkDir,
       sandboxWorkDir: sessionWorkDir,
-      readableRoots: sandboxSkillRootDir
-        ? [{ sandboxDir: sandboxSkillRootDir }]
-        : [],
     });
 
     // Pi auth + model catalog are global to this Pi session. These live on the
@@ -962,14 +880,11 @@ export async function createPiSession(
       const overridden = userSkillsOverride ? userSkillsOverride(base) : base;
       return {
         ...overridden,
-        skills: [
-          ...(input.settings.allowGlobalSkills
-            ? overridden.skills
-            : overridden.skills.filter(skill =>
-                isWithinWorkspace(skill.filePath, sessionWorkDir, hostWorkDir),
-              )),
-          ...harnessSkills,
-        ],
+        skills: input.settings.allowGlobalSkills
+          ? overridden.skills
+          : overridden.skills.filter(skill =>
+              isWithinWorkspace(skill.filePath, sessionWorkDir, hostWorkDir),
+            ),
       };
     };
     const createResourceLoader = (
@@ -995,7 +910,7 @@ export async function createPiSession(
      * The shared loader is empty, so a session may use it only when its own
      * would load nothing but context files from above the workspace: an
      * adapter-owned (empty) agent dir, no Pi config in the workspace mirror,
-     * no harness or global skills, themes and prompt templates off, and no
+     * no global skills, themes and prompt templates off, and no
      * other raw loader option.
      */
     const useEmptyResourceLoader =
@@ -1005,7 +920,6 @@ export async function createPiSession(
       noPromptTemplates &&
       input.settings.agentDir === undefined &&
       input.settings.settingsManager === undefined &&
-      harnessSkills.length === 0 &&
       !(input.settings.allowGlobalSkills ?? false) &&
       Object.keys(resourceLoaderOptions).every(key =>
         SHAREABLE_RESOURCE_LOADER_OPTIONS.has(key),

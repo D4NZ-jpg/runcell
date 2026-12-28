@@ -1,7 +1,6 @@
 import {
   HarnessCapabilityUnsupportedError,
   type HarnessV1Prompt,
-  type HarnessV1Skill,
 } from '@ai-sdk/harness';
 
 const HARNESS_ID = 'pi';
@@ -66,30 +65,4 @@ export function serializeToolOutput(output: unknown): string {
   }
   const serialized = JSON.stringify(output);
   return serialized ?? 'null';
-}
-
-export function getErrorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-/**
- * Validate that a name is safe to use as a filesystem path segment under
- * `.pi/skills/<name>/` or `.pi/agents/<name>.md`. Refuses anything that
- * could be interpreted as a path traversal or contains shell-sensitive
- * characters.
- */
-export function safePiMetadataSegment(name: string, label: string): string {
-  if (!/^[A-Za-z0-9._-]+$/.test(name) || name === '.' || name === '..') {
-    throw new Error(`Invalid Pi ${label} name: ${name}`);
-  }
-  return name;
-}
-
-/**
- * Frontmatter renderer for `.pi/skills/<name>/SKILL.md`. Values are
- * JSON-quoted, which YAML reads as double-quoted scalars, so punctuation,
- * newlines and number-like names survive Pi's parser as strings.
- */
-export function renderPiSkillFile(skill: HarnessV1Skill): string {
-  return `---\nname: ${JSON.stringify(skill.name)}\ndescription: ${JSON.stringify(skill.description)}\n---\n\n${skill.content}`;
 }

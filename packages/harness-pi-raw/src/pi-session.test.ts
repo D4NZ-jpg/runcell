@@ -157,7 +157,6 @@ describe('createPiSession', () => {
       sessionId: 'two-dot-resources',
       sandboxSession: createSandboxSession(),
       sessionWorkDir,
-      skills: [],
       // A session that shares the empty loader filters no skills.
       settings: { enablePromptTemplates: true },
       isResume: false,
@@ -203,7 +202,6 @@ describe('createPiSession', () => {
       sessionId: 'grep-description',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/grep-description',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -243,7 +241,6 @@ describe('createPiSession', () => {
       sessionId: 'sandbox-isolation-id',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: { providerSessionId: 'cache-identity' },
       isResume: false,
     });
@@ -270,7 +267,6 @@ describe('createPiSession', () => {
       sessionId: 'resumed-journal-id',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: { providerSessionId: 'different-cache-identity' },
       isResume: true,
       resumeSessionFileName: 'resumed.jsonl',
@@ -307,7 +303,6 @@ describe('createPiSession', () => {
       sessionId: 'resumed-stale-journal',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: {},
       isResume: true,
       resumeSessionFileName: 'resumed.jsonl',
@@ -363,7 +358,6 @@ describe('createPiSession', () => {
       sessionId: 'session-stop-hangs',
       sandboxSession: sandbox,
       sessionWorkDir,
-      skills: [],
       settings: {},
       isResume: true,
       resumeSessionFileName: 'resumed.jsonl',
@@ -427,7 +421,6 @@ describe('createPiSession', () => {
       sessionId: 'observed-journal-id',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: { onProviderRequest: vi.fn(), onEngineEvent },
       isResume: false,
     });
@@ -458,7 +451,6 @@ describe('createPiSession', () => {
       sessionId: 'session-1',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -496,7 +488,6 @@ describe('createPiSession', () => {
       sessionId: 'session-gated',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: { providerRequestGate: { admit } },
       isResume: false,
     });
@@ -536,7 +527,6 @@ describe('createPiSession', () => {
       sessionId: 'shared-1',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/pi-shared-1',
-      skills: [],
       settings,
       isResume: false,
     });
@@ -551,7 +541,6 @@ describe('createPiSession', () => {
       sessionId: 'shared-2',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/pi-shared-2',
-      skills: [],
       settings,
       isResume: false,
     });
@@ -637,7 +626,6 @@ describe('createPiSession', () => {
         sessionId: `private-${index}`,
         sandboxSession: createSandboxSession(),
         sessionWorkDir: `/sandbox/pi-private-${index}`,
-        skills: [],
         settings: variant.settings,
         isResume: false,
       });
@@ -676,7 +664,6 @@ describe('createPiSession', () => {
       sessionId: 'config-appears',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/pi-config-appears',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -715,7 +702,6 @@ describe('createPiSession', () => {
       sessionId: 'config-present',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/pi-config-present',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -757,7 +743,6 @@ describe('createPiSession', () => {
       sessionId: 'session-transport',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: {
         providerRequestGate: { admit: vi.fn(() => Promise.resolve(undefined)) },
         transport: 'sse',
@@ -799,7 +784,6 @@ describe('createPiSession', () => {
         sessionId: 'session-observed-bad',
         sandboxSession: createSandboxSession(),
         sessionWorkDir: '/sandbox/work',
-        skills: [],
         settings: { onProviderResponse: vi.fn(), modelRuntime: {} as never },
         isResume: false,
       }),
@@ -812,7 +796,6 @@ describe('createPiSession', () => {
         sessionId: 'session-gated-bad',
         sandboxSession: createSandboxSession(),
         sessionWorkDir: '/sandbox/work',
-        skills: [],
         settings: {
           providerRequestGate: { admit: vi.fn() },
           modelRuntime: {} as never,
@@ -842,7 +825,6 @@ describe('createPiSession', () => {
       sessionId: 'session-usage',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -911,7 +893,6 @@ describe('createPiSession', () => {
       sessionId: 'shared-session-id',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-a',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -919,7 +900,6 @@ describe('createPiSession', () => {
       sessionId: 'shared-session-id',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-b',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -982,7 +962,6 @@ describe('createPiSession', () => {
       sessionId: 'session-1',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1038,7 +1017,6 @@ describe('createPiSession', () => {
       sessionId: 'session-silent-usage',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1089,7 +1067,6 @@ describe('createPiSession', () => {
       sessionId: 'session-1',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1227,7 +1204,6 @@ describe('createPiSession', () => {
       sessionId: 'session-1',
       sandboxSession,
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1251,7 +1227,6 @@ describe('createPiSession', () => {
       sessionId: 'session-1',
       sandboxSession,
       sessionWorkDir: '/sandbox/work',
-      skills: [],
       settings: {},
       isResume: true,
     });
@@ -1346,7 +1321,6 @@ describe('createPiSession', () => {
       sessionId: 'parked-observers',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/observed',
-      skills: [],
       isResume: false,
     };
     const session = await createPiSession({
@@ -1412,7 +1386,6 @@ describe('createPiSession', () => {
       sessionId: 'session-tool-content',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-tool-content',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1484,7 +1457,6 @@ describe('createPiSession', () => {
       sessionId: 'session-early-result',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-early-result',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1532,7 +1504,6 @@ describe('createPiSession', () => {
       sessionId: 'session-unknown-result',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-unknown-result',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1609,7 +1580,6 @@ describe('createPiSession', () => {
       sessionId: 'session-unused-early-result',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-unused-early-result',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1695,7 +1665,6 @@ describe('createPiSession', () => {
       sessionId: 'session-duplicate-ids',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-duplicate-ids',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1742,7 +1711,6 @@ describe('createPiSession', () => {
       sessionId: 'session-abort-tool',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-abort-tool',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1795,7 +1763,6 @@ describe('createPiSession', () => {
       sessionId: 'session-silent-abort-tool',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-silent-abort-tool',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1835,7 +1802,6 @@ describe('createPiSession', () => {
       sessionId: 'session-abort-setup',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/work-abort-setup',
-      skills: [],
       settings: { resourceLoader },
       isResume: false,
     });
@@ -1910,7 +1876,6 @@ describe('createPiSession', () => {
       sessionId: 'session-abort-before-setup',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-abort-before-setup',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -1967,7 +1932,6 @@ describe('createPiSession', () => {
       sessionId: 'session-attach-aborted',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-attach-aborted',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -2026,7 +1990,6 @@ describe('createPiSession', () => {
       sessionId: 'session-extension-result',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-extension-result',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -2078,7 +2041,6 @@ describe('createPiSession', () => {
       sessionId: 'session-tool-error',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-tool-error',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -2125,7 +2087,6 @@ describe('createPiSession', () => {
       sessionId: 'session-look-alike',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-look-alike',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -2156,7 +2117,6 @@ describe('createPiSession', () => {
       sessionId: 'session-fresh-resources',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/fresh-resources',
-      skills: [],
       settings: { resourceLoader: createResourceLoader(reload) },
       isResume: false,
     });
@@ -2194,7 +2154,6 @@ describe('createPiSession', () => {
       sessionId,
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/mid-session-config',
-      skills: [],
       settings: { resourceLoader: createResourceLoader(reload) },
       isResume: false,
     });
@@ -2257,7 +2216,6 @@ describe('createPiSession', () => {
       sessionId: 'session-aborted-first-turn',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/aborted-first-turn',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -2332,7 +2290,6 @@ describe('createPiSession', () => {
       sessionId: 'session-read-image',
       sandboxSession,
       sessionWorkDir: '/sandbox/work-read-image',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -2398,7 +2355,6 @@ describe('createPiSession', () => {
     const input = {
       sessionId: 'session-mirror-race',
       sessionWorkDir: '/sandbox/work-mirror-race',
-      skills: [],
       settings: {},
       isResume: false,
     };
@@ -2674,7 +2630,6 @@ describe('createPiSession', () => {
         sessionId: 'session-init-fail',
         sandboxSession: createSandboxSession(),
         sessionWorkDir,
-        skills: [],
         settings: { resourceLoader: failingLoader },
         isResume: false,
       }),
@@ -2705,7 +2660,6 @@ describe('createPiSession', () => {
         sessionId,
         sandboxSession: createSandboxSession(),
         sessionWorkDir: '/sandbox/dispose-fail',
-        skills: [],
         settings: {},
         isResume: false,
       });
@@ -2734,7 +2688,6 @@ describe('createPiSession', () => {
         sessionId: 'session-ext-fail',
         sandboxSession: createSandboxSession(),
         sessionWorkDir: '/sandbox/ext-fail',
-        skills: [],
         settings: {},
         isResume: false,
       }),
@@ -2744,7 +2697,6 @@ describe('createPiSession', () => {
         sessionId: 'session-ext-fail-2',
         sandboxSession: createSandboxSession(),
         sessionWorkDir: '/sandbox/ext-fail-2',
-        skills: [],
         settings: {},
         isResume: false,
       }),
@@ -2763,7 +2715,6 @@ describe('createPiSession', () => {
         sessionId: 'session-bad-model',
         sandboxSession: createSandboxSession(),
         sessionWorkDir: '/sandbox/bad-model',
-        skills: [],
         settings: { model: 'openai/gpt-5.6-lunna' },
         isResume: false,
       }),
@@ -2782,7 +2733,6 @@ describe('createPiSession', () => {
         sessionId: 'session-bad-model-2',
         sandboxSession: createSandboxSession(),
         sessionWorkDir: '/sandbox/bad-model-2',
-        skills: [],
         settings: { model: 'totally/unrelated' },
         isResume: false,
       }),
@@ -2797,7 +2747,6 @@ describe('createPiSession', () => {
       sessionId: 'session-collision',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/collision',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -2821,7 +2770,6 @@ describe('createPiSession', () => {
       sessionId: 'session-file-change-collision',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/file-change-collision',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -2846,7 +2794,6 @@ describe('createPiSession', () => {
       sessionId: 'session-compaction-between-turns',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-compaction-between-turns',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -2918,7 +2865,6 @@ describe('createPiSession', () => {
       sessionId: 'session-shutdown',
       sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/shutdown',
-      skills: [],
       settings: {},
       isResume: false,
     });
@@ -2957,7 +2903,6 @@ describe('createPiSession', () => {
         sessionId: `${park}-${i}`,
         sandboxSession: createSandboxSession(),
         sessionWorkDir: `/sandbox/${park}-${i}`,
-        skills: [],
         settings: {},
         isResume: false,
       });
@@ -2976,7 +2921,6 @@ describe('createPiSession', () => {
       sessionId: `${park}-1`,
       sandboxSession: createSandboxSession(),
       sessionWorkDir: `/sandbox/${park}-1`,
-      skills: [],
       settings: {},
       isResume: true,
     });
@@ -3033,7 +2977,6 @@ async function executeBuiltinTool(input: {
     sessionId: `session-builtin-${input.name}`,
     sandboxSession: input.sandbox,
     sessionWorkDir: '/sandbox/work-builtin',
-    skills: [],
     settings: {},
     isResume: false,
   });
@@ -3083,7 +3026,6 @@ async function executeUserTool(output: unknown): Promise<string> {
     sessionId: 'session-user-tool-cap',
     sandboxSession: createSandboxSession(),
     sessionWorkDir: '/sandbox/work-user-tool-cap',
-    skills: [],
     settings: {},
     isResume: false,
   });
@@ -3190,7 +3132,6 @@ async function runTurnWithPiEvents(
     sessionId: 'session-pi-events',
     sandboxSession: createSandboxSession(),
     sessionWorkDir: '/sandbox/work',
-    skills: [],
     settings: {},
     isResume: false,
   });
