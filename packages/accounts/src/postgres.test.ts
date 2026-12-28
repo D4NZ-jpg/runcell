@@ -113,7 +113,7 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
       const tables = { table, credentialsTable: `accounts_c_${stamp}` };
       const url = new URL(connectionString ?? '');
       url.username = role;
-      url.password = '';
+      url.password = 'app';
       const appPool = new pg.Pool({ connectionString: url.href, max: 4 });
       let hasRole = false;
       try {
@@ -142,7 +142,7 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
         ).rejects.toThrow(/unique/);
 
         // As on 0.1.0: the role may create tables, but owns none.
-        await pool.query(`CREATE ROLE "${role}" LOGIN`);
+        await pool.query(`CREATE ROLE "${role}" LOGIN PASSWORD 'app'`);
         hasRole = true;
         await pool.query(`GRANT CREATE ON SCHEMA public TO "${role}"`);
         await pool.query(
