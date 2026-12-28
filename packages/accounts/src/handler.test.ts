@@ -61,6 +61,16 @@ describe('accounts.handler', () => {
     expect(text).not.toMatch(/access-|refresh-|identity/);
   });
 
+  it('serves the stats on request', async () => {
+    const { GET, add } = setupHandler();
+    const { id } = await add('a');
+    const response = await GET(new Request(`${URL}?view=stats`));
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    await expect(response.json()).resolves.toMatchObject([
+      { id, name: 'a', rejectedLast5Minutes: 0 },
+    ]);
+  });
+
   it('disables and enables with the authorized person as actor', async () => {
     const { add, events, send } = setupHandler('maria');
     const { id: accountId } = await add('a');

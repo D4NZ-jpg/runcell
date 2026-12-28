@@ -5,6 +5,12 @@ import {
   type PostgresClient,
   type PostgresPool,
 } from '@runcell/postgres-credentials';
+import {
+  REJECTIONS_WINDOW_SECONDS,
+  STARTS_WINDOW_SECONDS,
+  type Counter,
+} from './counters.js';
+import type { AccountOwnLimits } from './protocol.js';
 import type { StoredWindow } from './quota.js';
 
 export interface AccountRow {
@@ -32,6 +38,13 @@ export interface AccountRow {
   disabledReason: string | null;
   refreshedAt: Date | null;
   checkedAt: Date | null;
+  /** The account's own limit, or `null` for the common one. */
+  maxConcurrent: number | null;
+  requestsPerMinute: number | null;
+  /** Requests that started. */
+  starts: Counter;
+  /** `429` responses. */
+  rejections: Counter;
 }
 
 export interface TableOptions {
@@ -69,6 +82,15 @@ function statements({
   created_at timestamptz NOT NULL DEFAULT now(),
   quota_windows jsonb,
   external_id text,
+  max_concurrent integer,
+  requests_per_minute double precision,
+  workload_started_at jsonb,
+  starts_at timestamptz,
+  starts integer,
+  starts_before integer,
+  rejections_at timestamptz,
+  rejections integer,
+  rejections_before integer,
   UNIQUE (provider, identity)
 )`,
     `CREATE TABLE IF NOT EXISTS ${quote(`${table}_state`)} (
@@ -91,16 +113,23 @@ function upgrades(
           WHERE attrelid = $1::regclass AND attname = $2 AND NOT attisdropped`,
     params: [quote(table), name],
   });
+  const addColumn = (name: string, type: string) => ({
+    exists: column(name),
+    statement: `ALTER TABLE ${quote(table)} ADD COLUMN IF NOT EXISTS ${name} ${type}`,
+  });
   const index = indexNameOf(table, 'external_id');
   return [
-    {
-      exists: column('quota_windows'),
-      statement: `ALTER TABLE ${quote(table)} ADD COLUMN IF NOT EXISTS quota_windows jsonb`,
-    },
-    {
-      exists: column('external_id'),
-      statement: `ALTER TABLE ${quote(table)} ADD COLUMN IF NOT EXISTS external_id text`,
-    },
+    addColumn('quota_windows', 'jsonb'),
+    addColumn('external_id', 'text'),
+    addColumn('max_concurrent', 'integer'),
+    addColumn('requests_per_minute', 'double precision'),
+    addColumn('workload_started_at', 'jsonb'),
+    addColumn('starts_at', 'timestamptz'),
+    addColumn('starts', 'integer'),
+    addColumn('starts_before', 'integer'),
+    addColumn('rejections_at', 'timestamptz'),
+    addColumn('rejections', 'integer'),
+    addColumn('rejections_before', 'integer'),
     {
       exists: {
         sql: `SELECT 1 FROM pg_index JOIN pg_class ON pg_class.oid = indexrelid
@@ -331,6 +360,28 @@ export function openDatabase({
     setPaused: (id: string, until: Date) =>
       update(id, 'paused_until = $2::timestamptz', [until.toISOString()]),
 
+    /** Pause after a `429`, and count it. */
+    setRejected: (id: string, until: Date) =>
+      update(
+        id,
+        `paused_until = $2::timestamptz,
+         ${counted('rejections', REJECTIONS_WINDOW_SECONDS)}`,
+        [until.toISOString()],
+      ),
+
+    /** Returns whether the limits changed. */
+    setLimits: (
+      id: string,
+      { maxConcurrent, requestsPerMinute }: AccountOwnLimits,
+    ) =>
+      update(
+        id,
+        'max_concurrent = $2::int, requests_per_minute = $3::float8',
+        [maxConcurrent, requestsPerMinute],
+        `max_concurrent IS DISTINCT FROM $2::int
+         OR requests_per_minute IS DISTINCT FROM $3::float8`,
+      ),
+
     /**
      * Give the turn to the account of `ids` that waited longest for one. The
      * lock makes each call see the turns that the calls before it gave.
@@ -353,7 +404,11 @@ export function openDatabase({
 
     /**
      * Give the account's next start time to the caller. A pause moves it
-     * back. `burstMs` is how far an idle account may fall behind.
+     * back. `burstMs` is how far an idle account may fall behind. A workload
+     * with a spacing of its own gets the account's time only once its last
+     * start is that far back; before that, the caller waits for it and asks
+     * again, so the account's times before it stay free for the others. The
+     * caller also asks again when the workload became ready in the meantime.
      */
     async reserveStart(
       id: string,
@@ -361,21 +416,87 @@ export function openDatabase({
         spacingMs,
         burstMs,
         maxWaitMs,
-      }: { spacingMs: number; burstMs: number; maxWaitMs: number | undefined },
-    ): Promise<number | undefined> {
+        workload,
+      }: {
+        spacingMs: number;
+        burstMs: number;
+        maxWaitMs: number | undefined;
+        workload: { name: string; spacingMs: number } | undefined;
+      },
+    ): Promise<{ waitMs: number; isReserved: boolean } | undefined> {
       const ms = (param: string) =>
         `(${param}::float8 * interval '1 millisecond')`;
       // `greatest` ignores nulls.
-      const start = `greatest(next_request_at, paused_until, now() - ${ms('$3')})`;
+      const turnOf = (burst: string) =>
+        `greatest(next_request_at, paused_until, now() - ${ms(burst)})`;
+      const readyOf = (name: string, spacing: string) =>
+        `((workload_started_at->>${name})::timestamptz + ${ms(spacing)})`;
+      const isReadyOf = (turn: string, ready: string) =>
+        `(${ready} IS NULL OR ${ready} <= greatest(${turn}, now()))`;
+      const inBudgetOf = (turn: string, maxWait: string) =>
+        `(${maxWait}::float8 IS NULL OR ${turn} <= now() + ${ms(maxWait)})`;
+      const turn = turnOf('$3');
+      const ready = readyOf('$5', '$6');
+      // The workload's own time may lie within the burst, and then the
+      // account's time is the one that is taken: nobody used the ones before.
       const [row] = await query(
-        `UPDATE ${accounts} SET next_request_at = ${start} + ${ms('$2')}
-         WHERE id = $1
-           AND ($4::float8 IS NULL OR ${start} <= now() + ${ms('$4')})
+        `UPDATE ${accounts} SET next_request_at = ${turn} + ${ms('$2')}${
+          workload
+            ? `, workload_started_at =
+                 coalesce(workload_started_at, '{}'::jsonb)
+                 || jsonb_build_object($5::text, greatest(${turn}, ${ready}))`
+            : ''
+        }
+         WHERE id = $1 AND ${workload ? isReadyOf(turn, ready) : 'true'}
+           AND ${inBudgetOf(turn, '$4')}
          RETURNING (extract(epoch from
            next_request_at - ${ms('$2')} - now()) * 1000)::float8 AS wait_ms`,
-        [id, spacingMs, burstMs, maxWaitMs ?? null],
+        [
+          id,
+          spacingMs,
+          burstMs,
+          maxWaitMs ?? null,
+          ...(workload ? [workload.name, workload.spacingMs] : []),
+        ],
       );
-      return row && Math.max(0, Number(row.wait_ms));
+      if (row) {
+        return { waitMs: Math.max(0, Number(row.wait_ms)), isReserved: true };
+      }
+      if (!workload) return undefined;
+      const [state] = await query(
+        `SELECT ${isReadyOf(turnOf('$2'), readyOf('$3', '$4'))} AS is_ready,
+           ${inBudgetOf(turnOf('$2'), '$5')} AS in_budget,
+           (extract(epoch from ${readyOf('$3', '$4')} - now()) * 1000)::float8
+             AS wait_ms
+         FROM ${accounts} WHERE id = $1`,
+        [id, burstMs, workload.name, workload.spacingMs, maxWaitMs ?? null],
+      );
+      if (!state) return undefined;
+      if (state.is_ready === true) {
+        return state.in_budget === true
+          ? { waitMs: 0, isReserved: false }
+          : undefined;
+      }
+      const waitMs = Number(state.wait_ms);
+      if (maxWaitMs !== undefined && waitMs > maxWaitMs) return undefined;
+      return { waitMs, isReserved: false };
+    },
+
+    /** A request started. */
+    countStart: (id: string) =>
+      update(id, counted('starts', STARTS_WINDOW_SECONDS)),
+
+    async ownLimits(id: string): Promise<AccountOwnLimits | undefined> {
+      const [row] = await query(
+        `SELECT max_concurrent, requests_per_minute FROM ${accounts} WHERE id = $1`,
+        [id],
+      );
+      return (
+        row && {
+          maxConcurrent: row.max_concurrent as number | null,
+          requestsPerMinute: row.requests_per_minute as number | null,
+        }
+      );
     },
 
     setLoginLost: (id: string, loginVersion: number) =>
@@ -520,7 +641,34 @@ function toRow(row: Record<string, unknown>): AccountRow {
     disabledReason: row.disabled_reason as string | null,
     refreshedAt: toDate(row.refreshed_at),
     checkedAt: toDate(row.checked_at),
+    maxConcurrent: row.max_concurrent as number | null,
+    requestsPerMinute: row.requests_per_minute as number | null,
+    starts: counterOf(row, 'starts'),
+    rejections: counterOf(row, 'rejections'),
   };
+}
+
+function counterOf(row: Record<string, unknown>, column: string): Counter {
+  return {
+    at: toDate(row[`${column}_at`]),
+    current: Number(row[column] ?? 0),
+    before: Number(row[`${column}_before`] ?? 0),
+  };
+}
+
+/**
+ * `SET` clauses that count one event in the buckets of `column`: this
+ * bucket's count goes up, or a new bucket starts and the count of the
+ * bucket before it is kept when that was the last one.
+ */
+function counted(column: string, seconds: number): string {
+  const bucket = `to_timestamp(floor(extract(epoch from now()) / ${seconds}) * ${seconds})`;
+  const isCurrent = `${column}_at = ${bucket}`;
+  const isLast = `${column}_at = ${bucket} - interval '${seconds} seconds'`;
+  return `${column}_at = ${bucket},
+    ${column} = CASE WHEN ${isCurrent} THEN ${column} + 1 ELSE 1 END,
+    ${column}_before = CASE WHEN ${isCurrent} THEN ${column}_before
+      WHEN ${isLast} THEN ${column} ELSE 0 END`;
 }
 
 /** Some drivers return timestamps as strings. */

@@ -24,8 +24,9 @@ import {
 const apis = new Map<string, MockApi>();
 const networkFetch = window.fetch.bind(window);
 window.fetch = (input, init) =>
-  (typeof input === 'string' ? apis.get(input)?.handle(init) : undefined) ??
-  networkFetch(input, init);
+  (typeof input === 'string'
+    ? apis.get(input.split('?')[0] ?? input)?.handle(init)
+    : undefined) ?? networkFetch(input, init);
 
 function useMockApi(create: () => MockApi, key: string) {
   return useMemo(() => {

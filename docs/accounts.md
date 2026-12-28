@@ -134,9 +134,10 @@ const accounts = createAccounts({
   limits: {
     maxConcurrent: 8,
     requestsPerMinute: 150,
+    burstSeconds: 4,
     workloads: {
       interactive: { reserved: 2, priority: 10, maxWaitMs: 60_000 },
-      background: { maxConcurrent: 6, maxWaitMs: 300_000 },
+      background: { maxConcurrent: 6, maxWaitMs: 300_000, rateMultiplier: 0.3 },
     },
   },
 });
@@ -147,9 +148,16 @@ createAgent({
 });
 ```
 
-- `requestsPerMinute` spaces the starts evenly, after a burst of at most
-  `maxConcurrent` requests. Retries that the provider client makes inside one
-  request are not counted.
+- `requestsPerMinute` spaces the starts evenly, after a burst. Retries that
+  the provider client makes inside one request are not counted.
+- `burstSeconds` is how many seconds of the rate may start at once when the
+  account was idle: `4` lets ten requests of the 150 per minute start together.
+  Without it, the burst is `maxConcurrent` requests.
+- `rateMultiplier` gives a workload a share of `requestsPerMinute`: with `0.3`,
+  `background` starts at most 45 requests a minute, and the account's rate
+  still caps all workloads together. A request of the workload holds its slot
+  while it waits for the share, and takes the account's next start only then,
+  so the other workloads keep the starts before it. Above 1 it changes nothing.
 - After a `429`, new requests on the account wait until the pause ends.
 - The other options are those of [Concurrency limits](./concurrency.md). A wait that
   is longer than `maxWaitMs` or the run's `timeoutMs` fails the run with
@@ -157,8 +165,56 @@ createAgent({
 - If the agent has its own `concurrency`, each request needs a slot from both.
 - An agent that a tool starts gets its own account and uses the workload of its
   own `credentials()` call, unless [`subagents`](#subagents) says otherwise.
-- Every account gets the same limits. To change them, deploy the new values.
-  While old and new processes run together, each applies its own.
+- Every account gets the same limits, unless it has its own. To change the
+  common ones, deploy the new values. While old and new processes run
+  together, each applies its own. A request that already waits for a slot
+  keeps the limits of its process.
+
+### Limits of one account
+
+Give an account its own `maxConcurrent` or `requestsPerMinute` in place of the
+common ones. They are stored with the account, so every process applies them
+at its next request, also for the runs that already hold the account. A
+request that waits for a slot takes the new limits within a second, so a
+higher `maxConcurrent` serves the queue and a lower one holds it back:
+
+```ts
+await accounts.setLimits(accountId, { maxConcurrent: 2 }, { actor: user.id });
+```
+
+A limit that is omitted or `null` is the common one, so `{}` removes both. The
+account's `maxConcurrent` must still allow the `maxConcurrent` and `reserved`
+of the workloads. Each account shows its own limits in `limits`, and the
+change sends `account.limits_changed`.
+
+## Statistics
+
+`accounts.stats()` reports the requests of each account now:
+
+```ts
+for (const account of await accounts.stats()) {
+  console.log(account.name, account.active, account.queued);
+}
+```
+
+| Field                  | Meaning                                                                                                 |
+| ---------------------- | ------------------------------------------------------------------------------------------------------- |
+| `active`, `queued`     | Requests that hold a slot, running or waiting for the rate, and that wait for a slot. In all processes. |
+| `workloads`            | The same for each workload.                                                                             |
+| `maxConcurrent`        | The limit in force: the account's own, or the common one.                                               |
+| `requestsPerMinute`    | The rate in force. `null` without one.                                                                  |
+| `startedLastMinute`    | About how many requests started in the last 60 seconds, counted when their wait for the rate ended.     |
+| `rejectedLast5Minutes` | About how many `429` responses the package saw in the last five minutes.                                |
+
+Starts and `429` responses are counted in buckets of one and five minutes on
+the account's row, so the two numbers are estimates: the current bucket, plus
+the share of the one before it that the window still covers. Without `limits`,
+the fields that need them are `null`. Reading the stats is cheap, and it
+leaves no trace for accounts that never ran.
+
+The handler serves them at `GET ?view=stats`, and `useAccounts({ withStats: true })`
+loads them as `stats` with every refresh. The panel then shows the active and
+queued requests and the rate of each account.
 
 ## Subagents
 
@@ -335,13 +391,13 @@ the others. That process skips the account for five minutes.
 
 ## Events
 
-| Event                                                                                             | When                                         |
-| ------------------------------------------------------------------------------------------------- | -------------------------------------------- |
-| `account.quota_low`                                                                               | The account used 90 % of its quota.          |
-| `account.exhausted`, `account.login_lost`, `account.unreadable`                                   | The account stopped working.                 |
-| `account.recovered`                                                                               | It works again.                              |
-| `pool.empty`, `pool.recovered`                                                                    | No account can serve runs, or one can again. |
-| `account.added`, `account.imported`, `account.reconnected`, `account.enabled`, `account.disabled` | Someone changed it. Has `actor`.             |
+| Event                                                                                                                       | When                                         |
+| --------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| `account.quota_low`                                                                                                         | The account used 90 % of its quota.          |
+| `account.exhausted`, `account.login_lost`, `account.unreadable`                                                             | The account stopped working.                 |
+| `account.recovered`                                                                                                         | It works again.                              |
+| `pool.empty`, `pool.recovered`                                                                                              | No account can serve runs, or one can again. |
+| `account.added`, `account.imported`, `account.reconnected`, `account.enabled`, `account.disabled`, `account.limits_changed` | Someone changed it. Has `actor`.             |
 
 State changes are sent once across all processes. If `onEvent` rejects, the
 next check sends the event again. Keep an audit log by storing the events that
@@ -391,7 +447,7 @@ For an overview on another page, add the tile:
 | ---------------------- | ---------------------------------------------------------------------------------- |
 | `AccountsPanel`        | The whole page: summary, list, and dialogs, with loading, empty, and error states. |
 | `AccountsTile`         | A small overview for your dashboard, with a link to the page.                      |
-| `AccountRow`           | One account, a meter for each quota window. Offers to reconnect it when needed.    |
+| `AccountRow`           | One account, a meter for each quota window, its requests when limits are set.      |
 | `AccountSwitch`        | Turns an account on or off.                                                        |
 | `AccountStatusBadge`   | The status as a shape and text.                                                    |
 | `QuotaMeter`           | Quota left of one window, when it resets, and a mark for even use.                 |

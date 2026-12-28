@@ -10,7 +10,6 @@ import { formatDate } from '../components/format.js';
 import type {
   Account,
   AccountsAction,
-  AccountsSnapshot,
   DeviceLogin,
   LoginProgress,
 } from './protocol.js';
@@ -35,6 +34,12 @@ function Names({ endpoint }: { endpoint: string }) {
       </button>
     </>
   );
+}
+
+/** The own limits of the accounts, as JSON, with polling off. */
+function OwnLimits({ endpoint }: { endpoint: string }) {
+  const { accounts } = useAccounts({ endpoint, refreshIntervalMs: 0 });
+  return <span>{JSON.stringify(accounts.map(({ limits }) => limits))}</span>;
 }
 
 let started: Promise<unknown> | undefined;
@@ -360,11 +365,14 @@ describe('AccountsPanel', () => {
     await context.add('a');
     context.fake.quota.set('a', { usedPercent: 100, resetsAt: null });
     await context.accounts.check();
-    onSnapshot = async respond => {
-      const snapshot = (await (await respond()).json()) as AccountsSnapshot;
+    // Such a server answers every GET with the accounts.
+    onSnapshot = async () => {
+      const snapshot = await context.accounts.list();
       return Response.json({
         ...snapshot,
-        accounts: snapshot.accounts.map(({ quotas: _, ...account }) => account),
+        accounts: snapshot.accounts.map(
+          ({ quotas: _, limits: __, ...account }) => account,
+        ),
       });
     };
     await render(context);
@@ -375,6 +383,12 @@ describe('AccountsPanel', () => {
       'Quota left',
     ]);
     expect(text()).toContain('Blocks runs, reset unknown');
+
+    await settle(() => {
+      root.render(<OwnLimits endpoint="/api/accounts" />);
+    });
+    await until(() => text().startsWith('['));
+    expect(text()).toBe('[{"maxConcurrent":null,"requestsPerMinute":null}]');
   });
 
   it('shows a meter for each window, and which one blocks', async () => {
@@ -411,6 +425,40 @@ describe('AccountsPanel', () => {
     expect(text()).toContain(
       `Blocks runs until ${formatDate(shortReset.toISOString())}`,
     );
+  });
+
+  it('shows the requests of an account only when limits are set', async () => {
+    const unlimited = setup();
+    await unlimited.add('b');
+    await render(unlimited);
+    await until(() => text().includes('1 of 1 enabled accounts ready'));
+    expect(text()).not.toContain('active');
+
+    const context = setup({ limits: { maxConcurrent: 2 } });
+    await context.add('a');
+    const source = context.accounts.credentials();
+    if (typeof source === 'string' || source.type !== 'pool') throw new Error();
+    const lease = await source.pool.acquire({
+      provider: 'fake',
+      runId: 'run',
+      triedKeys: [],
+    });
+    await lease.concurrency?.limiter.acquire({
+      workload: undefined,
+      runId: 'run',
+      rootRunId: 'run',
+      parentRunId: undefined,
+      requestId: 'request',
+      metadata: {},
+      timeoutMs: undefined,
+      signal: new AbortController().signal,
+    });
+    await render(context, <AccountsPanel endpoint="/api/limited" />, {
+      '/api/limited': context,
+    });
+    await until(() => text().includes('1 of 2 active'));
+    expect(text()).toContain('0 queued');
+    expect(text()).toContain('1 per minute');
   });
 
   it('waits for the approval when the browser clock is ahead', async () => {
@@ -468,7 +516,7 @@ describe('AccountsPanel', () => {
       if (action !== 'poll_login') return response;
       const progress = (await response.json()) as LoginProgress;
       if (progress.status !== 'connected') return Response.json(progress);
-      const { quotas: _, ...account } = progress.account;
+      const { quotas: _, limits: __, ...account } = progress.account;
       return Response.json({ ...progress, account });
     };
     const connected: Account[] = [];
@@ -480,6 +528,10 @@ describe('AccountsPanel', () => {
     await until(() => connected.length > 0);
 
     expect(connected[0]?.quotas).toBeInstanceOf(Array);
+    expect(connected[0]?.limits).toEqual({
+      maxConcurrent: null,
+      requestsPerMinute: null,
+    });
   });
 
   it('stays connected when onConnected throws', async () => {
