@@ -7,7 +7,11 @@ import { normalizeCredentials, type CredentialPlan } from './credentials.js';
 import type { ConcurrencyOptions } from './concurrency.js';
 import { InvalidOptionError } from './errors.js';
 import { normalizeFiles } from './files.js';
-import { defaultRuntime, type RuncellRuntime } from './runtime.js';
+import {
+  defaultRuntime,
+  type RuncellRuntime,
+  type MessagesRunOptions,
+} from './runtime.js';
 import { resolveSandboxConfig, type SandboxConfig } from './sandbox.js';
 import { getSandboxInternals } from './sandbox-handle.js';
 import { getThreadInternals } from './thread.js';
@@ -408,7 +412,7 @@ export function createAgent<W extends string = never>(
 
   // Fold a validated `messages` history into the concrete prompt the runtime
   // expects; `prompt`-shaped options pass through unchanged.
-  const normalizeRunInput = (opts: RunInput): RunInput & { prompt: string } => {
+  const normalizeRunInput = (opts: RunInput): MessagesRunOptions => {
     if (opts.messages === undefined) {
       return opts as RunInput & { prompt: string };
     }
@@ -430,6 +434,11 @@ export function createAgent<W extends string = never>(
     return {
       ...opts,
       prompt: derived.prompt,
+      // A schema wraps the newest message in instructions that history does not
+      // repeat, so real turns would not be reusable from a prompt cache.
+      ...(derived.priorTurns && opts.schema === undefined
+        ? { priorTurns: derived.priorTurns }
+        : {}),
       ...(derived.files.length > 0
         ? { files: [...(opts.files ?? []), ...derived.files] }
         : {}),

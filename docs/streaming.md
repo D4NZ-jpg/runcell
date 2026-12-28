@@ -47,9 +47,14 @@ setup):
 
 ```ts
 export async function POST(req: Request): Promise<Response> {
-  const { messages } = await req.json();
+  const { tenantId } = await requireUser(req); // your own authentication
+  const { id, messages } = await req.json();
   return agent
-    .stream({ messages, signal: req.signal })
+    .stream({
+      messages,
+      conversationId: `${tenantId}:${id}`,
+      signal: req.signal,
+    })
     .toUIMessageStreamResponse();
 }
 ```
@@ -70,17 +75,36 @@ for custom transports.
 
 `messages` accepts the AI SDK `UIMessage` shape (`role` plus `text` and
 `file` parts). The last message must be a user message and becomes the
-prompt. Earlier user/assistant turns are replayed as conversation context.
-For durable server-side history, prefer [threads](./threads.md) and
+prompt. For durable server-side history, prefer [threads](./threads.md) and
 `prompt`.
+
+The model receives earlier messages as real user and assistant turns, so a
+provider can reuse its prompt cache for them. Neighboring messages with the same
+role are joined. Only text and attachment paths are sent: reasoning, tool calls,
+and tool results in earlier messages are left out. Runcell instead sends the
+whole history as one text transcript in front of the prompt when:
+
+- the history starts with an assistant message, has no assistant answer, or
+  contains a `system` message
+- the run has a `schema`
+- the conversation is estimated to fill more than half of the context window that
+  is left after Pi's compaction reserve (16,384 tokens by default)
+
+A slash command such as `/skill:name args` is expanded only when it is the only
+message in the history. Otherwise it is sent as plain text.
+
+**The client controls `messages`.** It can change or invent any message,
+including assistant messages, and those reach the model as its own earlier
+turns. Do not rely on this history for permissions or approvals. When the
+history must be trusted, keep it on the server with [threads](./threads.md) and
+accept only the new message from the client.
 
 Attachments (`file` parts with data URLs, the format `useChat` and
 assistant-ui send) on every user message are seeded into the run workspace
 under `attachments/`, so a document from an earlier turn stays available
 for the whole conversation — clients resend the full history on each
 request, so the bytes arrive every time. Attachment paths are stable
-across turns, the replayed context names each message's attachments by
-their path, and the prompt lists the last message's attachments. Vision
+across turns, and each message names its attachments by their path. Vision
 models can view seeded images. Remote `http(s)` URLs are rejected: fetch
 them in your application and inline the bytes. Each attachment is limited to 20 MB by default.
 Raise the limit with the `maxAttachmentBytes` run option. Attachments

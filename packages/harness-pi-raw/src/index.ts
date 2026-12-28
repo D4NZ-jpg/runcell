@@ -36,6 +36,7 @@ export type {
   PiProviderResponse,
 } from './pi-provider-gate';
 export type { PiEngineEvent } from './pi-telemetry';
+export type { PiPriorTurns } from './pi-prior-turns';
 export { isToolContent, toolContent, TOOL_CONTENT_TYPE } from './tool-content';
 export type {
   ToolContent,

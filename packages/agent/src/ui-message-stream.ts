@@ -1,3 +1,4 @@
+import type { PiPriorTurns } from '@local/harness-pi-raw';
 import { getRunUsage, InvalidOptionError } from './errors.js';
 import type {
   RunResult,
@@ -145,6 +146,53 @@ export interface UIChatRunInput {
   prompt: string;
   /** Attachments from every user message, seeded into the workspace. */
   files: { path: string; bytes: Uint8Array; mediaType?: string }[];
+  /**
+   * The same history as real user and assistant turns, or `undefined` when it
+   * cannot be sent that way. `prompt` always holds the complete transcript.
+   */
+  priorTurns?: PiPriorTurns;
+}
+
+/**
+ * Express a UI chat history as alternating turns that start with a user turn,
+ * which every provider accepts. Neighboring messages with the same role are
+ * joined. Returns `undefined` for histories this cannot represent:
+ *
+ * - it starts with an assistant message, which some providers reject
+ * - it contains a `system` message, which must not gain system authority
+ *   because clients send this history
+ * - it has no assistant answer: joining an old "/command" with the newest
+ *   message would run that command again
+ *
+ * A "/command" that is the only message also returns `undefined`, so that an
+ * attachment note cannot become its argument.
+ */
+function toPriorTurns(
+  messages: readonly { role: string; text: string }[],
+): PiPriorTurns | undefined {
+  const turns: { role: 'user' | 'assistant'; text: string }[] = [];
+  for (const { role, text } of messages) {
+    if (role !== 'user' && role !== 'assistant') {
+      return undefined;
+    }
+    const previous = turns.at(-1);
+    if (previous?.role === role) {
+      previous.text += `\n\n${text}`;
+    } else {
+      turns.push({ role, text });
+    }
+  }
+  const newest = turns.pop();
+  if (newest?.role !== 'user' || turns[0]?.role === 'assistant') {
+    return undefined;
+  }
+  if (
+    turns.length === 0 &&
+    (messages.length > 1 || newest.text.startsWith('/'))
+  ) {
+    return undefined;
+  }
+  return { turns, prompt: newest.text };
 }
 
 /** One `file` part of a UI chat history, as a run seeds it. */
@@ -212,6 +260,10 @@ export function uiChatMessageAttachments(
  * message is the task; earlier turns are replayed as conversation context in
  * the same format threads use for neutral replay.
  *
+ * `priorTurns` holds the same content as real turns. There, a message has the
+ * same text as the newest message and as history, so a provider can reuse its
+ * prompt cache on the next turn.
+ *
  * `file` parts (data URLs) on every user message become files under
  * `attachments/`, so documents from earlier turns stay visible for the whole
  * conversation — clients resend the full history on each request, so the
@@ -262,13 +314,14 @@ export function uiChatMessagesToRunInput(
           .join('\n')}`
       : undefined;
 
-  const prior = messages
-    .slice(0, -1)
+  const described = messages
     .map((message, messageIndex) => ({
       role: message.role,
       text: describe(message, messageIndex),
     }))
     .filter(message => message.text.trim().length > 0);
+  // `last` always has text or a file, so it is never filtered out above.
+  const prior = described.slice(0, -1);
   const lastText = uiChatMessageText(last);
 
   const speaker = { system: 'System', user: 'User', assistant: 'Assistant' };
@@ -282,7 +335,8 @@ export function uiChatMessagesToRunInput(
   const prompt = [transcript, lastText, attachmentNote]
     .filter((section): section is string => Boolean(section?.trim()))
     .join('\n\n');
-  return { prompt, files };
+  const priorTurns = toPriorTurns(described);
+  return { prompt, files, ...(priorTurns ? { priorTurns } : {}) };
 }
 
 /** Tools that are runcell plumbing, not conversation content. */
