@@ -49,7 +49,7 @@ export interface GrepEarlyStopInput {
   readonly ignoreCase: boolean;
   readonly glob: string | undefined;
   readonly limit: number;
-  /** Runs the same grep on `operands` and returns its stdout. */
+  /** Returns what `grep ... | head` prints for `operands`. */
   readonly search: (operands: readonly string[]) => Promise<string>;
 }
 
@@ -78,28 +78,29 @@ export async function grepFirstFiles(
   input: GrepEarlyStopInput,
 ): Promise<string | undefined> {
   if (/[*?[]/.test(input.targetPath)) return undefined;
+  // just-bash's grep prints its help for this pattern, even after `-e`.
+  if (input.pattern === '--help') return undefined;
   const walk = new GrepOrderWalk(input);
   if (!(await walk.has(MIN_TREE_FILES))) return undefined;
 
   let linesPerFile = await estimateLinesPerFile(input, walk);
-  let stdout = '';
-  let searched = 0;
-  // The second probe goes by what grep found in the first one.
+  // The second probe goes by what grep found in the first one. It starts over,
+  // because just-bash decodes an output as a whole: two outputs joined can
+  // differ from the output of one search.
   for (let probes = 0; probes < 2; probes += 1) {
     // A quarter to spare, because matches are not spread evenly.
     const end = Math.ceil((input.limit * 1.25) / linesPerFile);
     if (end > MAX_PROBE_FILES) return undefined;
     if (!(await walk.has(end * TREE_FILES_PER_PROBED_FILE))) return undefined;
-    const probe = walk.files.slice(searched, end);
+    const probe = walk.files.slice(0, end);
     const operands = probe.map(file => grepOperand(file.printedPath));
     if (!operands.every(operand => operand !== undefined)) return undefined;
     if (!(await isSmall(input.sandbox, probe))) return undefined;
 
-    stdout += await input.search(operands);
-    const found = scanLines(stdout, input.limit);
-    if (found.lines === input.limit) return stdout.slice(0, found.end);
-    searched = end;
-    linesPerFile = found.lines / searched;
+    const stdout = await input.search(operands);
+    const lines = stdout.split('\n').length - 1;
+    if (lines === input.limit) return stdout;
+    linesPerFile = lines / end;
   }
   return undefined;
 }
@@ -214,10 +215,13 @@ class GrepOrderWalk {
  * The operand that makes just-bash's grep read exactly this file and print this
  * path, or `undefined` when there is none. It globs the last segment of an
  * operand with `*`, `?` or `[`, knows no backslash escape and no `--`, and
- * strips quotes around a glob.
+ * strips quotes around a glob. just-bash also trims every line of a script,
+ * even inside quotes.
  */
 function grepOperand(printedPath: string): string | undefined {
-  if (printedPath.startsWith('-')) return undefined;
+  if (printedPath.startsWith('-') || printedPath.includes('\n')) {
+    return undefined;
+  }
   if (!/[*?[]/.test(printedPath)) return printedPath;
   const nameStart = printedPath.lastIndexOf('/') + 1;
   const directory = printedPath.slice(0, nameStart);
@@ -281,20 +285,4 @@ function countLinesWithAny(
     start = end + 1;
   }
   return lines;
-}
-
-/** Counts up to `limit` lines of `text` and finds where the last one ends. */
-function scanLines(
-  text: string,
-  limit: number,
-): { lines: number; end: number } {
-  let lines = 0;
-  let end = 0;
-  while (lines < limit) {
-    const newline = text.indexOf('\n', end);
-    if (newline === -1) break;
-    lines += 1;
-    end = newline + 1;
-  }
-  return { lines, end };
 }

@@ -39,6 +39,7 @@ export interface PiRemoteOps {
       literal?: boolean;
       context?: number;
       limit?: number;
+      signal?: AbortSignal;
     },
   ): Promise<string>;
   exec(
@@ -236,6 +237,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       literal?: boolean;
       context?: number;
       limit?: number;
+      signal?: AbortSignal;
     },
   ): Promise<string> => {
     const remotePath = options.paths.toSandboxPath(input.path ?? '.');
@@ -261,10 +263,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
         ? ['-C', String(input.context)]
         : []),
     ];
-    // GNU grep omits the name of a single file; a second operand restores it.
-    // The virtual sandbox's grep has no -H.
-    const grepCommand = (operands: readonly string[]): string =>
-      `grep ${flags.map(shellQuote).join(' ')} -e ${shellQuote(pattern)} ${operands.map(shellQuote).join(' ')} /dev/null`;
+    const grepCommand = `grep ${flags.map(shellQuote).join(' ')} -e ${shellQuote(pattern)}`;
     const firstLines = options.stopGrepEarly
       ? await grepFirstFiles({
           sandbox: options.sandbox,
@@ -276,13 +275,20 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
           glob: input.glob,
           limit,
           search: async operands => {
-            const { stdout } = await runShell(grepCommand(operands), {
-              cwd: options.paths.sandboxWorkDir,
-            });
+            input.signal?.throwIfAborted();
+            // No /dev/null here: just-bash keeps what is written to it, and its
+            // grep prints file names for `-r` even with a single file.
+            const { stdout } = await runShell(
+              `${grepCommand} ${operands.map(shellQuote).join(' ')} | head -n ${limit}`,
+              { cwd: options.paths.sandboxWorkDir },
+            );
             return stdout;
           },
         })
       : undefined;
+    if (options.stopGrepEarly) input.signal?.throwIfAborted();
+    // GNU grep omits the name of a single file; a second operand restores it.
+    // The virtual sandbox's grep has no -H.
     const result =
       firstLines !== undefined
         ? { exitCode: 0, stdout: firstLines, stderr: '' }
@@ -290,7 +296,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
             [
               `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_GREP_NOT_FOUND__"; exit 2; fi`,
               `cd ${shellQuote(options.paths.sandboxWorkDir)}`,
-              `{ ${grepCommand([targetPath])}; grep_status=$?; printf '\\n__PI_GREP_EXIT__%s\\n' "$grep_status" >&2; } | head -n ${limit}`,
+              `{ ${grepCommand} ${shellQuote(targetPath)} /dev/null; grep_status=$?; printf '\\n__PI_GREP_EXIT__%s\\n' "$grep_status" >&2; } | head -n ${limit}`,
             ].join('; '),
           );
 

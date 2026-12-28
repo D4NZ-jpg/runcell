@@ -5,7 +5,7 @@
  */
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
-import { Sandbox as JustBash } from 'just-bash';
+import { InMemoryFs, Sandbox as JustBash } from 'just-bash';
 import { describe, expect, it, vi } from 'vitest';
 import { createAgent } from './create-agent.js';
 import {
@@ -284,6 +284,25 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
   });
 });
 
+/** Run `hook` before every call of a method; `vi.restoreAllMocks` undoes it. */
+function beforeEachCall(
+  prototype: object,
+  method: string,
+  hook: (args: unknown[]) => void,
+): void {
+  type Method = (...args: unknown[]) => unknown;
+  const methods = prototype as Record<string, Method>;
+  const original = methods[method];
+  if (!original) throw new Error(`no method ${method}`);
+  vi.spyOn(methods, method).mockImplementation(function (
+    this: unknown,
+    ...args
+  ) {
+    hook(args);
+    return Reflect.apply(original, this, args);
+  });
+}
+
 describe('grep tool per sandbox type (end to end)', { timeout: 30_000 }, () => {
   /** The grep commands just-bash gets while Pi's grep tool searches a tree. */
   async function grepCommands(sandbox: Sandbox): Promise<{
@@ -351,4 +370,58 @@ describe('grep tool per sandbox type (end to end)', { timeout: 30_000 }, () => {
     );
     expect(withPath).toEqual(custom);
   });
+
+  it.each([
+    ['sample', 0],
+    ['search of the first files', 1],
+    ['search of the whole tree', 2],
+  ])(
+    'starts no further search when aborted during the %s',
+    async (_, abortedSearch) => {
+      const sandbox = await createVirtualSandbox();
+      const abort = new AbortController();
+      const toolResults: string[] = [];
+      let searches = 0;
+      try {
+        for (let index = 0; index < 120; index += 1) {
+          await sandbox.writeFile(`src/f${index}.ts`, 'const value = 1;\n');
+        }
+        beforeEachCall(JustBash.prototype, 'runCommand', args => {
+          if (!JSON.stringify(args).includes("grep '-r'")) return;
+          searches += 1;
+          if (searches === abortedSearch) {
+            abort.abort(new Error('caller left'));
+          }
+        });
+        beforeEachCall(InMemoryFs.prototype, 'readFileBuffer', ([path]) => {
+          if (abortedSearch === 0 && String(path).endsWith('.ts')) {
+            abort.abort(new Error('caller left'));
+          }
+        });
+        const agent = createAgent({
+          model: 'fake/model',
+          pi: {
+            extensions: [
+              toolCallingProvider(
+                // The word is common, but the pattern matches nothing.
+                [{ name: 'grep', arguments: { pattern: 'const$', limit: 10 } }],
+                toolResults,
+              ),
+            ],
+          },
+        });
+        await expect(
+          agent.run({ prompt: 'go', sandbox, signal: abort.signal }),
+        ).rejects.toThrow('caller left');
+        expect(searches).toBe(abortedSearch);
+        await expect(
+          agent.run({ prompt: 'again', sandbox }),
+        ).resolves.toMatchObject({ finishReason: 'stop' });
+        expect(toolResults.at(-1)).toContain('No matches found');
+      } finally {
+        vi.restoreAllMocks();
+        await sandbox.destroy();
+      }
+    },
+  );
 });

@@ -144,6 +144,8 @@ const TREES: Record<string, Record<string, string | Uint8Array>> = {
   },
   'names a shell could misread': {
     'new\nline.ts': 'const newline\n',
+    'new\n  indented.ts': 'const indented\n',
+    'new\n\ttabbed.ts': 'const tabbed\n',
     "it's $HOME `x`.ts": 'const quotes\n',
     'back\\slash.ts': 'const backslash\n',
     ' padded .ts': 'const padded\n',
@@ -156,10 +158,44 @@ const TREES: Record<string, Record<string, string | Uint8Array>> = {
   },
 };
 
-describe.each(Object.entries(TREES))('grep early stop with %s', (_, extra) => {
+/** What a run may leave behind before it searches. */
+const EARLIER_COMMANDS: Record<string, string> = {
+  'output sent to devices and other directories': `
+    for i in $(seq 150); do echo "const RARE SOMETIMES end"; done > /dev/null
+    echo 'const appended' >> /dev/null
+    echo 'const out' > /dev/stdout
+    echo 'const err' > /dev/stderr
+    echo 'const tmp' > /tmp/a.ts
+    echo 'const rc' > .bashrc
+    cd /tmp`,
+  'files moved, removed, linked and encoded differently': `
+    cd src/d0
+    cp f1.ts ../a-copy.ts
+    rm f2.ts
+    mv f3.ts ../../a-moved.ts
+    ln f4.ts a-hard.ts
+    ln -s src/d1 ../../z-link
+    printf 'const caf\\351\\n' > a-latin1.ts
+    printf 'const caf\\303\\251\\n' > a-utf8.ts
+    printf 'const \\351 \\342\\200\\224\\n' > f39-mixed.ts`,
+};
+
+describe.each([
+  ...Object.entries(TREES).map(([name, files]) => ({ name, files, earlier: '' })),
+  ...Object.entries(EARLIER_COMMANDS).map(([name, earlier]) => ({
+    name,
+    files: {},
+    earlier,
+  })),
+])('grep early stop with $name', ({ files, earlier }) => {
   let sandbox: Experimental_SandboxSession;
   beforeAll(async () => {
-    sandbox = await createTree(extra);
+    sandbox = await createTree(files);
+    const { exitCode } = await sandbox.run({
+      command: earlier,
+      workingDirectory: WORK_DIR,
+    });
+    expect(exitCode).toBe(0);
   });
 
   it('returns what the whole search returns', async () => {
@@ -219,6 +255,83 @@ describe('grep early stop', () => {
     expect(early.commands).toHaveLength(2);
     expect(early.commands[1]).toBe(whole.commands[0]);
   });
+
+  /** 100 files that sort first; only the first one has many matches. */
+  const UNEVEN = Object.fromEntries(
+    Array.from({ length: 100 }, (_, index) => [
+      `a${String(index).padStart(3, '0')}.ts`,
+      'uneven\n'.repeat(index === 0 ? 12 : 1),
+    ]),
+  );
+
+  it.each([
+    ['fill the limit of the first probe', 100, 100],
+    ['fall between two probes', 15, 50],
+  ])(
+    'ignores lines stored in /dev/null that would %s',
+    async (_, storedLines, limit) => {
+      // In just-bash, /dev/null is a file that keeps what is written to it.
+      const sandbox = await createTree(UNEVEN);
+      await sandbox.run({
+        command: `for i in $(seq ${storedLines}); do echo "uneven stored"; done > /dev/null`,
+        workingDirectory: WORK_DIR,
+      });
+      const whole = await commandsOf(sandbox, false, 'uneven', { limit });
+      const early = await commandsOf(sandbox, true, 'uneven', { limit });
+      expect(whole.output).not.toContain('/dev/null');
+      expect(early.output).toBe(whole.output);
+    },
+  );
+
+  it('relies on a grep that names even a single file', async () => {
+    const sandbox = await createTree();
+    const { stdout } = await sandbox.run({
+      command: "grep -r -n -m 1 -E -e 'const' 'src/d0/f0.md' | head -n 1",
+      workingDirectory: WORK_DIR,
+    });
+    expect(stdout).toBe('src/d0/f0.md:1:const value0 = 0;\n');
+  });
+
+  it('returns the help of grep once for the pattern --help', async () => {
+    const sandbox = await createTree({ 'a.md': 'help\n'.repeat(12) });
+    for (const limit of [20, 40]) {
+      const whole = await commandsOf(sandbox, false, '--help', { limit });
+      expect(await commandsOf(sandbox, true, '--help', { limit })).toEqual(
+        whole,
+      );
+    }
+  });
+
+  // just-bash decodes an output once more when all its characters are below 256,
+  // so a line prints differently depending on the lines it is printed with.
+  it.each([
+    [
+      'one probe',
+      'uneven é',
+      20,
+      { 'a001.ts': 'uneven\n'.repeat(10), 'a002.ts': 'uneven —\n' },
+    ],
+    [
+      'two probes',
+      'uneven Ã©',
+      50,
+      { 'a006.ts': `uneven —\n${'uneven\n'.repeat(40)}` },
+    ],
+  ])(
+    'decodes the lines of %s like the whole search',
+    async (_, firstLine, limit, files) => {
+      const sandbox = await createTree({
+        ...UNEVEN,
+        'a000.ts': `uneven Ã©\n${'uneven\n'.repeat(11)}`,
+        ...files,
+      });
+      const whole = await commandsOf(sandbox, false, 'uneven', { limit });
+      const early = await commandsOf(sandbox, true, 'uneven', { limit });
+      expect(whole.output.split('\n')[0]).toBe(`a000.ts:1:${firstLine}`);
+      expect(early.output).toBe(whole.output);
+      expect(early.commands).not.toContain(whole.commands[0]);
+    },
+  );
 
   it('leaves symlinks to the whole search', async () => {
     const sandbox = await createTree();

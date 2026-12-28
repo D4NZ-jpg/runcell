@@ -1990,8 +1990,11 @@ function buildBuiltinToolDefinition(input: {
           context: Type.Optional(Type.Number()),
           limit: Type.Optional(Type.Number()),
         }),
-        async execute(_toolCallId, params) {
-          const out = await input.remoteOps.grepFiles(params.pattern, params);
+        async execute(_toolCallId, params, signal) {
+          const out = await input.remoteOps.grepFiles(params.pattern, {
+            ...params,
+            ...(signal ? { signal } : {}),
+          });
           return asPiToolResult(out);
         },
       });
