@@ -707,7 +707,13 @@ async function runAttemptInWorkDir({
       // A caller cancellation that wins the race stays authoritative. If the
       // validated submission arrived first, preserve it and stop only the
       // active Pi turn with the adapter's silent terminal reason.
-      if (runOptions.signal?.aborted || submission.hasValue) {
+      // Before a submission only a failed read-back aborts the turn itself, and
+      // that fails the run.
+      if (
+        runOptions.signal?.aborted ||
+        activeTurnAbortController?.signal.aborted ||
+        submission.hasValue
+      ) {
         return;
       }
       submission.data = data;
@@ -915,6 +921,10 @@ async function runAttemptInWorkDir({
       let streamThrown: unknown;
       let didStreamThrow = false;
       const readBack = { failed: false };
+      let endFailedReadBack!: () => void;
+      const readBackFailure = new Promise<void>(resolve => {
+        endFailedReadBack = resolve;
+      }).then(() => fileChanges.settled());
       const fileChanges = createFileChangeReader({
         sandboxContext,
         changedFiles,
@@ -925,6 +935,9 @@ async function runAttemptInWorkDir({
         onFailure(error) {
           readBack.failed = true;
           turnAbortController.abort(error);
+          // After a caller abort the turn has to end first: only then can the
+          // thread keep the interrupted conversation.
+          if (!runOptions.signal?.aborted) endFailedReadBack();
         },
       });
       const readStream = async () => {
@@ -971,8 +984,12 @@ async function runAttemptInWorkDir({
       };
       try {
         // The run needs every changed file. A failed read ended the turn, so it
-        // replaces whatever the stream threw after it.
-        await readStream().finally(() => fileChanges.settled());
+        // replaces whatever the stream threw after it. It also ends the run when
+        // the stream does not end, because a tool in Pi ignores the abort.
+        await Promise.race([
+          readStream().finally(() => fileChanges.settled()),
+          readBackFailure,
+        ]);
       } catch (error) {
         streamThrown = error;
         didStreamThrow = true;

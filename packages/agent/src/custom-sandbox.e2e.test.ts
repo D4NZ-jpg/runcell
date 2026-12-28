@@ -791,7 +791,7 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
 
     /**
      * An agent that makes the calls of `steps` on a provider with 16 file calls
-     * at once, whose reads of files that a tool has written go through
+     * at once by default, whose reads of files that a tool has written go through
      * `onReadBack`.
      */
     function createReadBackAgent(
@@ -800,13 +800,22 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
         path: string,
         read: () => PromiseLike<Uint8Array | null>,
       ) => Promise<Uint8Array | null>,
+      {
+        maxConcurrentFileCalls = 16,
+        tools,
+        extensions = [],
+      }: {
+        maxConcurrentFileCalls?: number;
+        tools?: Parameters<typeof createAgent>[0]['tools'];
+        extensions?: ExtensionFactory[];
+      } = {},
     ) {
       const written = new Set<string>();
       return createAgent({
         model: 'fake/model',
         sandbox: {
           type: 'custom',
-          maxConcurrentFileCalls: 16,
+          maxConcurrentFileCalls,
           provider: customProvider(session =>
             overrideMethod(
               overrideWrites(session, async (input, write) => {
@@ -821,7 +830,8 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
             ),
           ),
         },
-        pi: { extensions: [toolCallingProvider(steps, [])] },
+        tools,
+        pi: { extensions: [toolCallingProvider(steps, []), ...extensions] },
       });
     }
 
@@ -1005,6 +1015,142 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
       expect(failure).toBeInstanceOf(TurnError);
       expect((failure as TurnError).cause).toBe(lost);
       expect(finished).toEqual([]);
+    });
+
+    it.each([1, 16])(
+      'accepts no submission after a failed read ended the turn, with maxConcurrentFileCalls %i',
+      async maxConcurrentFileCalls => {
+        const lost = new Error('connection lost');
+        let startValidation!: () => void;
+        const validating = new Promise<void>(resolve => {
+          startValidation = resolve;
+        });
+        let endTurn!: () => void;
+        const turnEnded = new Promise<void>(resolve => {
+          endTurn = resolve;
+        });
+        const finished: unknown[] = [];
+        const failure = await createReadBackAgent(
+          [
+            [
+              { name: 'watchTurn', arguments: {} },
+              writeCall('lost.txt', 'one'),
+              { name: 'submitResult', arguments: { answer: 42 } },
+            ],
+          ],
+          async () => {
+            await validating;
+            throw lost;
+          },
+          {
+            maxConcurrentFileCalls,
+            tools: {
+              watchTurn: {
+                description: 'Returns when the turn is aborted.',
+                schema: z.object({}),
+                execute: (_input, context) => {
+                  context?.abortSignal.addEventListener('abort', endTurn);
+                  return turnEnded;
+                },
+              },
+            },
+          },
+        )
+          .run({
+            prompt: 'go',
+            schema: z.object({ answer: z.number() }).refine(async () => {
+              startValidation();
+              await turnEnded;
+              return true;
+            }),
+            events: { onFinish: event => finished.push(event) },
+          })
+          .catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(TurnError);
+        expect((failure as TurnError).cause).toBe(lost);
+        expect(finished).toEqual([]);
+      },
+    );
+
+    it.each([1, 16])(
+      'fails the run after a failed read while a Pi tool ignores the abort, with maxConcurrentFileCalls %i',
+      async maxConcurrentFileCalls => {
+        const lost = new Error('connection lost');
+        let startTool!: () => void;
+        const toolStarted = new Promise<void>(resolve => {
+          startTool = resolve;
+        });
+        let inFlight = 0;
+        const failure = await createReadBackAgent(
+          [
+            [writeCall('lost.txt', 'one'), writeCall('slow.txt', 'two')],
+            { name: 'stuck', arguments: {} },
+          ],
+          async (filePath, read) => {
+            inFlight += 1;
+            try {
+              // With a limit of 1 the stream waits for this read.
+              if (maxConcurrentFileCalls > 1) await toolStarted;
+              await sleep(filePath.endsWith('/lost.txt') ? 50 : 150);
+              if (filePath.endsWith('/lost.txt')) throw lost;
+              return await read();
+            } finally {
+              inFlight -= 1;
+            }
+          },
+          {
+            maxConcurrentFileCalls,
+            extensions: [
+              pi => {
+                pi.registerTool({
+                  name: 'stuck',
+                  label: 'stuck',
+                  description: 'Never returns.',
+                  parameters: { type: 'object', properties: {} } as never,
+                  execute: () => {
+                    startTool();
+                    return new Promise<never>(() => undefined);
+                  },
+                });
+              },
+            ],
+          },
+        )
+          .run({ prompt: 'go' })
+          .catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(TurnError);
+        expect((failure as TurnError).cause).toBe(lost);
+        // The reads that had started are over before the sandbox is disposed.
+        expect(inFlight).toBe(0);
+      },
+      10_000,
+    );
+
+    it('keeps the interrupted conversation when the caller leaves during the read-back', async () => {
+      const abort = new AbortController();
+      const thread = createThread();
+      const failure = await createReadBackAgent(
+        [writeCall('note.txt', 'one'), 'hang'],
+        () =>
+          new Promise((_resolve, reject) => {
+            abort.signal.addEventListener('abort', () => {
+              reject(new Error('read aborted'));
+            });
+            setTimeout(() => {
+              abort.abort(new Error('caller left'));
+            }, 50);
+          }),
+      )
+        .run({ prompt: 'go', thread, signal: abort.signal })
+        .catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(TurnError);
+
+      const toolResults: string[] = [];
+      await createAgent({
+        model: 'fake/model',
+        pi: { extensions: [toolCallingProvider([], toolResults)] },
+      }).run({ prompt: 'go on', thread });
+      expect(toolResults).toEqual([expect.stringContaining('Wrote note.txt')]);
     });
 
     it('rejects with the abort reason when the caller leaves during the read-back', async () => {
