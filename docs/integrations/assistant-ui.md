@@ -13,7 +13,7 @@ One route handler:
 import { createAgent } from 'runcell';
 
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   tools: {/* host tools */},
 });
 

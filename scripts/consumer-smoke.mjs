@@ -136,7 +136,7 @@ const limiter = createConcurrencyLimiter({
   workloads: { interactive: { reserved: 1 }, background: {} },
 });
 const limited = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   concurrency: { limiter, workload: 'background' },
 });
 void limited.run({ prompt: 'go', concurrency: { workload: 'interactive' } });

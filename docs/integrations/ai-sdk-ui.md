@@ -11,7 +11,7 @@ backend. No adapter is needed.
 // app/api/chat/route.ts
 import { createAgent } from 'runcell';
 
-const agent = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const agent = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 
 export async function POST(req: Request): Promise<Response> {
   const { messages } = await req.json();

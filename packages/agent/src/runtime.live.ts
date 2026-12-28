@@ -22,7 +22,7 @@ describe('live runtime smoke', () => {
       const fileChanges: ChangedFile[] = [];
       const agent = createAgent({
         model:
-          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-4-5',
+          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6',
         credentials: credentialsFromEnv(),
         events: {
           onFileChange: file => fileChanges.push(file),
@@ -60,7 +60,7 @@ describe('live runtime smoke', () => {
     async () => {
       const agent = createAgent({
         model:
-          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-4-5',
+          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6',
         credentials: credentialsFromEnv(),
       });
       const sandbox = await createVirtualSandbox();
@@ -101,7 +101,7 @@ describe('live runtime smoke', () => {
     async () => {
       const agent = createAgent({
         model:
-          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-4-5',
+          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6',
         credentials: credentialsFromEnv(),
       });
       const sandbox = await createVirtualSandbox();
@@ -138,7 +138,7 @@ describe('live runtime smoke', () => {
     async () => {
       const agent = createAgent({
         model:
-          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-4-5',
+          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6',
         credentials: credentialsFromEnv(),
       });
 

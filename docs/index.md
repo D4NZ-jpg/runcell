@@ -44,7 +44,7 @@ the reply.
 import { createAgent } from 'runcell';
 import { z } from 'zod';
 
-const agent = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const agent = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 
 const review = await agent.run({
   prompt: 'Review index.ts and report the risks you find.',

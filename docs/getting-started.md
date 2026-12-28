@@ -35,7 +35,7 @@ environment.
 
 ```ts
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: 'local',
 });
 ```
@@ -44,7 +44,7 @@ For production, omit `credentials` and provider keys are read from environment
 variables such as `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`:
 
 ```ts
-const agent = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const agent = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 ```
 
 All modes (subscriptions, API keys, shared stores, custom directories) are
@@ -57,8 +57,8 @@ the same model id exists under several providers, qualify it to pin the one
 you hold credentials for:
 
 ```ts
-createAgent({ model: 'anthropic/claude-sonnet-4-5' });
-createAgent({ model: 'openai-codex/gpt-5.5' }); // provider-qualified
+createAgent({ model: 'anthropic/claude-sonnet-5-6' });
+createAgent({ model: 'openai-codex/gpt-6-sol' }); // provider-qualified
 ```
 
 ## First run: a plain turn
@@ -69,7 +69,7 @@ Without a schema, the model's text is the output:
 import { createAgent } from 'runcell';
 
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: 'local',
 });
 
@@ -94,7 +94,7 @@ import { createAgent } from 'runcell';
 import { z } from 'zod';
 
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: 'local',
 });
 

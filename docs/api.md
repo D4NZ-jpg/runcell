@@ -9,7 +9,7 @@ callbacks. Create one per process and reuse it across runs.
 
 ```ts
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   systemPrompt: 'Be concise.',
   credentials: 'local',
   tools: { lookupCustomer },
@@ -20,7 +20,7 @@ const agent = createAgent({
 
 | Option         | Type                             | Description                                                                                                                            |
 | -------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`        | `string`                         | Model id, display name, or provider-qualified id (`openai-codex/gpt-5.5`). Required.                                                   |
+| `model`        | `string`                         | Model id, display name, or provider-qualified id (`openai-codex/gpt-6-sol`). Required.                                                 |
 | `systemPrompt` | `string`                         | Persistent system prompt: system role, re-applied every turn, survives thread resume.                                                  |
 | `credentials`  | `Credentials`                    | Credential source, or an array tried in order as a fallback chain. Defaults to `{ type: 'env' }`. See [Credentials](./credentials.md). |
 | `tools`        | `Record<string, ToolDefinition>` | Host functions the agent can call. See [Files, tools, and events](./files-tools-events.md).                                            |

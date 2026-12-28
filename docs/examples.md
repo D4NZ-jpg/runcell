@@ -25,7 +25,7 @@ Example environment variables:
 
 ```txt
 RUNCELL_EXAMPLE_CREDENTIALS=local
-RUNCELL_EXAMPLE_MODEL=anthropic/claude-sonnet-4-5
+RUNCELL_EXAMPLE_MODEL=anthropic/claude-sonnet-5-6
 ```
 
 Supported example credential values:

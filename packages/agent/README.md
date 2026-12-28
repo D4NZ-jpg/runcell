@@ -11,7 +11,7 @@ snapshots serialize to JSON for application-managed persistence.
 import { createAgent, createThread } from 'runcell';
 import { z } from 'zod';
 
-const agent = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const agent = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 
 // A chat turn: no schema, the streamed text is the reply.
 const thread = createThread();
@@ -76,7 +76,7 @@ import { createAgent, createVirtualSandbox, createThread } from 'runcell';
 
 // Credentials default to environment variables; use 'local' on a dev machine.
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: 'local',
 });
 
@@ -113,8 +113,8 @@ await agent.run({ prompt, sandbox: { type: 'custom', provider } });
 same model exists under several providers:
 
 ```ts
-createAgent({ model: 'anthropic/claude-sonnet-4-5' });
-createAgent({ model: 'openai-codex/gpt-5.5' });
+createAgent({ model: 'anthropic/claude-sonnet-5-6' });
+createAgent({ model: 'openai-codex/gpt-6-sol' });
 ```
 
 ## Documentation

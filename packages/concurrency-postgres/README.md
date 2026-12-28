@@ -24,7 +24,7 @@ const claude = createPostgresConcurrencyLimiter({
 });
 
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   concurrency: { limiter: claude, workload: 'background' },
 });
 ```

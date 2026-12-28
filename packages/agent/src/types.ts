@@ -199,7 +199,7 @@ export interface PiOptions {
  * Options for {@link createAgent}.
  */
 export interface AgentOptions<W extends string = string> {
-  /** Model identifier, e.g. `anthropic/claude-sonnet-4-5` or `openai/gpt-5.1`. */
+  /** Model identifier, e.g. `anthropic/claude-sonnet-5-6` or `openai/gpt-5.1`. */
   model: string;
   /**
    * Persistent system prompt for this agent. Appended to the engine's
