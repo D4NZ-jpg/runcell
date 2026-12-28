@@ -191,7 +191,7 @@ const agent = createAgent({
 | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `onText`               | a text delta streams from the model                                                                                                                        |
 | `onToolCall`           | the agent invokes one of your tools                                                                                                                        |
-| `onToolResult`         | one of your tools returns                                                                                                                                  |
+| `onToolResult`         | one of your tools or a builtin tool returns                                                                                                                |
 | `onFileChange`         | the agent creates/modifies a workspace file                                                                                                                |
 | `onRepair`             | a repair turn starts (structured runs only)                                                                                                                |
 | `onFinish`             | a turn completes, with its finish reason                                                                                                                   |
@@ -200,6 +200,21 @@ const agent = createAgent({
 | `onEngineEvent`        | Pi schedules/finishes a retry or starts/ends compaction                                                                                                    |
 | `onCredentialFallback` | a credentials chain moves to its next source, or a pool moves the run to another login, with `from`, `to`, and `cause`                                     |
 | `onCredentialSelected` | a credential pool lends a login to the run, with `runId`, `parentRunId`, `provider`, `attempt`, `account`, and for a move the `previous` account and cause |
+
+### Output limits of the builtin tools
+
+The builtin `read` and `bash` tools return at most 2000 lines or 50 KB per call,
+whichever comes first. `read` keeps the start and accepts `offset` and `limit`
+to page through the rest. `bash` keeps the end. `grep` cuts each match line at
+500 characters. A trailing notice tells the model what was cut.
+
+`onToolResult`, `result.toUIMessageStream()`, and other tool-output consumers
+receive the same cut text as the model, not the full output. To get a whole file
+in your process, read it from the sandbox or the run's returned files.
+
+Runcell never cuts the results of your own tools. A large result goes to the
+model in full and is sent again on every later step, so return only what the
+model needs.
 
 ### Request usage and recovery telemetry
 

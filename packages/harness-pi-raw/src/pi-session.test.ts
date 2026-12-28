@@ -56,8 +56,19 @@ const piMock = vi.hoisted(() => {
   };
 });
 
-vi.mock('@earendil-works/pi-coding-agent', () => {
+vi.mock('@earendil-works/pi-coding-agent', async () => {
+  // The tool-output cap is Pi's real truncation contract; keep those helpers
+  // genuine so the notice text under test is what the model sees.
+  const actual = await vi.importActual<
+    typeof import('@earendil-works/pi-coding-agent')
+  >('@earendil-works/pi-coding-agent');
   return {
+    DEFAULT_MAX_BYTES: actual.DEFAULT_MAX_BYTES,
+    DEFAULT_MAX_LINES: actual.DEFAULT_MAX_LINES,
+    formatSize: actual.formatSize,
+    truncateHead: actual.truncateHead,
+    truncateLine: actual.truncateLine,
+    truncateTail: actual.truncateTail,
     ModelRuntime: {
       create: piMock.modelRuntimeCreate,
     },
@@ -1929,6 +1940,8 @@ describe('createPiSession', () => {
       'photo.jpeg': jpeg,
       'anim.gif': gif,
       'pic.webp': webp,
+      // Over both text caps of `read`, which must not cut an image.
+      'large.png': Buffer.concat([png, Buffer.alloc(60 * 1024, '\n')]),
       'notes.png': Buffer.from('plain text named like an image'),
       'huge.png': Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024)]),
     };
@@ -1972,6 +1985,7 @@ describe('createPiSession', () => {
       ['photo.jpeg', 'image/jpeg'],
       ['anim.gif', 'image/gif'],
       ['pic.webp', 'image/webp'],
+      ['large.png', 'image/png'],
     ] as const) {
       const bytes = files[name] ?? Buffer.alloc(0);
       expect(results[name], name).toEqual({
@@ -2053,6 +2067,230 @@ describe('createPiSession', () => {
     expect(fs.existsSync(hostWorkDir)).toBe(true);
     await session.doDestroy();
     expect(fs.existsSync(hostRoot)).toBe(false);
+  });
+
+  it('returns a read under the cap unchanged', async () => {
+    const sandbox = createSandboxSession();
+    const content = 'line 1\nline 2\nline 3\n';
+    vi.mocked(sandbox.readBinaryFile).mockImplementation(async ({ path }) =>
+      path.endsWith('/small.txt') ? Buffer.from(content) : undefined,
+    );
+    const text = await executeBuiltinTool({
+      sandbox,
+      name: 'read',
+      params: { file_path: 'small.txt' },
+    });
+    expect(text).toBe(content);
+  });
+
+  it('caps an oversized read at 50KB and tells the model how to continue', async () => {
+    const sandbox = createSandboxSession();
+    // 3000 lines x 40 bytes = 120 KB: the byte cap wins before the line cap.
+    const lines = Array.from({ length: 3000 }, (_, index) =>
+      `line ${String(index + 1).padStart(4, '0')}`.padEnd(39, '.'),
+    );
+    vi.mocked(sandbox.readBinaryFile).mockImplementation(async ({ path }) =>
+      path.endsWith('/big.txt')
+        ? Buffer.from(`${lines.join('\n')}\n`)
+        : undefined,
+    );
+    const text = await executeBuiltinTool({
+      sandbox,
+      name: 'read',
+      params: { file_path: 'big.txt' },
+    });
+    expect(Buffer.byteLength(text)).toBeLessThan(51_200 + 200);
+    expect(text.startsWith(`${lines[0]}\n${lines[1]}\n`)).toBe(true);
+    expect(text).toMatch(
+      /\n\n\[Showing lines 1-(\d+) of 3000 \(50\.0KB limit\)\. Use offset=(\d+) to continue\.\]$/,
+    );
+    const [, lastShown, nextOffset] =
+      /lines 1-(\d+) of 3000.*offset=(\d+)/.exec(text)!;
+    expect(Number(nextOffset)).toBe(Number(lastShown) + 1);
+    expect(text).toContain(lines[Number(lastShown) - 1]);
+    expect(text).not.toContain(lines[Number(lastShown)]);
+  });
+
+  it('pages a read with offset and limit', async () => {
+    const sandbox = createSandboxSession();
+    const lines = Array.from({ length: 10 }, (_, index) => `l${index + 1}`);
+    vi.mocked(sandbox.readBinaryFile).mockImplementation(async ({ path }) =>
+      path.endsWith('/paged.txt')
+        ? Buffer.from(`${lines.join('\n')}\n`)
+        : undefined,
+    );
+    const page = await executeBuiltinTool({
+      sandbox,
+      name: 'read',
+      params: { file_path: 'paged.txt', offset: 4, limit: 3 },
+    });
+    expect(page).toBe(
+      'l4\nl5\nl6\n\n[4 more lines in file. Use offset=7 to continue.]',
+    );
+    const tail = await executeBuiltinTool({
+      sandbox,
+      name: 'read',
+      params: { file_path: 'paged.txt', offset: 7 },
+    });
+    expect(tail).toBe('l7\nl8\nl9\nl10');
+  });
+
+  it('reports an offset past the end of the file', async () => {
+    const sandbox = createSandboxSession();
+    vi.mocked(sandbox.readBinaryFile).mockImplementation(async ({ path }) =>
+      path.endsWith('/short.txt') ? Buffer.from('a\nb\nc\n') : undefined,
+    );
+    const text = await executeBuiltinTool({
+      sandbox,
+      name: 'read',
+      params: { file_path: 'short.txt', offset: 4 },
+    });
+    expect(text).toBe('[File has 3 lines; offset 4 is past the end.]');
+  });
+
+  it('points a read at bash when a single line exceeds the cap', async () => {
+    const sandbox = createSandboxSession();
+    vi.mocked(sandbox.readBinaryFile).mockImplementation(async ({ path }) =>
+      path.endsWith('/bundle.js')
+        ? Buffer.from(`${'x'.repeat(60_000)}\nshort\n`)
+        : undefined,
+    );
+    const text = await executeBuiltinTool({
+      sandbox,
+      name: 'read',
+      params: { file_path: 'bundle.js' },
+    });
+    expect(text).toBe(
+      "[Line 1 is 58.6KB, exceeds 50.0KB limit. Use bash: sed -n '1p' bundle.js | head -c 51200]",
+    );
+  });
+
+  it('keeps the tail of oversized bash output and the exit code after the notice', async () => {
+    const sandbox = createSandboxSession();
+    const lines = Array.from({ length: 3000 }, (_, index) =>
+      `out ${String(index + 1).padStart(4, '0')}`.padEnd(39, '.'),
+    );
+    vi.mocked(sandbox.run).mockImplementation(async ({ command }) =>
+      command === 'cat big.txt'
+        ? { stdout: `${lines.join('\n')}\n`, stderr: '', exitCode: 1 }
+        : { stdout: '', stderr: '', exitCode: 0 },
+    );
+    const text = await executeBuiltinTool({
+      sandbox,
+      name: 'bash',
+      params: { command: 'cat big.txt' },
+    });
+    expect(Buffer.byteLength(text)).toBeLessThan(51_200 + 200);
+    expect(text.endsWith('\n\n(exit 1)')).toBe(true);
+    expect(text).toMatch(
+      /\n\n\[Showing lines (\d+)-3000 of 3000 \(50\.0KB limit\)\. Output was 117\.2KB; if the command is safe to repeat, rerun with head\/tail\/grep to see other parts\.\]\n\n\(exit 1\)$/,
+    );
+    const firstShown = Number(/Showing lines (\d+)-3000/.exec(text)![1]);
+    expect(text.startsWith(lines[firstShown - 1]!)).toBe(true);
+    expect(text).not.toContain(lines[firstShown - 2]!);
+  });
+
+  it('leaves bash output under the cap unchanged', async () => {
+    const sandbox = createSandboxSession();
+    vi.mocked(sandbox.run).mockImplementation(async ({ command }) =>
+      command === 'echo hi'
+        ? { stdout: 'hi\n', stderr: '', exitCode: 0 }
+        : { stdout: '', stderr: '', exitCode: 0 },
+    );
+    const text = await executeBuiltinTool({
+      sandbox,
+      name: 'bash',
+      params: { command: 'echo hi' },
+    });
+    // Same bytes as before the cap: only the ends are trimmed.
+    expect(text).toBe('hi\n\n\n(exit 0)');
+  });
+
+  it('never cuts a user tool result, however large', async () => {
+    const rows = Array.from({ length: 3000 }, (_, index) =>
+      `row ${index + 1}`.padEnd(39, '.'),
+    );
+    const text = `${rows.join('\n')}\n`;
+    expect(await executeUserTool(text)).toBe(text);
+
+    // Still valid JSON on the model side, well past the builtin cap.
+    const payload = { rows };
+    expect(await executeUserTool(payload)).toBe(JSON.stringify(payload));
+  });
+
+  it('returns read and bash output at the cap byte-for-byte', async () => {
+    const maxBytes = 50 * 1024;
+    const cases: Record<string, Buffer> = {
+      empty: Buffer.alloc(0),
+      'newline only': Buffer.from('\n'),
+      'no trailing newline': Buffer.from('a\nb'),
+      crlf: Buffer.from('a\r\nb\r\n'),
+      binary: Buffer.from([0x00, 0xff, 0xfe, 0x0a, 0x80, 0x00]),
+      'exactly 50 KB': Buffer.from('x'.repeat(maxBytes)),
+      '50 KB ending in a multibyte character': Buffer.from(
+        `${'x'.repeat(maxBytes - 4)}\u{1f600}`,
+      ),
+      'exactly 2000 lines': Buffer.from('l\n'.repeat(2000)),
+      '2000 lines without a trailing newline': Buffer.from(
+        `${'l\n'.repeat(1999)}l`,
+      ),
+      '2000 crlf lines': Buffer.from('l\r\n'.repeat(2000)),
+    };
+    for (const [label, content] of Object.entries(cases)) {
+      const decoded = content.toString('utf8');
+      const sandbox = createSandboxSession();
+      vi.mocked(sandbox.readBinaryFile).mockImplementation(async ({ path }) =>
+        path.endsWith('/file') ? content : undefined,
+      );
+      vi.mocked(sandbox.run).mockImplementation(async ({ command }) => ({
+        stdout: command === 'cat file' ? decoded : '',
+        stderr: '',
+        exitCode: 0,
+      }));
+      const read = await executeBuiltinTool({
+        sandbox,
+        name: 'read',
+        params: { file_path: 'file' },
+      });
+      expect(read, `read: ${label}`).toBe(decoded);
+      const bash = await executeBuiltinTool({
+        sandbox,
+        name: 'bash',
+        params: { command: 'cat file' },
+      });
+      expect(bash, `bash: ${label}`).toBe(`${decoded}\n\n(exit 0)`.trim());
+    }
+  });
+
+  it('points a read at bash when a binary line only exceeds the cap once decoded', async () => {
+    const sandbox = createSandboxSession();
+    // Each invalid byte decodes to the 3-byte U+FFFD: 30 KB raw, 90 KB decoded.
+    vi.mocked(sandbox.readBinaryFile).mockImplementation(async ({ path }) =>
+      path.endsWith('/blob.bin') ? Buffer.alloc(30 * 1024, 0xff) : undefined,
+    );
+    const text = await executeBuiltinTool({
+      sandbox,
+      name: 'read',
+      params: { file_path: 'blob.bin' },
+    });
+    expect(text).toBe(
+      "[Line 1 is 90.0KB, exceeds 50.0KB limit. Use bash: sed -n '1p' blob.bin | head -c 51200]",
+    );
+  });
+
+  it('sizes the cut bash line, not the blank lines after it', async () => {
+    const sandbox = createSandboxSession();
+    vi.mocked(sandbox.run).mockImplementation(async ({ command }) => ({
+      stdout: command === 'cat bundle.js' ? `${'x'.repeat(60_000)}\n\n` : '',
+      stderr: '',
+      exitCode: 0,
+    }));
+    const text = await executeBuiltinTool({
+      sandbox,
+      name: 'bash',
+      params: { command: 'cat bundle.js' },
+    });
+    expect(text).toContain('of line 1 (line is 58.6KB).');
   });
 
   it('unwinds the VFS mount and host tmpdir when initialization fails', async () => {
@@ -2386,6 +2624,86 @@ function replyingStream() {
     stream.push({ type: 'done', reason: 'stop', message } as never);
   });
   return stream;
+}
+
+async function executeBuiltinTool(input: {
+  sandbox: HarnessV1NetworkSandboxSession;
+  name: string;
+  params: Record<string, unknown>;
+}): Promise<string> {
+  piMock.session = createPiAgentSession();
+  const session = await createPiSession({
+    sessionId: `session-builtin-${input.name}`,
+    sandboxSession: input.sandbox,
+    sessionWorkDir: '/sandbox/work-builtin',
+    skills: [],
+    settings: {},
+    isResume: false,
+  });
+  const control = await session.doPromptTurn({
+    prompt: 'go',
+    tools: [],
+    emit: vi.fn(),
+  });
+  await control.done;
+  const tool = piMock.customTools.find(tool => tool.name === input.name);
+  if (!tool) throw new Error(`Expected ${input.name} tool.`);
+  const result = await tool.execute(
+    'tool-builtin',
+    input.params,
+    undefined,
+    undefined,
+    undefined as never,
+  );
+  await session.doDestroy();
+  const part = result.content[0];
+  if (result.content.length !== 1 || part?.type !== 'text') {
+    throw new Error('Expected a single text part.');
+  }
+  return part.text;
+}
+
+async function executeUserTool(output: unknown): Promise<string> {
+  const toolStarted = createDeferred<void>();
+  let resolvedToolResult: { content: { type: string; text?: string }[] } = {
+    content: [],
+  };
+  const prompt = vi.fn(async () => {
+    const tool = piMock.customTools.find(tool => tool.name === 'emit');
+    if (!tool) throw new Error('Expected emit tool.');
+    const toolResultPromise = tool.execute(
+      'tool-user',
+      {},
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    toolStarted.resolve();
+    resolvedToolResult = await toolResultPromise;
+  });
+  piMock.session = createPiAgentSession({ prompt });
+  const session = await createPiSession({
+    sessionId: 'session-user-tool-cap',
+    sandboxSession: createSandboxSession(),
+    sessionWorkDir: '/sandbox/work-user-tool-cap',
+    skills: [],
+    settings: {},
+    isResume: false,
+  });
+  const control = await session.doPromptTurn({
+    prompt: 'go',
+    tools: [{ name: 'emit' }] as HarnessV1ToolSpec[],
+    emit: vi.fn(),
+  });
+  await toolStarted.promise;
+  await control.submitToolResult({ toolCallId: 'tool-user', output });
+  await control.done;
+  await session.doDestroy();
+  const part = resolvedToolResult.content[0];
+  if (resolvedToolResult.content.length !== 1 || part?.type !== 'text') {
+    throw new Error('Expected a single text part.');
+  }
+  return part.text ?? '';
 }
 
 function createPiAgentSession(

@@ -361,6 +361,23 @@ describe('createPiRemoteOps.grepFiles', () => {
     const out = await env.ops.grepFiles('x', {});
     expect(out).toBe('No matches found');
   });
+
+  it('caps each match line at 500 chars and says so', async () => {
+    const longLine = `bundle.js:1:${'x'.repeat(2_000)}`;
+    const env = makeOps({
+      run: () => ({ stdout: `${longLine}\nsrc/a.ts:3:short hit\n` }),
+    });
+    const out = await env.ops.grepFiles('x', {});
+    expect(out).toBe(
+      `${longLine.slice(0, 500)}... [truncated]\nsrc/a.ts:3:short hit\n\n[Some lines truncated to 500 chars. Use read tool to see full lines]`,
+    );
+  });
+
+  it('leaves short match lines untouched', async () => {
+    const env = makeOps({ run: () => ({ stdout: 'src/a.ts:3:short hit\n' }) });
+    const out = await env.ops.grepFiles('x', {});
+    expect(out).toBe('src/a.ts:3:short hit');
+  });
 });
 
 describe('createPiRemoteOps.findFiles', () => {
@@ -428,4 +445,34 @@ describe('createPiRemoteOps.exec', () => {
       setTimeoutSpy.mockRestore();
     }
   });
+});
+
+describe('loading Pi', () => {
+  it('waits for the first grep output', async () => {
+    vi.resetModules();
+    const loaded = vi.fn();
+    vi.doMock('@earendil-works/pi-coding-agent', async importOriginal => {
+      loaded();
+      return importOriginal();
+    });
+    try {
+      const remoteOps = await import('./pi-remote-ops');
+      const { sandbox } = makeMockSandbox({
+        run: () => ({ stdout: `a.js:1:${'x'.repeat(600)}\n` }),
+      });
+      const ops = remoteOps.createPiRemoteOps({
+        sandbox,
+        paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
+      });
+      await ops.writeFile('a.txt', 'x');
+      expect(loaded).not.toHaveBeenCalled();
+
+      const output = await ops.grepFiles('x', {});
+      expect(output).toContain('[truncated]');
+      expect(loaded).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.doUnmock('@earendil-works/pi-coding-agent');
+      vi.resetModules();
+    }
+  }, 60_000);
 });

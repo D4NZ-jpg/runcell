@@ -29,9 +29,12 @@ const PI_BUILTIN_TOOLS = {
   read: commonTool('read', {
     nativeName: 'read',
     toolUseKind: 'readonly',
-    description: 'Read file contents.',
+    description:
+      'Read file contents (truncated to 2000 lines / 50KB; page with offset/limit).',
     inputSchema: z.object({
       file_path: z.string(),
+      offset: z.number().optional(),
+      limit: z.number().optional(),
     }),
   }),
   write: commonTool('write', {
