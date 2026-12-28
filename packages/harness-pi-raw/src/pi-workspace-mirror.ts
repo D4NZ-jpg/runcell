@@ -292,14 +292,3 @@ export async function syncHostWorkspaceFromSandbox(args: {
     }
   }
 }
-
-export async function writeHostWorkspaceFile(
-  hostWorkDir: string,
-  relativePath: string,
-  content: Buffer,
-): Promise<void> {
-  const normalizedPath = normalizeRelativePath(relativePath);
-  const hostPath = path.join(hostWorkDir, normalizedPath);
-  await mkdir(path.dirname(hostPath), { recursive: true });
-  await writeFile(hostPath, content);
-}

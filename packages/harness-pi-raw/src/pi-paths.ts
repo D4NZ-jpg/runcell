@@ -2,8 +2,6 @@ import { realpathSync } from 'node:fs';
 import path from 'node:path';
 
 export interface PiPathMapper {
-  /** The host-side mirror directory Pi reads/writes through the workspace VFS. */
-  readonly hostWorkDir: string;
   /** The sandbox-side working directory where tools actually operate. */
   readonly sandboxWorkDir: string;
   /**
@@ -12,11 +10,12 @@ export interface PiPathMapper {
    * if the path would escape the workspace.
    */
   toSandboxPath(inputPath: string): string;
-  /** Translate any path to its POSIX-relative form under `sandboxWorkDir`. */
+  /** Translate an absolute sandbox path to its form relative to `sandboxWorkDir`. */
   toRelativePath(inputPath: string): string;
 }
 
 export interface CreatePiPathMapperOptions {
+  /** The host-side mirror directory Pi reads/writes through the workspace VFS. */
   readonly hostWorkDir: string;
   readonly sandboxWorkDir: string;
 }
@@ -86,18 +85,10 @@ export function createPiPathMapper(
   };
 
   return {
-    hostWorkDir: normalizedHost,
     sandboxWorkDir: normalizedSandbox,
     toSandboxPath: toWorkspaceSandboxPath,
     toRelativePath(inputPath: string) {
-      const sandboxPath = path.posix.isAbsolute(inputPath)
-        ? path.posix.normalize(inputPath)
-        : path.posix.join(
-            normalizedSandbox,
-            inputPath.split(path.sep).join('/'),
-          );
-      const relative = path.posix.relative(normalizedSandbox, sandboxPath);
-      return relative || '.';
+      return path.posix.relative(normalizedSandbox, inputPath) || '.';
     },
   };
 }

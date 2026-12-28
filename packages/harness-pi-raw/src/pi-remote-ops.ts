@@ -11,23 +11,16 @@ export type PiRemoteFileChangeKind = 'create' | 'modify';
 export interface PiRemoteOpsOptions {
   readonly sandbox: Experimental_SandboxSession;
   readonly paths: PiPathMapper;
-  readonly env?: Record<string, string>;
   readonly onFileChange?: (
     event: PiRemoteFileChangeKind,
     relativePath: string,
-    content: Buffer,
   ) => void;
 }
 
 export interface PiRemoteOps {
-  readonly paths: PiPathMapper;
   readBuffer(inputPath: string): Promise<Buffer>;
   writeFile(inputPath: string, content: string): Promise<void>;
-  editFile(
-    inputPath: string,
-    oldText: string,
-    newText: string,
-  ): Promise<string>;
+  editFile(inputPath: string, oldText: string, newText: string): Promise<void>;
   listDirectory(inputPath?: string, limit?: number): Promise<string[]>;
   findFiles(
     pattern: string,
@@ -45,7 +38,6 @@ export interface PiRemoteOps {
       limit?: number;
     },
   ): Promise<string>;
-  access(inputPath: string): Promise<void>;
   exec(
     command: string,
     cwd: string,
@@ -108,7 +100,6 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       ...(input.cwd
         ? { workingDirectory: options.paths.toSandboxPath(input.cwd) }
         : {}),
-      ...(options.env ? { env: options.env } : {}),
       ...(input.signal ? { abortSignal: input.signal } : {}),
     });
 
@@ -146,7 +137,6 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     options.onFileChange?.(
       existed ? 'modify' : 'create',
       options.paths.toRelativePath(remotePath),
-      Buffer.from(content, 'utf8'),
     );
   };
 
@@ -154,7 +144,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     inputPath: string,
     oldText: string,
     newText: string,
-  ): Promise<string> => {
+  ): Promise<void> => {
     const current = (await readBuffer(inputPath)).toString('utf8');
     const index = current.indexOf(oldText);
     if (index === -1) {
@@ -164,7 +154,6 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       index + oldText.length,
     )}`;
     await writeFile(inputPath, updated);
-    return updated;
   };
 
   const listDirectory = async (
@@ -316,16 +305,12 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
   };
 
   return {
-    paths: options.paths,
     readBuffer,
     writeFile,
     editFile,
     listDirectory,
     findFiles,
     grepFiles,
-    async access(inputPath: string) {
-      await readBuffer(inputPath);
-    },
     async exec(command, cwd, input): Promise<{ exitCode: number | null }> {
       input.signal?.throwIfAborted();
       const controller = new AbortController();
