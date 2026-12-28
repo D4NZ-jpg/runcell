@@ -110,9 +110,7 @@ class MockSession {
     this.detachCount += 1;
     // Simulate Pi flushing its journal into the sandbox on detach: like Pi, a
     // turn appends to whatever journal was re-materialized, and the first
-    // turn of a new session writes the head. The resume state's session id
-    // lives in Pi's own namespace, distinct from the harness session id it
-    // was created with.
+    // turn of a new session writes the head.
     this.sandbox.files.set(
       JOURNAL_PATH,
       concatBytes(
@@ -124,7 +122,6 @@ class MockSession {
       type: 'resume-session',
       harnessId: 'pi',
       specificationVersion: 'harness-v1',
-      sessionId: `pi-${this.sessionId}`,
       data: { sessionFileName: 'session.jsonl' },
     });
   }
@@ -313,8 +310,10 @@ describe('thread continuation lifecycle', () => {
     expect(second?.createSessionCalls[0]?.resumeFrom).toEqual(
       continuation?.resume,
     );
-    expect(second?.createSessionCalls[0]?.sessionId).toBe(
-      `pi-${first?.createSessionCalls[0]?.sessionId ?? ''}`,
+    // Copies of a thread can run at once, so no run reuses a session id.
+    expect(second?.createSessionCalls[0]?.sessionId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(second?.createSessionCalls[0]?.sessionId).not.toBe(
+      first?.createSessionCalls[0]?.sessionId,
     );
     expect(second?.streamCalls[0]?.prompt).toBe('second');
 
@@ -545,8 +544,7 @@ describe('thread continuation lifecycle', () => {
 
     const [first, second] = state.instances;
     expect(first?.createSessionCalls[0]?.sessionId).toBe(token);
-    // The resumed run must stay in the handle's pinned workspace instead of
-    // following the continuation's Pi-internal session id — otherwise its file
+    // The resumed run must stay in the handle's pinned workspace, or its file
     // changes land in a directory the caller's handle never sees.
     expect(second?.createSessionCalls[0]?.sessionId).toBe(token);
     expect(second?.createSessionCalls[0]?.resumeFrom).toBeDefined();

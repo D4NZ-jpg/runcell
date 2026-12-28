@@ -2690,7 +2690,11 @@ describe('createPiSession', () => {
     fs.rmSync(hostRoot, { recursive: true, force: true });
   });
 
-  it('unmounts the workspace when disposing the Pi session fails', async () => {
+  it.each([
+    'doDestroy',
+    'doDetach',
+    'doSuspendTurn',
+  ] as const)('unmounts the workspace when disposing fails in %s', async end => {
     piMock.session = createPiAgentSession({
       dispose: () => {
         throw new Error('dispose boom');
@@ -2713,7 +2717,7 @@ describe('createPiSession', () => {
       emit: vi.fn(),
     });
     await control.done;
-    await expect(first.doDestroy()).rejects.toThrow('dispose boom');
+    await expect(first[end]()).rejects.toThrow('dispose boom');
 
     // A leftover mount would reject this second backing directory.
     const second = await start('dispose-fail-2');

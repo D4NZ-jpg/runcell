@@ -69,7 +69,13 @@ await Promise.all([
 ```
 
 Use `clone()` to branch a conversation at any point and continue both branches
-independently.
+independently. This also applies to two `threadFromJSON()` copies of one stored
+thread, for example when a chat client sends twice.
+
+On the virtual sandbox, branches that run one after the other share the
+provider's prompt cache for their common history. When two branches run at the
+same time in one process, one of them gets a new workspace directory name. Its
+first turn after the split can miss the cache.
 
 ## Threads and sandboxes are independent
 

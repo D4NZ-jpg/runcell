@@ -97,7 +97,7 @@ import type {
   ToolDefinition,
   ToolExecuteContext,
 } from './types.js';
-import { leaseWorkDir } from './workdir-lease.js';
+import { leaseThreadWorkDir, leaseWorkDir } from './workdir-lease.js';
 
 // `createAgent` validates and normalizes before calling the runtime, so a
 // `messages` history has already been folded into a concrete prompt here.
@@ -590,7 +590,10 @@ async function runAttemptWithHarness(
   }
   // Released here, after the attempt has disposed its session and sandbox, so
   // every failure path frees the name.
-  const lease = leaseWorkDir(input.runOptions.conversationId);
+  const { thread, conversationId } = input.runOptions;
+  const lease = thread
+    ? leaseThreadWorkDir(getThreadInternals(thread)?.continuation?.workDir)
+    : leaseWorkDir(conversationId);
   try {
     return await runAttemptInWorkDir({ ...input, workDirName: lease.name });
   } finally {
@@ -602,11 +605,11 @@ async function runAttemptWithHarness(
  * Whether a run can use a predictable working directory. Only the built-in
  * virtual sandbox guarantees a new, empty filesystem for each run. A `host`
  * root is shared, a `vercel` sandbox can start from a snapshot that already
- * contains the directory, and a `custom` provider can do either. Threads and
- * explicit session ids keep the directory named after their session.
+ * contains the directory, and a `custom` provider can do either. Explicit
+ * session ids keep the directory named after their session.
  */
 function canUseStableWorkDir({ config, runOptions }: RuntimeRunInput): boolean {
-  if (runOptions.thread !== undefined || runOptions.sessionId !== undefined) {
+  if (runOptions.sessionId !== undefined) {
     return false;
   }
   const sandbox: unknown = runOptions.sandbox ?? config.sandbox;
@@ -804,14 +807,12 @@ async function runAttemptInWorkDir({
   });
 
   // A caller-owned sandbox pins the session id so every run shares one
-  // workspace directory; the continuation's own id only decides where an
-  // ephemeral sandbox resumes.
+  // workspace directory. Every other run needs a new id, also when it resumes a
+  // thread: the id names the host mirror, the journal directory, and the
+  // sandbox, and copies of one thread can run at the same time.
   // runcell acquires the sandbox and passes it to the harness, so the id is
   // generated here to name both the sandbox and the harness session.
-  const sessionId =
-    pinnedSessionId ??
-    (continuation ? continuationSessionId(continuation) : undefined) ??
-    randomUUID();
+  const sessionId = pinnedSessionId ?? randomUUID();
   const sandboxSession = await acquireSandboxSession(sandboxProvider, {
     sessionId,
     resume: resumeFrom !== undefined,
@@ -1056,7 +1057,10 @@ async function runAttemptInWorkDir({
         }),
       );
       if (captured) {
-        threadInternals.continuation = captured;
+        threadInternals.continuation = {
+          ...captured,
+          ...(workDirName !== undefined ? { workDir: workDirName } : {}),
+        };
       } else {
         // A completed turn outdates the previous journal, so neutral replay
         // replaces it. The messages of an interrupted turn are unchanged, so
@@ -1433,13 +1437,6 @@ export function readPiContinuation(
 
 function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
-}
-
-function continuationSessionId(
-  continuation: DecodedPiContinuation,
-): string | undefined {
-  const sessionId = (continuation.resume as { sessionId?: unknown }).sessionId;
-  return typeof sessionId === 'string' ? sessionId : undefined;
 }
 
 function journalPath(
