@@ -12,10 +12,10 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createAgent } from './create-agent.js';
 import { createPatchedJustBashSandboxSession } from './just-bash-env.js';
-import { createVirtualSandbox } from './sandbox-handle.js';
-import { createSandboxProvider } from './sandbox.js';
-import { createThread } from './thread.js';
-import { leaseWorkDir } from './workdir-lease.js';
+import { createSandbox, createVirtualSandbox } from './sandbox-handle.js';
+import { createSandboxProvider, type SandboxProvider } from './sandbox.js';
+import { createThread, threadFromJSON, type ThreadState } from './thread.js';
+import { leaseThreadWorkDir, leaseWorkDir } from './workdir-lease.js';
 
 vi.mock('./just-bash-env.js', async importOriginal => {
   const original = await importOriginal<typeof import('./just-bash-env.js')>();
@@ -34,9 +34,15 @@ function leasedNames(): string[] {
   return [...(store[Symbol.for('runcell.workdir-leases.v1')] ?? [])];
 }
 
+interface ToolCall {
+  tool: string;
+  arguments: Record<string, unknown>;
+}
+
 type Reply =
   | { text: string }
-  | { tool: string; arguments: Record<string, unknown> }
+  | ToolCall
+  | { tools: ToolCall[] }
   | { error: string }
   | 'hang';
 
@@ -46,7 +52,14 @@ interface ProviderRequest {
   prompt: string;
   /** Text of every tool result so far. */
   toolResults: string[];
+  /** Every user and assistant text, oldest first. */
+  history: string[];
+  /** The whole request context, serialized. */
+  raw: string;
 }
+
+/** Answers a request. A promise holds the request open until it settles. */
+type Script = (request: ProviderRequest) => Reply | Promise<Reply>;
 
 function assistantMessage(
   content: unknown[],
@@ -82,7 +95,7 @@ function contentText(content: unknown): string {
 /** Register `fake/model`, recording each request and answering with `script`. */
 function fakeProvider(
   requests: ProviderRequest[],
-  script: (request: ProviderRequest) => Reply,
+  script: Script,
 ): ExtensionFactory {
   return pi => {
     pi.registerProvider('fake', {
@@ -106,25 +119,33 @@ function fakeProvider(
           content: unknown;
         }[];
         const request: ProviderRequest = {
+          // Pi keeps the system prompts of earlier thread turns in the history.
           cwd:
-            /<cwd>\s*(\S+)\s*<\/cwd>/.exec(
-              JSON.stringify(context).replaceAll('\\n', '\n'),
-            )?.[1] ?? 'missing',
+            [
+              ...JSON.stringify(context)
+                .replaceAll('\\n', '\n')
+                .matchAll(/<cwd>\s*(\S+)\s*<\/cwd>/g),
+            ].at(-1)?.[1] ?? 'missing',
           prompt: contentText(
             messages.filter(m => m.role === 'user').at(-1)?.content,
           ),
           toolResults: messages
             .filter(m => m.role === 'toolResult')
             .map(m => contentText(m.content)),
+          history: messages
+            .filter(m => m.role === 'user' || m.role === 'assistant')
+            .map(m => contentText(m.content))
+            .filter(text => text !== ''),
+          raw: JSON.stringify(context),
         };
         requests.push(request);
-        const reply = script(request);
+        const scripted = script(request);
         const stream = createAssistantMessageEventStream();
         const push = (event: unknown) => {
           stream.push(event as never);
         };
-        const timer = setTimeout(() => {
-          if (reply === 'hang') return;
+        const answer = (reply: Reply) => {
+          if (options?.signal?.aborted || reply === 'hang') return;
           if ('error' in reply) {
             push({
               type: 'error',
@@ -156,18 +177,19 @@ function fakeProvider(
               type: 'done',
               reason: 'toolUse',
               message: assistantMessage(
-                [
-                  {
-                    type: 'toolCall',
-                    id: `call-${requests.length}`,
-                    name: reply.tool,
-                    arguments: reply.arguments,
-                  },
-                ],
+                ('tools' in reply ? reply.tools : [reply]).map((call, i) => ({
+                  type: 'toolCall',
+                  id: `call-${requests.length}-${i}`,
+                  name: call.tool,
+                  arguments: call.arguments,
+                })),
                 'toolUse',
               ),
             });
           }
+        };
+        const timer = setTimeout(() => {
+          void Promise.resolve(scripted).then(answer);
         }, 5);
         options?.signal?.addEventListener('abort', () => {
           clearTimeout(timer);
@@ -192,7 +214,7 @@ const listFiles = ({ toolResults }: ProviderRequest): Reply =>
     : { text: toolResults.join('\n') };
 
 function setup(
-  script: (request: ProviderRequest) => Reply = done,
+  script: Script = done,
   options: Partial<Parameters<typeof createAgent>[0]> = {},
 ) {
   const requests: ProviderRequest[] = [];
@@ -247,6 +269,44 @@ describe('leaseWorkDir', () => {
     expect(second.name).toBe(`${first.name}-2`);
     first.release();
     second.release();
+  });
+});
+
+describe('leaseThreadWorkDir', () => {
+  const stored = 'pi_0123456789abcdef';
+
+  it('takes the stored name, or a new one while a live run holds it', () => {
+    const first = leaseThreadWorkDir(stored);
+    const second = leaseThreadWorkDir(stored);
+    expect(first.name).toBe(stored);
+    expect(second.name).toMatch(/^pi_[0-9a-f]{16}$/);
+    expect(second.name).not.toBe(stored);
+    first.release();
+    const again = leaseThreadWorkDir(stored);
+    expect(again.name).toBe(stored);
+    for (const lease of [second, again]) lease.release();
+    expect(leasedNames()).toEqual([]);
+  });
+
+  it.each([
+    undefined,
+    null,
+    7,
+    '',
+    '..',
+    '/etc',
+    `../${stored}`,
+    `${stored}/..`,
+    `${stored}\n`,
+    `${stored}-2`,
+    stored.toUpperCase(),
+    'pi_workspace',
+    `pi-${stored}`,
+  ])('never uses the stored name %j', name => {
+    const lease = leaseThreadWorkDir(name);
+    expect(lease.name).toMatch(/^pi_[0-9a-f]{16}$/);
+    expect(lease.name).not.toBe(name);
+    lease.release();
   });
 });
 
@@ -354,11 +414,10 @@ describe('stable working directory', { timeout: 60_000 }, () => {
     );
   });
 
-  it('keeps session-named directories for threads, custom providers, and caller-owned sandboxes', async () => {
+  it('keeps session-named directories for custom providers and caller-owned sandboxes', async () => {
     const { agent, cwds } = setup();
     const sandbox = await createVirtualSandbox();
     try {
-      await agent.run({ prompt: 'thread', thread: createThread() });
       await agent.run({
         prompt: 'custom',
         sandbox: {
@@ -371,8 +430,8 @@ describe('stable working directory', { timeout: 60_000 }, () => {
     } finally {
       await sandbox.destroy();
     }
-    const [thread, custom, owned, ownedAgain] = cwds();
-    for (const cwd of [thread, custom, owned]) {
+    const [custom, owned, ownedAgain] = cwds();
+    for (const cwd of [custom, owned]) {
       expect(cwd).toMatch(SESSION_NAMED_DIR);
     }
     expect(ownedAgain).toBe(owned);
@@ -489,5 +548,387 @@ describe('stable working directory', { timeout: 60_000 }, () => {
       );
       await expectReleased();
     });
+  });
+});
+
+const LEASED_DIR = /^\/home\/user\/pi_[0-9a-f]{16}$/;
+
+describe('thread working directory', { timeout: 60_000 }, () => {
+  afterEach(() => {
+    expect(leasedNames()).toEqual([]);
+  });
+
+  /** Answers prompt `x` with `re: x`. */
+  const echo = ({ prompt }: ProviderRequest): Reply => ({
+    text: `re: ${prompt}`,
+  });
+
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(settle => {
+      resolve = settle;
+    });
+    return { promise, resolve };
+  }
+
+  /** A stored thread, as a chat server loads it on each request. */
+  const reload = (thread: { toJSON(): ThreadState }) =>
+    threadFromJSON(JSON.parse(JSON.stringify(thread.toJSON())) as ThreadState);
+
+  const copies = [
+    [
+      'a thread and its clone()',
+      (t: ReturnType<typeof createThread>) => t.clone(),
+    ],
+    ['two threadFromJSON copies', reload],
+  ] as const;
+
+  it.each(copies)(
+    'keeps %s apart when both start together',
+    async (_name, copy) => {
+      const { agent, requests } = setup(echo);
+      const a = createThread();
+      await agent.run({ prompt: 'base', thread: a });
+      const b = copy(a);
+      const [first, second] = await Promise.all([
+        agent.run({
+          prompt: 'a1',
+          thread: a,
+          files: [{ path: 'AGENTS.md', text: 'rules-for-a' }],
+        }),
+        agent.run({
+          prompt: 'b1',
+          thread: b,
+          files: [{ path: 'AGENTS.md', text: 'rules-for-b' }],
+        }),
+      ]);
+      expect(second.sessionId).not.toBe(first.sessionId);
+      const sent = (prompt: string) => requests.find(r => r.prompt === prompt);
+      expect(sent('a1')?.raw).toContain('rules-for-a');
+      expect(sent('a1')?.raw).not.toContain('rules-for-b');
+      expect(sent('b1')?.raw).toContain('rules-for-b');
+      expect(sent('b1')?.raw).not.toContain('rules-for-a');
+      expect(sent('b1')?.cwd).not.toBe(sent('a1')?.cwd);
+
+      await agent.run({ prompt: 'a2', thread: a });
+      await agent.run({ prompt: 'b2', thread: b });
+      expect(sent('a2')?.history).toEqual([
+        'base',
+        're: base',
+        'a1',
+        're: a1',
+        'a2',
+      ]);
+      expect(sent('b2')?.history).toEqual([
+        'base',
+        're: base',
+        'b1',
+        're: b1',
+        'b2',
+      ]);
+    },
+  );
+
+  it.each(copies)(
+    'keeps %s apart when one starts in the middle of the other',
+    async (_name, copy) => {
+      const bFinished = deferred();
+      const aAppended = deferred();
+      const { agent, requests } = setup(async request => {
+        if (request.prompt !== 'a1') return echo(request);
+        if (request.toolResults.length === 0) {
+          return { tool: 'bash', arguments: { command: 'echo from-a' } };
+        }
+        aAppended.resolve();
+        await bFinished.promise;
+        return echo(request);
+      });
+      const a = createThread();
+      await agent.run({ prompt: 'base', thread: a });
+      const b = copy(a);
+      const runA = agent.run({ prompt: 'a1', thread: a });
+      await aAppended.promise;
+      await agent.run({ prompt: 'b1', thread: b });
+      bFinished.resolve();
+      await runA;
+
+      await agent.run({ prompt: 'a2', thread: a });
+      await agent.run({ prompt: 'b2', thread: b });
+      const last = (prompt: string) =>
+        requests.filter(r => r.prompt === prompt).at(-1);
+      expect(last('a2')?.history).toEqual([
+        'base',
+        're: base',
+        'a1',
+        're: a1',
+        'a2',
+      ]);
+      expect(last('a2')?.toolResults.join()).toContain('from-a');
+      expect(last('b2')?.history).toEqual([
+        'base',
+        're: base',
+        'b1',
+        're: b1',
+        'b2',
+      ]);
+      expect(last('b2')?.toolResults).toEqual([]);
+    },
+  );
+
+  it("never resumes or destroys the caller's sandbox from a later run", async () => {
+    const base = createSandboxProvider({ type: 'virtual' });
+    type Session = Awaited<ReturnType<SandboxProvider['createSession']>>;
+    const live = new Map<string, Session>();
+    const resumed: string[] = [];
+    const destroyed: string[] = [];
+    const start = async (sessionId: string) => {
+      const session = await base.createSession({ sessionId });
+      const tracked = new Proxy(session, {
+        get(target, prop) {
+          if (prop === 'destroy' || prop === 'stop') {
+            return async () => {
+              destroyed.push(sessionId);
+              live.delete(sessionId);
+              await target.destroy();
+            };
+          }
+          const value = Reflect.get(target, prop, target) as unknown;
+          return typeof value === 'function'
+            ? (value as (...args: unknown[]) => unknown).bind(target)
+            : value;
+        },
+      });
+      live.set(sessionId, tracked);
+      return tracked;
+    };
+    const provider: SandboxProvider = {
+      specificationVersion: 'harness-sandbox-v1',
+      providerId: 'named-sandboxes',
+      createSession: options => start(options?.sessionId ?? 'unnamed'),
+      resumeSession: ({ sessionId }) => {
+        resumed.push(sessionId);
+        const existing = live.get(sessionId);
+        return existing ? Promise.resolve(existing) : start(sessionId);
+      },
+    };
+    const { agent, requests } = setup(echo, {
+      sandbox: { type: 'custom', provider },
+    });
+    const sandbox = await createSandbox({ type: 'custom', provider });
+    const [ownedId] = live.keys();
+    const thread = createThread();
+    await agent.run({ prompt: 'one', thread, sandbox });
+    await agent.run({ prompt: 'two', thread });
+
+    expect(resumed).toHaveLength(1);
+    expect(resumed).not.toContain(ownedId);
+    expect(destroyed).not.toContain(ownedId);
+    expect((await sandbox.exec('echo alive')).stdout).toContain('alive');
+    expect(requests.at(-1)?.history).toEqual(['one', 're: one', 'two']);
+    await sandbox.destroy();
+  });
+
+  it('sends each turn as an extension of the turn before it', async () => {
+    const { agent, requests, cwds } = setup(echo);
+    const thread = createThread();
+    const sessionIds = new Set<string>();
+    for (const prompt of ['one', 'two', 'three']) {
+      sessionIds.add((await agent.run({ prompt, thread })).sessionId);
+    }
+    expect(cwds()[0]).toMatch(LEASED_DIR);
+    expect(new Set(cwds()).size).toBe(1);
+    expect(sessionIds.size).toBe(3);
+    const messages = requests.map(
+      r => (JSON.parse(r.raw) as { messages: unknown[] }).messages,
+    );
+    for (const [i, turn] of messages.entries()) {
+      const before = messages[i - 1] ?? [];
+      expect(turn.slice(0, before.length)).toEqual(before);
+    }
+    // The stored thread keeps the name, and so does a copy that runs later.
+    await agent.run({ prompt: 'four', thread: reload(thread) });
+    await agent.run({ prompt: 'five', thread: thread.clone() });
+    expect(new Set(cwds()).size).toBe(1);
+    await agent.run({ prompt: 'other', thread: createThread() });
+    expect(new Set(cwds()).size).toBe(2);
+  });
+
+  it('starts every turn with an empty workspace', async () => {
+    const { agent } = setup(({ toolResults }) =>
+      toolResults.length % 2 === 0
+        ? { tool: 'bash', arguments: { command: 'ls; echo listed' } }
+        : { text: toolResults.at(-1) ?? '' },
+    );
+    const thread = createThread();
+    await agent.run({
+      prompt: 'one',
+      thread,
+      files: [{ path: 'first.txt', text: 'x' }],
+    });
+    // A second listing, because the first turn's result is in the history.
+    const inspect = setup(({ toolResults }) =>
+      toolResults.length < 2
+        ? { tool: 'bash', arguments: { command: 'ls; echo listed' } }
+        : { text: toolResults.at(-1) ?? '' },
+    );
+    const { text } = await inspect.agent.run({ prompt: 'two', thread });
+    expect(text).toContain('listed');
+    expect(text).not.toContain('first.txt');
+  });
+
+  it.each([
+    ['has no directory name', {}],
+    ['has an unsafe directory name', { workDir: '../../etc' }],
+    [
+      'was stored with a session id in its resume state',
+      { data: { sessionId: '11111111-2222-4333-8444-555555555555' } },
+    ],
+  ])('resumes a continuation that %s', async (_name, change) => {
+    const { agent, requests } = setup(echo);
+    const thread = createThread();
+    await agent.run({ prompt: 'one', thread });
+    const state = thread.toJSON();
+    if (!state.continuation) throw new Error('Expected a continuation.');
+    const { workDir, resume, ...rest } = state.continuation;
+    expect(workDir).toMatch(/^pi_[0-9a-f]{16}$/);
+    const { data, ...resumeRest } = resume as { data: object };
+    const restored = threadFromJSON({
+      ...state,
+      continuation: {
+        ...rest,
+        resume: {
+          ...resumeRest,
+          data: { ...data, ...('data' in change ? change.data : {}) },
+        },
+        ...('workDir' in change ? { workDir: change.workDir } : {}),
+      },
+    });
+    const { sessionId } = await agent.run({ prompt: 'two', thread: restored });
+    await agent.run({ prompt: 'three', thread: restored });
+    const [, second, third] = requests;
+    expect(second?.cwd).toMatch(LEASED_DIR);
+    expect(third?.cwd).toBe(second?.cwd);
+    expect(sessionId).not.toContain('11111111');
+    expect(third?.history).toEqual([
+      'one',
+      're: one',
+      'two',
+      're: two',
+      'three',
+    ]);
+  });
+
+  it('keeps the name after a failed turn', async () => {
+    const { agent, cwds, requests } = setup(request =>
+      request.prompt === 'fail'
+        ? { error: '400 invalid_request_error' }
+        : echo(request),
+    );
+    const thread = createThread();
+    await agent.run({ prompt: 'one', thread });
+    await expect(agent.run({ prompt: 'fail', thread })).rejects.toThrow('400');
+    await agent.run({ prompt: 'two', thread });
+    expect(new Set(cwds()).size).toBe(1);
+    expect(requests.at(-1)?.history).toEqual(['one', 're: one', 'two']);
+  });
+
+  it('keeps the name and the conversation of a turn the caller aborted', async () => {
+    const controller = new AbortController();
+    const { agent, cwds, requests } = setup(request => {
+      if (request.prompt !== 'stop') return echo(request);
+      if (request.toolResults.length === 0) {
+        return { tool: 'bash', arguments: { command: 'echo partial' } };
+      }
+      setTimeout(() => {
+        controller.abort();
+      }, 10);
+      return 'hang';
+    });
+    const thread = createThread();
+    await agent.run({ prompt: 'one', thread });
+    await expect(
+      agent.run({ prompt: 'stop', thread, signal: controller.signal }),
+    ).rejects.toThrow();
+    expect(leasedNames()).toEqual([]);
+    await agent.run({ prompt: 'two', thread });
+    expect(new Set(cwds()).size).toBe(1);
+    expect(requests.at(-1)?.history).toEqual(['one', 're: one', 'stop', 'two']);
+    expect(requests.at(-1)?.toolResults.join()).toContain('partial');
+  });
+
+  it('keeps the name when a corrupt journal falls back to replay', async () => {
+    const { agent, cwds, requests } = setup(echo);
+    const thread = createThread();
+    await agent.run({ prompt: 'one', thread });
+    const state = thread.toJSON();
+    if (!state.continuation) throw new Error('Expected a continuation.');
+    const restored = threadFromJSON({
+      ...state,
+      continuation: { ...state.continuation, journalGz: 'not gzip' },
+    });
+    await agent.run({ prompt: 'two', thread: restored });
+    await agent.run({ prompt: 'three', thread: restored });
+    expect(new Set(cwds()).size).toBe(1);
+    const [, second, third] = requests;
+    expect(second?.prompt).toContain('re: one');
+    expect(third?.history.at(-1)).toBe('three');
+    expect(third?.history.slice(0, -2)).toEqual(second?.history);
+  });
+
+  it('runs the next turn after a submission that left a tool running', async () => {
+    const { agent, requests } = setup(
+      request =>
+        request.prompt.includes('submit')
+          ? {
+              tools: [
+                { tool: 'slow', arguments: {} },
+                { tool: 'submitResult', arguments: { ok: true } },
+              ],
+            }
+          : echo(request),
+      {
+        tools: {
+          slow: {
+            description: 'Finishes after the submission.',
+            schema: z.object({}),
+            execute: () =>
+              new Promise(resolve => {
+                setTimeout(() => {
+                  resolve('late');
+                }, 200);
+              }),
+          },
+        },
+      },
+    );
+    const thread = createThread();
+    const { data } = await agent.run({
+      prompt: 'submit',
+      thread,
+      schema: z.object({ ok: z.boolean() }),
+    });
+    expect(data).toEqual({ ok: true });
+    await agent.run({ prompt: 'after', thread });
+    expect(requests.at(-1)?.prompt).toBe('after');
+    expect(requests.at(-1)?.cwd).toBe(requests[0]?.cwd);
+  });
+
+  it('keeps a new session-named directory per turn for host sandboxes', async () => {
+    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-workdir-'));
+    try {
+      const { agent, cwds } = setup(echo, {
+        sandbox: { type: 'host', rootDir, isolation: 'external' },
+      });
+      const thread = createThread();
+      await agent.run({ prompt: 'one', thread });
+      await agent.run({ prompt: 'two', thread });
+      const [first, second] = cwds();
+      expect(first).toMatch(/\/pi-[0-9a-f-]{36}$/);
+      expect(second).toMatch(/\/pi-[0-9a-f-]{36}$/);
+      expect(second).not.toBe(first);
+      expect(thread.toJSON().continuation?.workDir).toBeUndefined();
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+    }
   });
 });

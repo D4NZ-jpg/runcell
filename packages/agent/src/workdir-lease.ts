@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 export interface WorkDirLease {
   /** Directory name, relative to the sandbox's default working directory. */
@@ -42,6 +42,30 @@ export function leaseWorkDir(conversationId: string | undefined): WorkDirLease {
   for (let slot = 2; names.has(name); slot += 1) {
     name = `${base}-${slot}`;
   }
+  return leaseName(names, name);
+}
+
+const THREAD_WORK_DIR = /^pi_[0-9a-f]{16}$/;
+
+/**
+ * Lease the working directory name stored in a thread, so every turn sends the
+ * same `<cwd>`. The name can be missing (first turn, or a thread stored by an
+ * older version), changed outside runcell, or held by a live copy of the
+ * thread. The turn then gets a new random name instead.
+ */
+export function leaseThreadWorkDir(storedName: unknown): WorkDirLease {
+  const names = leasedNames();
+  let name =
+    typeof storedName === 'string' && THREAD_WORK_DIR.test(storedName)
+      ? storedName
+      : undefined;
+  while (name === undefined || names.has(name)) {
+    name = `pi_${randomBytes(8).toString('hex')}`;
+  }
+  return leaseName(names, name);
+}
+
+function leaseName(names: Set<string>, name: string): WorkDirLease {
   names.add(name);
   let released = false;
   return {

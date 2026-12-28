@@ -128,10 +128,11 @@ retain the identity in their journal, even if `conversationId` changes. Pass
 
 Stable keys do not guarantee cache hits or subscription-quota savings. Provider
 policy and exact prompt prefixes still matter. The workspace path is part of the
-prompt, so runs on the built-in virtual sandbox without a `thread` or
-`sessionId` reuse one directory name. With a `conversationId`, the name is based
-on its hash. Live runs in one process never share a name: while a run holds it,
-the next one gets a numbered name. Host, Vercel, and custom sandboxes keep a path
+prompt, so runs on the built-in virtual sandbox without a `sessionId` reuse
+directory names. A `thread` stores a random name and uses it on every turn.
+Without a thread, all runs use one name, or one based on the hash of the
+`conversationId`. Live runs in one process never share a name: while a run holds
+it, the next one gets another name. Host, Vercel, and custom sandboxes keep a path
 per session. A caller-owned sandbox already keeps its workspace path across runs.
 
 With a schema, the first schema-valid `submitResult` call is terminal: runcell

@@ -48,6 +48,11 @@ export interface ThreadContinuation {
    * as one member; absent on older threads.
    */
   journalFullGzBytes?: number;
+  /**
+   * Workspace directory name of the last turn. The next turn uses it again so
+   * the prompt stays the same. Older versions ignore it.
+   */
+  workDir?: string;
 }
 
 /**
