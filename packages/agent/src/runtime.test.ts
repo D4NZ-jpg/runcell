@@ -83,7 +83,14 @@ describe('defaultRuntime', () => {
         costMeasured: true,
       },
     });
-    expect(state.sandboxSettings).toEqual([{}]);
+    // The virtual sandbox gets the indexed filesystem (modules are reset per
+    // test, so compare by name rather than class identity).
+    expect(
+      state.sandboxSettings.map(settings => ({
+        ...settings,
+        fs: settings?.fs?.constructor.name,
+      })),
+    ).toEqual([{ fs: 'IndexedInMemoryFs' }]);
     // runcell owns the sandbox it created and disposes it after the run.
     expect(state.sandboxSession.destroyCount).toBe(1);
     expect(state.piSettings[0]).toMatchObject({
@@ -4547,6 +4554,7 @@ interface SandboxSessionRequest {
 
 interface SandboxSettings {
   cwd?: string;
+  fs?: object;
 }
 
 interface RunCommand {

@@ -366,7 +366,9 @@ function normalizeVercelSandboxConfig(
 
 /**
  * The in-memory just-bash sandbox. just-bash runs in-process, so there is
- * nothing to resume.
+ * nothing to resume. The filesystem is the indexed variant so tree walks
+ * (`find`, `grep -R`, snapshots, mirror sync) stay linear; a caller-supplied
+ * `fs` in `settings` still wins.
  */
 export function createVirtualSandboxProvider(
   settings: { env?: Record<string, string> } = {},
@@ -374,11 +376,16 @@ export function createVirtualSandboxProvider(
   return {
     specificationVersion: 'harness-sandbox-v1',
     providerId: 'just-bash-sandbox',
-    createSession: options =>
-      createPatchedJustBashSandboxSession({
+    createSession: async options => {
+      // This module imports just-bash, a large emulated shell. Load it with the
+      // first session, so that `import('runcell')` does not need it.
+      const { IndexedInMemoryFs } = await import('./just-bash-indexed-fs.js');
+      return createPatchedJustBashSandboxSession({
+        fs: new IndexedInMemoryFs(),
         ...settings,
         ...(options?.abortSignal ? { abortSignal: options.abortSignal } : {}),
-      }),
+      });
+    },
   };
 }
 
