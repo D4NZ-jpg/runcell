@@ -207,8 +207,11 @@ export function openDatabase({
   const {
     table = 'runcell_accounts',
     credentialsTable,
-    concurrencyTablePrefix = DEFAULT_CONCURRENCY_PREFIX,
+    concurrencyTablePrefix: prefix = '',
   } = tables;
+  // An empty prefix means the default too, as for each account's limiter.
+  const concurrencyTablePrefix =
+    prefix === '' ? DEFAULT_CONCURRENCY_PREFIX : prefix;
   const accounts = quote(table);
   const state = quote(`${table}_state`);
   const credentials = quote(credentialsTable ?? 'runcell_credentials');

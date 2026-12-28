@@ -376,6 +376,21 @@ describe('limits', () => {
     },
   );
 
+  it('uses the default limiter tables for an empty prefix', async () => {
+    const { accounts, add, sql } = setup({
+      limits: { maxConcurrent: 1 },
+      concurrencyTablePrefix: '',
+    });
+    await add('a');
+    const run = await limiterOf(accounts);
+    await run.start();
+    const { rows } = await sql.query(
+      `SELECT state FROM runcell_concurrency_entries WHERE limiter = $1`,
+      [run.lease.key],
+    );
+    expect(rows).toEqual([{ state: 'granted' }]);
+  });
+
   it('skips an account whose slot another process holds', async () => {
     const { accounts, add, another } = setup({
       limits: { maxConcurrent: 1 },
