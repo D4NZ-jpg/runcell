@@ -42,14 +42,7 @@ type EventInput = ConcurrencyEvent extends infer E
     : never
   : never;
 
-interface ConcurrencyEventIds {
-  limiter: string;
-  workload: string | undefined;
-  runId: string;
-  rootRunId: string;
-  parentRunId: string | undefined;
-  requestId: string;
-}
+type ConcurrencyEventIds = Omit<ConcurrencyEvent, 'type' | 'timestamp'>;
 
 export interface RunConcurrency {
   /** Gate handed to the Pi adapter; consulted before every provider request. */
@@ -357,7 +350,7 @@ export function createRunConcurrency(
       if (state.releasing) return state.releasing;
       clearLongTimeout(renewTimer);
       renewing?.abort(new Error('The permit was released.'));
-      permits.delete(handle);
+      permits.delete(permit);
       state.releasing = (async () => {
         await releaseQuietly(current, requestId);
         emit(requestId, {
@@ -370,8 +363,8 @@ export function createRunConcurrency(
       return state.releasing;
     };
 
-    const handle = { release };
-    permits.add(handle);
+    const permit = { signal: revoke.signal, release };
+    permits.add(permit);
     scheduleRenew(granted.renewAfterMs ?? granted.ttlMs / 2);
     emit(requestId, { type: 'acquired', leaseId: granted.id, waitMs });
     // A blocking observer may have outlived the lease; another holder can
@@ -379,10 +372,7 @@ export function createRunConcurrency(
     if (performance.now() >= localExpiry) {
       throw lose();
     }
-    return {
-      signal: revoke.signal,
-      release: outcome => release(outcome),
-    };
+    return permit;
   };
 
   return {

@@ -31,7 +31,7 @@ function fail(message: string, workload?: string): never {
   );
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === 'object' && !Array.isArray(value);
 }
 
@@ -46,24 +46,15 @@ function describe(value: unknown): string {
   }
 }
 
-function positiveInt(value: unknown, label: string, workload?: string): number {
-  if (!Number.isSafeInteger(value) || (value as number) < 1) {
-    fail(
-      `${label} must be a positive integer, received: ${describe(value)}`,
-      workload,
-    );
-  }
-  return value as number;
-}
-
-function nonNegativeInt(
+function intAtLeast(
+  minimum: 0 | 1,
   value: unknown,
   label: string,
   workload?: string,
 ): number {
-  if (!Number.isSafeInteger(value) || (value as number) < 0) {
+  if (!Number.isSafeInteger(value) || (value as number) < minimum) {
     fail(
-      `${label} must be a non-negative integer, received: ${describe(value)}`,
+      `${label} must be a ${minimum === 0 ? 'non-negative' : 'positive'} integer, received: ${describe(value)}`,
       workload,
     );
   }
@@ -83,11 +74,11 @@ export function resolveConcurrencyLimits<W extends string>(
   if (!isRecord(limits)) {
     fail('Concurrency limiter options must be an object.');
   }
-  const maxConcurrent = positiveInt(limits.maxConcurrent, '"maxConcurrent"');
+  const maxConcurrent = intAtLeast(1, limits.maxConcurrent, '"maxConcurrent"');
   const maxQueued =
     limits.maxQueued === undefined
       ? undefined
-      : nonNegativeInt(limits.maxQueued, '"maxQueued"');
+      : intAtLeast(0, limits.maxQueued, '"maxQueued"');
 
   const rawWorkloads: unknown = limits.workloads;
   const entries: [string, unknown][] =
@@ -117,7 +108,7 @@ export function resolveConcurrencyLimits<W extends string>(
     const wMax =
       raw['maxConcurrent'] === undefined
         ? maxConcurrent
-        : positiveInt(raw['maxConcurrent'], `${label} maxConcurrent`, name);
+        : intAtLeast(1, raw['maxConcurrent'], `${label} maxConcurrent`, name);
     if (wMax > maxConcurrent) {
       fail(
         `${label} maxConcurrent (${wMax}) exceeds the limiter's maxConcurrent (${maxConcurrent}).`,
@@ -127,7 +118,7 @@ export function resolveConcurrencyLimits<W extends string>(
     const reserved =
       raw['reserved'] === undefined
         ? 0
-        : nonNegativeInt(raw['reserved'], `${label} reserved`, name);
+        : intAtLeast(0, raw['reserved'], `${label} reserved`, name);
     if (reserved > wMax) {
       fail(
         `${label} reserved (${reserved}) exceeds its maxConcurrent (${wMax}).`,
@@ -145,7 +136,7 @@ export function resolveConcurrencyLimits<W extends string>(
     const maxWaitMs =
       raw['maxWaitMs'] === undefined
         ? undefined
-        : positiveInt(raw['maxWaitMs'], `${label} maxWaitMs`, name);
+        : intAtLeast(1, raw['maxWaitMs'], `${label} maxWaitMs`, name);
     workloads[name] = {
       maxConcurrent: wMax,
       reserved,
