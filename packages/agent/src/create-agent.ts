@@ -5,6 +5,7 @@ import type {
 } from '@local/harness-pi-raw';
 import { normalizeCredentials, type CredentialPlan } from './credentials.js';
 import type { ConcurrencyOptions } from './concurrency.js';
+import { isRecord } from './concurrency-policy.js';
 import { InvalidOptionError } from './errors.js';
 import { normalizeFiles } from './files.js';
 import { defaultRuntime, type RuncellRuntime } from './runtime.js';
@@ -180,9 +181,7 @@ export function resolveAgentConfig(
 /**
  * Validate the options for a single run. Throws before any work starts.
  */
-export function validateRunOptions(
-  options: RunOptionsBase & { schema?: AgentSchema },
-): void {
+function validateRunOptions(options: RunInput): void {
   if (
     options.conversationId !== undefined &&
     (typeof options.conversationId !== 'string' ||
@@ -282,19 +281,14 @@ function validatePositiveInt(value: unknown, label: string): void {
   }
 }
 
-function isPlainRecord(value: unknown): boolean {
-  return value != null && typeof value === 'object' && !Array.isArray(value);
-}
-
 const AGENT_CONCURRENCY_KEYS = ['limiter', 'workload', 'metadata'];
 const RUN_CONCURRENCY_KEYS = ['workload', 'metadata'];
 
 /** Shape checks shared by agent-level and run-level `concurrency`. */
-function validateConcurrencySelection(value: unknown, label: string): void {
-  if (!isPlainRecord(value)) {
+function validateConcurrencySelection(options: unknown, label: string): void {
+  if (!isRecord(options)) {
     throw new InvalidOptionError(`${label} must be an object.`);
   }
-  const options = value as Record<string, unknown>;
   const isRun = label.startsWith('run');
   const allowed = isRun ? RUN_CONCURRENCY_KEYS : AGENT_CONCURRENCY_KEYS;
   const unknownKey = Object.keys(options).find(key => !allowed.includes(key));
@@ -325,10 +319,7 @@ function validateConcurrencySelection(value: unknown, label: string): void {
       `${label}.workload must be a non-empty string.`,
     );
   }
-  if (
-    options['metadata'] !== undefined &&
-    !isPlainRecord(options['metadata'])
-  ) {
+  if (options['metadata'] !== undefined && !isRecord(options['metadata'])) {
     throw new InvalidOptionError(`${label}.metadata must be an object.`);
   }
 }
@@ -414,11 +405,7 @@ export function createAgent<W extends string = never>(
     }
     let derived: ReturnType<typeof uiChatMessagesToRunInput>;
     try {
-      derived = uiChatMessagesToRunInput(opts.messages, {
-        ...(opts.maxAttachmentBytes !== undefined
-          ? { maxAttachmentBytes: opts.maxAttachmentBytes }
-          : {}),
-      });
+      derived = uiChatMessagesToRunInput(opts.messages, opts);
     } catch (error) {
       if (error instanceof InvalidOptionError) {
         throw error;
