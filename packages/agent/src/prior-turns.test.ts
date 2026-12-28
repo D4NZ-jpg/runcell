@@ -2,14 +2,15 @@
  * `messages` histories through the real Pi agent loop. A Pi extension registers
  * a scripted in-process provider, so these tests see the request Pi builds.
  */
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createAgent } from './create-agent.js';
+import {
+  createVirtualSandboxProvider,
+  type SandboxProvider,
+} from './sandbox.js';
 import type { UIChatMessage } from './types.js';
 
 const CONTEXT_WINDOW = 100_000;
@@ -344,6 +345,27 @@ describe('messages history sent as real turns', () => {
   });
 });
 
+/**
+ * Pi finds workspace skills through `find -L`, which just-bash rejects. These
+ * tests seed no symlinks, so the option can be dropped.
+ */
+function virtualSandboxWithSkills(): SandboxProvider {
+  const provider = createVirtualSandboxProvider();
+  return {
+    ...provider,
+    createSession: async options => {
+      const network = await provider.createSession(options);
+      const session = network.restricted();
+      const run = session.run.bind(session);
+      Object.assign(session, {
+        run: ({ command, ...rest }: Parameters<typeof run>[0]) =>
+          run({ ...rest, command: command.replaceAll('find -L ', 'find ') }),
+      });
+      return Object.assign(network, { restricted: () => session });
+    },
+  };
+}
+
 describe('slash commands in a messages history', () => {
   function setupWipe() {
     const wiped: string[] = [];
@@ -430,11 +452,8 @@ describe('slash commands in a messages history', () => {
   });
 
   it('expands a skill command only when it is the only message', async () => {
-    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-skill-'));
-    onTestFinished(() => rm(rootDir, { recursive: true, force: true }));
-    // The virtual sandbox does not show workspace skills to Pi.
     const { agent, requests } = setup(undefined, {
-      sandbox: { type: 'host', isolation: 'external', rootDir },
+      sandbox: { type: 'custom', provider: virtualSandboxWithSkills() },
     });
     const files = [
       {
