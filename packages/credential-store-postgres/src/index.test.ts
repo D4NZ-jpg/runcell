@@ -1178,12 +1178,10 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
       // holder's uncommitted insert.
       await store.withLock('k', async () => ({ result: 0 }));
       const order: string[] = [];
-      const holdRelease = vi.fn();
       const held = store.withLock('k', async () => {
         order.push('holder-in');
         await new Promise(resolve => setTimeout(resolve, 200));
         order.push('holder-out');
-        holdRelease();
         return { result: 0 };
       });
       // Give the holder time to take the lock before the waiter arrives.
@@ -1195,7 +1193,6 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
 
       await Promise.all([held, waited]);
       expect(order).toEqual(['holder-in', 'holder-out', 'waiter-in']);
-      expect(holdRelease).toHaveBeenCalled();
     } finally {
       await pool.query(`DROP TABLE IF EXISTS "${table}"`);
       await pool.end();
