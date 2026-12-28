@@ -97,6 +97,7 @@ import type {
   ToolDefinition,
   ToolExecuteContext,
 } from './types.js';
+import { leaseWorkDir } from './workdir-lease.js';
 
 // `createAgent` validates and normalizes before calling the runtime, so a
 // `messages` history has already been folded into a concrete prompt here.
@@ -581,7 +582,43 @@ function directCredentials(plan: CredentialPlan): SessionCredentials {
   return source ?? { mode: 'env' };
 }
 
-async function runAttemptWithHarness({
+async function runAttemptWithHarness(
+  input: RuntimeRunInput & { context: RunContext },
+): Promise<RunResult<unknown>> {
+  if (!canUseStableWorkDir(input)) {
+    return runAttemptInWorkDir(input);
+  }
+  // Released here, after the attempt has disposed its session and sandbox, so
+  // every failure path frees the name.
+  const lease = leaseWorkDir(input.runOptions.conversationId);
+  try {
+    return await runAttemptInWorkDir({ ...input, workDirName: lease.name });
+  } finally {
+    lease.release();
+  }
+}
+
+/**
+ * Whether a run can use a predictable working directory. Only the built-in
+ * virtual sandbox guarantees a new, empty filesystem for each run. A `host`
+ * root is shared, a `vercel` sandbox can start from a snapshot that already
+ * contains the directory, and a `custom` provider can do either. Threads and
+ * explicit session ids keep the directory named after their session.
+ */
+function canUseStableWorkDir({ config, runOptions }: RuntimeRunInput): boolean {
+  if (runOptions.thread !== undefined || runOptions.sessionId !== undefined) {
+    return false;
+  }
+  const sandbox: unknown = runOptions.sandbox ?? config.sandbox;
+  return (
+    sandbox === 'virtual' ||
+    (typeof sandbox === 'object' &&
+      sandbox !== null &&
+      (sandbox as { type?: unknown }).type === 'virtual')
+  );
+}
+
+async function runAttemptInWorkDir({
   agentOptions,
   config,
   runOptions: requestedRunOptions,
@@ -589,7 +626,12 @@ async function runAttemptWithHarness({
   onStreamPart,
   attempt: runAttempt,
   context: runContext,
-}: RuntimeRunInput & { context: RunContext }): Promise<RunResult<unknown>> {
+  workDirName,
+}: RuntimeRunInput & {
+  context: RunContext;
+  /** Leased directory name. The harness derives one from the session if unset. */
+  workDirName?: string;
+}): Promise<RunResult<unknown>> {
   // The run signal also carries parent cancellation and the run deadline.
   const runOptions: RuntimeRunOptions = runContext.signal
     ? { ...requestedRunOptions, signal: runContext.signal }
@@ -737,6 +779,7 @@ async function runAttemptWithHarness({
       : '',
     tools,
     sandboxConfig: {
+      ...(workDirName !== undefined ? { workDir: workDirName } : {}),
       onSession: async ({ session, sessionWorkDir }) => {
         sandboxContext = { session, workDir: sessionWorkDir };
         // The harness defers this setup and then calls it without a signal.
