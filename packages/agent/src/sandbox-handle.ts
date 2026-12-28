@@ -149,6 +149,7 @@ export async function createSandbox(
   return createHandleFromProvider(
     createSandboxProvider(config),
     capabilitiesFor(config),
+    config.type === 'virtual',
   );
 }
 
@@ -159,6 +160,8 @@ export async function createSandbox(
 interface SandboxInternals {
   reusedSession: HarnessV1NetworkSandboxSession;
   sessionToken: string;
+  /** `grep` in this sandbox is just-bash's own; see `PiSessionSettings`. */
+  stopGrepEarly: boolean;
 }
 
 const internalsRegistry = new WeakMap<Sandbox, SandboxInternals>();
@@ -189,12 +192,15 @@ export async function createVirtualSandbox(
   return createHandleFromProvider(
     provider,
     capabilitiesFor({ type: 'virtual' }),
+    // A caller's PATH may put another grep first.
+    options.env?.['PATH'] === undefined,
   );
 }
 
 async function createHandleFromProvider(
   provider: SandboxProvider,
   capabilities: SandboxCapabilities,
+  stopGrepEarly: boolean,
 ): Promise<Sandbox> {
   const sessionToken = randomUUID();
   const session = await provider.createSession({ sessionId: sessionToken });
@@ -216,6 +222,7 @@ async function createHandleFromProvider(
     internalsRegistry.set(sandbox, {
       reusedSession: guardSession(session),
       sessionToken,
+      stopGrepEarly,
     });
     return sandbox;
   } catch (error) {

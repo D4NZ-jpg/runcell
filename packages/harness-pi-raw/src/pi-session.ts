@@ -375,6 +375,13 @@ export interface PiSessionSettings {
   readonly activateAllExtensionTools?: boolean;
 
   /**
+   * Let the grep tool search the first files alone and skip the rest when they
+   * fill its limit. Set it only when the sandbox runs just-bash's own grep: the
+   * result depends on that grep's file order.
+   */
+  readonly stopGrepEarly?: boolean;
+
+  /**
    * Admission gate for every provider request in the session. Cache warming
    * is turned off, so background requests take no slots.
    */
@@ -918,6 +925,7 @@ export async function createPiSession(
   const remoteOps = createPiRemoteOps({
     sandbox,
     paths,
+    stopGrepEarly: input.settings.stopGrepEarly === true,
     onFileChange: (event, relPath) => {
       currentEmit?.({ type: 'file-change', event, path: relPath });
     },

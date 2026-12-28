@@ -703,6 +703,7 @@ async function runAttemptInWorkDir({
     provider: sandboxProvider,
     sessionId: pinnedSessionId,
     ownsSandbox,
+    stopGrepEarly,
   } = resolveRunSandbox({ config, runOptions });
 
   // A thread carries its own compressed journal, so it can resume the exact
@@ -727,8 +728,8 @@ async function runAttemptInWorkDir({
 
   const harnessAgent = new HarnessAgent({
     id: 'runcell',
-    harness: createPi(
-      await createPiSettings(
+    harness: createPi({
+      ...(await createPiSettings(
         { ...config, credentials },
         runOptions.pi?.thinkingLevel,
         concurrency?.gate,
@@ -739,8 +740,9 @@ async function runAttemptInWorkDir({
         session => {
           adapterSession = session;
         },
-      ),
-    ),
+      )),
+      stopGrepEarly,
+    }),
     permissionMode: 'allow-all',
     instructions: schema
       ? 'When the task is complete, call submitResult with the structured result.'
@@ -1552,6 +1554,7 @@ export function resolveRunSandbox({
   provider: SandboxProvider;
   sessionId: string | undefined;
   ownsSandbox: boolean;
+  stopGrepEarly: boolean;
 } {
   const reused = getSandboxInternals(runOptions.sandbox);
   if (reused) {
@@ -1559,6 +1562,7 @@ export function resolveRunSandbox({
       provider: createReusedSandboxProvider(reused),
       sessionId: reused.sessionToken,
       ownsSandbox: false,
+      stopGrepEarly: reused.stopGrepEarly,
     };
   }
 
@@ -1570,6 +1574,7 @@ export function resolveRunSandbox({
     provider: createSandboxProvider(sandboxConfig),
     sessionId: runOptions.sessionId,
     ownsSandbox: true,
+    stopGrepEarly: sandboxConfig.type === 'virtual',
   };
 }
 

@@ -5,9 +5,14 @@
  */
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
-import { describe, expect, it } from 'vitest';
+import { Sandbox as JustBash } from 'just-bash';
+import { describe, expect, it, vi } from 'vitest';
 import { createAgent } from './create-agent.js';
-import { createSandbox } from './sandbox-handle.js';
+import {
+  createSandbox,
+  createVirtualSandbox,
+  type Sandbox,
+} from './sandbox-handle.js';
 import { createSandboxProvider, type SandboxProvider } from './sandbox.js';
 import { createThread } from './thread.js';
 
@@ -276,5 +281,74 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
         finishReason: 'stop',
       },
     );
+  });
+});
+
+describe('grep tool per sandbox type (end to end)', { timeout: 30_000 }, () => {
+  /** The grep commands just-bash gets while Pi's grep tool searches a tree. */
+  async function grepCommands(sandbox: Sandbox): Promise<{
+    commands: string[];
+    result: string | undefined;
+  }> {
+    const toolResults: string[] = [];
+    try {
+      for (let index = 0; index < 120; index += 1) {
+        const name = `src/f${String(index).padStart(3, '0')}.ts`;
+        await sandbox.writeFile(name, 'const value = 1;\n'.repeat(30));
+      }
+      const runCommand = vi.spyOn(JustBash.prototype, 'runCommand');
+      const agent = createAgent({
+        model: 'fake/model',
+        pi: {
+          extensions: [
+            toolCallingProvider(
+              [{ name: 'grep', arguments: { pattern: 'const' } }],
+              toolResults,
+            ),
+          ],
+        },
+      });
+      await agent.run({ prompt: 'go', sandbox });
+      const calls = runCommand.mock.calls as unknown as [{ args?: string[] }][];
+      const commands = calls
+        .map(([input]) => input.args?.join(' ') ?? '')
+        .filter(command => command.includes("grep '-r'"))
+        // Every sandbox has its own workspace name.
+        .map(command => command.replace(/pi-[0-9a-f-]{36}/g, 'pi-id'));
+      return { commands, result: toolResults[0] };
+    } finally {
+      vi.restoreAllMocks();
+      await sandbox.destroy();
+    }
+  }
+
+  it('stops early in the virtual sandbox and nowhere else', async () => {
+    const custom = await grepCommands(
+      await createSandbox({
+        type: 'custom',
+        provider: customProvider(session => session),
+      }),
+    );
+    expect(custom.commands).toHaveLength(1);
+    expect(custom.commands[0]).toContain(
+      "-e 'const' '.' /dev/null; grep_status",
+    );
+
+    for (const sandbox of [
+      await createVirtualSandbox(),
+      await createSandbox({ type: 'virtual' }),
+    ]) {
+      const virtual = await grepCommands(sandbox);
+      expect(virtual.result).toBe(custom.result);
+      expect(virtual.commands).toHaveLength(1);
+      expect(virtual.commands[0]).toContain("'src/f000.ts' 'src/f001.ts'");
+      expect(virtual.commands[0]).not.toContain('src/f050.ts');
+    }
+
+    // A caller's PATH may lead to another grep.
+    const withPath = await grepCommands(
+      await createVirtualSandbox({ env: { PATH: '/tools:/usr/bin:/bin' } }),
+    );
+    expect(withPath).toEqual(custom);
   });
 });

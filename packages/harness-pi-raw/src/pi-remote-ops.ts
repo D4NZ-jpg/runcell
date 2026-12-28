@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
+import { grepFirstFiles } from './pi-grep-early-stop';
 import type { PiPathMapper } from './pi-paths';
 import { shellQuote } from './pi-utils';
 
@@ -11,6 +12,8 @@ export type PiRemoteFileChangeKind = 'create' | 'modify';
 export interface PiRemoteOpsOptions {
   readonly sandbox: Experimental_SandboxSession;
   readonly paths: PiPathMapper;
+  /** See `PiSessionSettings.stopGrepEarly`. */
+  readonly stopGrepEarly?: boolean;
   readonly onFileChange?: (
     event: PiRemoteFileChangeKind,
     relativePath: string,
@@ -260,13 +263,36 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     ];
     // GNU grep omits the name of a single file; a second operand restores it.
     // The virtual sandbox's grep has no -H.
-    const result = await runShell(
-      [
-        `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_GREP_NOT_FOUND__"; exit 2; fi`,
-        `cd ${shellQuote(options.paths.sandboxWorkDir)}`,
-        `{ grep ${flags.map(shellQuote).join(' ')} -e ${shellQuote(pattern)} ${shellQuote(targetPath)} /dev/null; grep_status=$?; printf '\\n__PI_GREP_EXIT__%s\\n' "$grep_status" >&2; } | head -n ${limit}`,
-      ].join('; '),
-    );
+    const grepCommand = (operands: readonly string[]): string =>
+      `grep ${flags.map(shellQuote).join(' ')} -e ${shellQuote(pattern)} ${operands.map(shellQuote).join(' ')} /dev/null`;
+    const firstLines = options.stopGrepEarly
+      ? await grepFirstFiles({
+          sandbox: options.sandbox,
+          searchRoot: remotePath,
+          targetPath,
+          pattern,
+          literal: input.literal === true,
+          ignoreCase: input.ignoreCase === true,
+          glob: input.glob,
+          limit,
+          search: async operands => {
+            const { stdout } = await runShell(grepCommand(operands), {
+              cwd: options.paths.sandboxWorkDir,
+            });
+            return stdout;
+          },
+        })
+      : undefined;
+    const result =
+      firstLines !== undefined
+        ? { exitCode: 0, stdout: firstLines, stderr: '' }
+        : await runShell(
+            [
+              `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_GREP_NOT_FOUND__"; exit 2; fi`,
+              `cd ${shellQuote(options.paths.sandboxWorkDir)}`,
+              `{ ${grepCommand([targetPath])}; grep_status=$?; printf '\\n__PI_GREP_EXIT__%s\\n' "$grep_status" >&2; } | head -n ${limit}`,
+            ].join('; '),
+          );
 
     if (result.exitCode === 2 && result.stdout === '__PI_GREP_NOT_FOUND__\n') {
       throw new Error(`Path not found: ${input.path ?? '.'}`);
