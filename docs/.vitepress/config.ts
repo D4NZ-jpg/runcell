@@ -7,7 +7,6 @@ export default defineConfig({
   title: 'Runcell',
   description:
     'Open-source TypeScript runtime for agents that use files and tools, with sandbox workspaces, validated results, and persistent threads.',
-  base: '/',
   cleanUrls: true,
   sitemap: { hostname: 'https://runcell.run' },
   // Attach each page's raw markdown (minus frontmatter) so the theme can offer
