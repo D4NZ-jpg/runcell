@@ -920,13 +920,14 @@ async function runAttemptInWorkDir({
         changedFiles,
         maxConcurrentReads: fileCallLimits.reads,
         abortSignal: runOptions.signal,
+        mayFail: () => submission.hasValue,
         onFileChange: events?.onFileChange,
         onFailure(error) {
           readBack.failed = true;
           turnAbortController.abort(error);
         },
       });
-      try {
+      const readStream = async () => {
         const result = await harnessAgent.stream({
           session,
           prompt:
@@ -967,6 +968,11 @@ async function runAttemptInWorkDir({
             },
           });
         }
+      };
+      try {
+        // The run needs every changed file. A failed read ended the turn, so it
+        // replaces whatever the stream threw after it.
+        await readStream().finally(() => fileChanges.settled());
       } catch (error) {
         streamThrown = error;
         didStreamThrow = true;
@@ -975,14 +981,6 @@ async function runAttemptInWorkDir({
         if (activeTurnAbortController === turnAbortController) {
           activeTurnAbortController = undefined;
         }
-      }
-      // The run needs every changed file. A failed read ended the turn, so it
-      // is the cause of whatever the stream threw after it.
-      try {
-        await fileChanges.settled();
-      } catch (error) {
-        streamThrown = error;
-        didStreamThrow = true;
       }
 
       // A submission takes precedence over trailing abort, timeout, or
@@ -2227,6 +2225,7 @@ function createFileChangeReader({
   changedFiles,
   maxConcurrentReads,
   abortSignal,
+  mayFail,
   onFileChange,
   onFailure,
 }: {
@@ -2234,6 +2233,8 @@ function createFileChangeReader({
   changedFiles: Map<string, ChangedFile>;
   maxConcurrentReads: number;
   abortSignal?: AbortSignal;
+  /** Whether the run succeeds without a file that cannot be read. */
+  mayFail: () => boolean;
   onFileChange?: (file: ChangedFile) => void;
   onFailure: (error: unknown) => void;
 }): FileChangeReader {
@@ -2290,7 +2291,11 @@ function createFileChangeReader({
   const reads = createConcurrentCalls<PendingChange, Uint8Array | null>({
     limit: maxConcurrentReads,
     onFailure,
-    call: pending => read(pending.change),
+    call: pending =>
+      read(pending.change).catch((error: unknown) => {
+        if (mayFail()) return null;
+        throw error;
+      }),
     consume: (bytes, pending) => {
       record(bytes, pending.change);
       if (latest === pending) latest = undefined;

@@ -937,6 +937,29 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
       expect(finished).toHaveLength(1);
     });
 
+    it('keeps the other changed files when a read fails after an accepted submitResult', async () => {
+      const finished: unknown[] = [];
+      const result = await createReadBackAgent(
+        [
+          [writeCall('lost.txt', 'one'), writeCall('kept.txt', 'two')],
+          { name: 'submitResult', arguments: { answer: 42 } },
+        ],
+        async (filePath, read) => {
+          await sleep(filePath.endsWith('/lost.txt') ? 100 : 150);
+          if (filePath.endsWith('/lost.txt'))
+            throw new Error('connection lost');
+          return read();
+        },
+      ).run({
+        prompt: 'go',
+        schema: z.object({ answer: z.number() }),
+        events: { onFinish: event => finished.push(event) },
+      });
+      expect(result.data).toEqual({ answer: 42 });
+      expect(result.files.map(file => file.path)).toEqual(['kept.txt']);
+      expect(finished).toHaveLength(1);
+    });
+
     it('reports what the sandbox stored after several writes to one file', async () => {
       const seen: string[] = [];
       let reads = 0;

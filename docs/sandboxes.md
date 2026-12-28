@@ -278,7 +278,7 @@ Raise it only if one session of your provider accepts that many file calls at
 once, and your backend allows that many requests. A call that the backend
 rejects, for example with status 429, fails the run or the snapshot. With 1000
 files and a simulated 50 ms per call, a limit of 16 cut a snapshot from about 51
-to 3.5 seconds. A provider without round trips gains nothing.
+to 3.3 seconds. A provider without round trips gains nothing.
 
 With a limit above 1, `onToolResult` can arrive later than the text that follows
 it; see [Events](./files-tools-events.md#events).
