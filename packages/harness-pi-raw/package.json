@@ -19,7 +19,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "npm run clean && tsup --tsconfig tsconfig.build.json",
+    "build": "npm run clean && tsup",
     "build:watch": "npm run clean && tsup --watch",
     "clean": "del-cli dist *.tsbuildinfo",
     "type-check": "npm run typecheck",
