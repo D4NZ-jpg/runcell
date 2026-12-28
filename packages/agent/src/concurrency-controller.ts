@@ -453,7 +453,8 @@ function isValidLease(value: unknown): value is ConcurrencyLease {
   );
 }
 
-function isInstance(
+/** `instanceof` that treats a throwing check (an exotic proxy) as `false`. */
+export function isInstance(
   value: unknown,
   ctor: abstract new (...args: never[]) => object,
 ): boolean {

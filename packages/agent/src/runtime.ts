@@ -45,11 +45,13 @@ import type { ConcurrencyEvent } from './concurrency.js';
 import {
   combineRunConcurrency,
   createRunConcurrency,
+  isInstance,
   type RunConcurrency,
 } from './concurrency-controller.js';
 import {
   ConcurrencyTimeoutError,
   CredentialError,
+  defineUsage,
   ExtensionError,
   IncompleteResultError,
   TurnError,
@@ -278,7 +280,7 @@ async function runCredentialAttempts(
         });
         continue;
       }
-      if (isInstanceOfSafe(error, ExtensionError)) {
+      if (isInstance(error, ExtensionError)) {
         throw error;
       }
       const extensionError = findPiExtensionError(error);
@@ -496,21 +498,6 @@ function isCredentialFailure(error: unknown): boolean {
     return false;
   }
   return false;
-}
-
-/**
- * `instanceof` that treats a throwing check (an exotic proxy) as `false`.
- * Callers fall back to wrapping, which never inspects the value again.
- */
-function isInstanceOfSafe(
-  value: unknown,
-  constructor: abstract new (...args: never[]) => object,
-): boolean {
-  try {
-    return value instanceof constructor;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -1016,7 +1003,7 @@ async function runAttemptInWorkDir({
     const useConcurrencyFailure =
       concurrencyFailure !== undefined &&
       (!callerAborted ||
-        isInstanceOfSafe(concurrencyFailure, ConcurrencyTimeoutError));
+        isInstance(concurrencyFailure, ConcurrencyTimeoutError));
     const extensionError =
       callerAborted || useConcurrencyFailure
         ? undefined
@@ -1079,11 +1066,7 @@ async function runAttemptInWorkDir({
 
 function withUsage(error: ConcurrencyError, usage: RunUsage): ConcurrencyError {
   if (error.usage === undefined) {
-    Object.defineProperty(error, 'usage', {
-      value: usage,
-      configurable: true,
-      enumerable: true,
-    });
+    defineUsage(error, usage);
   }
   return error;
 }
@@ -1110,11 +1093,7 @@ function toRunFailure(
   ownFailure: TurnError | IncompleteResultError | undefined,
 ): Error {
   if (ownFailure !== undefined && error === ownFailure) {
-    Object.defineProperty(ownFailure, 'usage', {
-      value: usage,
-      configurable: true,
-      enumerable: true,
-    });
+    defineUsage(ownFailure, usage);
     return ownFailure;
   }
   return new TurnError(failureMessage(error), { cause: error, usage });
@@ -1816,31 +1795,20 @@ function toToolInputSchema<TSchema extends AgentSchema>(
     {},
     {
       validate: async value => {
-        const result = await validateAgentSchema(schema, value);
-        if (result.success) {
-          return { success: true, value: result.data };
+        const result = await schema['~standard'].validate(value);
+        if (result.issues !== undefined) {
+          return {
+            success: false,
+            error: new Error(formatStandardSchemaIssues(result.issues)),
+          };
         }
         return {
-          success: false,
-          error: new Error(formatStandardSchemaIssues(result.issues)),
+          success: true,
+          value: result.value as InferSchemaOutput<TSchema>,
         };
       },
     },
   );
-}
-
-async function validateAgentSchema<TSchema extends AgentSchema>(
-  schema: TSchema,
-  value: unknown,
-): Promise<
-  | { success: true; data: InferSchemaOutput<TSchema> }
-  | { success: false; issues: readonly StandardSchemaV1.Issue[] }
-> {
-  const result = await schema['~standard'].validate(value);
-  if (result.issues !== undefined) {
-    return { success: false, issues: result.issues };
-  }
-  return { success: true, data: result.value as InferSchemaOutput<TSchema> };
 }
 
 function isZodSchema(schema: AgentSchema): boolean {
