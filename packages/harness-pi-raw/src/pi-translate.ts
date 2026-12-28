@@ -24,8 +24,6 @@ export interface PiTranslatorState {
    * first `thinking_delta`.
    */
   currentReasoningId: string | undefined;
-  /** Whether a `reasoning-start` event has already been emitted. */
-  reasoningStarted: boolean;
   /**
    * Tool-call id → tool name for the calls Pi has started and not yet ended
    * (used to fill in `toolName` on results).
@@ -40,7 +38,7 @@ export interface PiTranslatorState {
    * submitted value here lets the result projection surface the original object
    * — matching the other adapters — while the model still receives the text.
    * Populated by the session's `submitToolResult`; consumed (and cleared) when
-   * the matching `tool_result`/`tool_execution_end` event is translated.
+   * the matching `tool_execution_end` event is translated.
    */
   hostToolResults: Map<string, unknown>;
   /**
@@ -85,23 +83,17 @@ export interface PiTranslatorState {
 export interface PiTranslatorStateOptions {
   readonly builtinToolNames?: ReadonlyArray<string>;
   readonly hostToolNames?: ReadonlyArray<string>;
-  readonly nativeToCommon?:
-    ReadonlyMap<string, string> | Record<string, string>;
+  readonly nativeToCommon?: Record<string, string>;
 }
 
 export function createPiTranslatorState(
   options: PiTranslatorStateOptions = {},
 ): PiTranslatorState {
-  const map =
-    options.nativeToCommon instanceof Map
-      ? options.nativeToCommon
-      : new Map(Object.entries(options.nativeToCommon ?? {}));
   return {
     promptStarted: false,
     streamedAssistantText: '',
     currentTextId: undefined,
     currentReasoningId: undefined,
-    reasoningStarted: false,
     observedToolNames: new Map(),
     hostToolResults: new Map(),
     activeHostToolCalls: new Set(),
@@ -109,7 +101,9 @@ export function createPiTranslatorState(
     duplicateToolCallIds: new Set(),
     hostToolNames: new Set(options.hostToolNames ?? []),
     builtinToolNames: new Set(options.builtinToolNames ?? []),
-    nativeToCommonNameMap: map,
+    nativeToCommonNameMap: new Map(
+      Object.entries(options.nativeToCommon ?? {}),
+    ),
   };
 }
 
@@ -120,22 +114,13 @@ function newId(): string {
 /**
  * Pi's `tool_execution_end` event payload (`result`) is a Pi `AgentToolResult`
  * envelope `{ content: (TextContent | ImageContent)[], details, terminate? }`.
- * The `tool_result` event uses a flat shape with `content` and `details` at
- * the top level. In both cases we extract just the text payload (joined when
- * multiple text parts are present) so the AI SDK consumer sees the raw
- * string the tool produced.
+ * We extract just the text payload (joined when multiple text parts are
+ * present) so the AI SDK consumer sees the raw string the tool produced.
  */
 function unwrapPiToolResult(event: PiSessionEvent): never {
-  const candidates: unknown[] = [];
-  const result = event.result as unknown;
-  if (result && typeof result === 'object') {
-    const inner = (result as { content?: unknown }).content;
-    if (Array.isArray(inner)) candidates.push(inner);
-  }
-  if (Array.isArray(event.content)) candidates.push(event.content);
-
-  for (const content of candidates) {
-    if (!Array.isArray(content)) continue;
+  const content = (event.result as { content?: unknown } | null | undefined)
+    ?.content;
+  if (Array.isArray(content)) {
     const textParts = content.filter(
       (p): p is { type: 'text'; text: string } =>
         !!p &&
@@ -148,17 +133,11 @@ function unwrapPiToolResult(event: PiSessionEvent): never {
     }
   }
 
-  if (typeof event.result === 'string') return event.result as never;
-  if (typeof event.content === 'string') return event.content as never;
-  return (event.result ?? event.content ?? null) as never;
+  return (event.result ?? null) as never;
 }
 
-function resolveToolName(
-  state: PiTranslatorState,
-  nativeName: string,
-): { wire: string; native: string } {
-  const common = state.nativeToCommonNameMap.get(nativeName);
-  return { wire: common ?? nativeName, native: nativeName };
+function resolveToolName(state: PiTranslatorState, nativeName: string): string {
+  return state.nativeToCommonNameMap.get(nativeName) ?? nativeName;
 }
 
 /**
@@ -203,7 +182,6 @@ export function translatePiEvent(
       state.streamedAssistantText = '';
       state.currentTextId = undefined;
       state.currentReasoningId = undefined;
-      state.reasoningStarted = false;
       return [];
     }
 
@@ -216,12 +194,11 @@ export function translatePiEvent(
         // If reasoning was active, close it before opening the text block so
         // consumers can reset block-scoped formatting (ANSI colors, etc.)
         // between sections.
-        if (state.reasoningStarted && state.currentReasoningId) {
+        if (state.currentReasoningId) {
           parts.push({
             type: 'reasoning-end',
             id: state.currentReasoningId,
           });
-          state.reasoningStarted = false;
           state.currentReasoningId = undefined;
         }
         if (!state.currentTextId) {
@@ -249,9 +226,6 @@ export function translatePiEvent(
         }
         if (!state.currentReasoningId) {
           state.currentReasoningId = newId();
-        }
-        if (!state.reasoningStarted) {
-          state.reasoningStarted = true;
           parts.push({ type: 'reasoning-start', id: state.currentReasoningId });
         }
         parts.push({
@@ -286,9 +260,8 @@ export function translatePiEvent(
         parts.push({ type: 'text-end', id: state.currentTextId });
         state.currentTextId = undefined;
       }
-      if (state.reasoningStarted && state.currentReasoningId) {
+      if (state.currentReasoningId) {
         parts.push({ type: 'reasoning-end', id: state.currentReasoningId });
-        state.reasoningStarted = false;
         state.currentReasoningId = undefined;
       }
       return parts;
@@ -296,7 +269,8 @@ export function translatePiEvent(
 
     case 'tool_execution_start': {
       if (!event.toolCallId || !event.toolName) return [];
-      const { wire, native } = resolveToolName(state, event.toolName);
+      const native = event.toolName;
+      const wire = resolveToolName(state, native);
       if (
         state.observedToolNames.has(event.toolCallId) ||
         state.awaitedHostToolResults.has(event.toolCallId) ||
@@ -312,7 +286,7 @@ export function translatePiEvent(
       }
       state.observedToolNames.set(event.toolCallId, wire);
       const providerExecuted = state.builtinToolNames.has(native);
-      const input = serializeToolOutput(event.args ?? event.input ?? {});
+      const input = serializeToolOutput(event.args ?? {});
       return [
         {
           type: 'tool-call',
@@ -325,13 +299,12 @@ export function translatePiEvent(
       ];
     }
 
-    case 'tool_execution_end':
-    case 'tool_result': {
+    case 'tool_execution_end': {
       if (!event.toolCallId) return [];
       // The event's own name wins: parallel calls that share an id would
       // otherwise all be reported under the last recorded name.
       const wire = event.toolName
-        ? resolveToolName(state, event.toolName).wire
+        ? resolveToolName(state, event.toolName)
         : state.observedToolNames.get(event.toolCallId);
       if (!wire) return [];
       /*

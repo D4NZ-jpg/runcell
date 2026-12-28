@@ -1063,11 +1063,10 @@ export async function createPiSession(
     };
   }
 
-  function buildToolDefinitions(userTools: ReadonlyArray<HarnessV1ToolSpec>): {
-    customTools: ToolDefinition[];
-    builtinNames: string[];
-  } {
-    const customTools: ToolDefinition[] = [
+  function buildToolDefinitions(
+    userTools: ReadonlyArray<HarnessV1ToolSpec>,
+  ): ToolDefinition[] {
+    return [
       ...PI_NATIVE_BUILTIN_NAMES.map(native =>
         buildBuiltinToolDefinition({
           native,
@@ -1085,10 +1084,6 @@ export async function createPiSession(
         }),
       ),
     ];
-    return {
-      customTools,
-      builtinNames: [...PI_NATIVE_BUILTIN_NAMES],
-    };
   }
 
   async function rebuildPiSession(
@@ -1108,7 +1103,7 @@ export async function createPiSession(
       await new Promise(resolve => setTimeout(resolve, 25));
     }
 
-    const { customTools, builtinNames } = buildToolDefinitions(userTools);
+    const customTools = buildToolDefinitions(userTools);
 
     /*
      * Extension-vs-extension shadowing follows Pi semantics, but a name shared
@@ -1187,7 +1182,7 @@ export async function createPiSession(
     }
 
     translatorState = createPiTranslatorState({
-      builtinToolNames: builtinNames,
+      builtinToolNames: PI_NATIVE_BUILTIN_NAMES,
       hostToolNames: userTools.map(spec => spec.name),
       nativeToCommon: NATIVE_TO_COMMON,
     });
@@ -1288,7 +1283,7 @@ export async function createPiSession(
     // Fresh translator state for the new turn — keep the tool sets the
     // session was built with.
     translatorState = createPiTranslatorState({
-      builtinToolNames: [...PI_NATIVE_BUILTIN_NAMES],
+      builtinToolNames: PI_NATIVE_BUILTIN_NAMES,
       hostToolNames: userTools.map(spec => spec.name),
       nativeToCommon: NATIVE_TO_COMMON,
     });

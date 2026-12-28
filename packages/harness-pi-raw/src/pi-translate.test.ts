@@ -454,18 +454,6 @@ describe('translatePiEvent', () => {
       state,
     );
     expect(nested[0]).toMatchObject({ type: 'tool-result', result: '' });
-
-    const flat = translatePiEvent(
-      {
-        type: 'tool_result',
-        toolCallId: 'c7',
-        toolName: 'bash',
-        content: [{ type: 'text', text: '' }],
-        details: undefined,
-      } as PiSessionEvent,
-      state,
-    );
-    expect(flat[0]).toMatchObject({ type: 'tool-result', result: '' });
   });
 
   it('forgets a call once it ends with its host result so its id may be used again', () => {

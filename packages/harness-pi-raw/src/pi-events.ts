@@ -19,9 +19,7 @@ export const piSessionEventSchema = z
     toolCallId: z.string().optional(),
     toolName: z.string().optional(),
     args: z.unknown().optional(),
-    input: z.unknown().optional(),
     result: z.unknown().optional(),
-    content: z.unknown().optional(),
     isError: z.boolean().optional(),
     // Compaction events (`compaction_start` / `compaction_end`). `result` (a
     // `CompactionResult`) rides the shared `result` field above; `reason`
@@ -33,17 +31,6 @@ export const piSessionEventSchema = z
     // last attempt's error when it did not.
     success: z.boolean().optional(),
     finalError: z.string().optional(),
-    error: z
-      .union([
-        z.string(),
-        z
-          .object({
-            errorMessage: z.string().optional(),
-            stopReason: z.string().optional(),
-          })
-          .passthrough(),
-      ])
-      .optional(),
     message: z
       .object({
         role: z.string().optional(),
@@ -73,43 +60,15 @@ export function parseNativeEvent(raw: unknown): PiSessionEvent | undefined {
  * `getPiTerminalError`.
  */
 export function getPiTerminalError(event: PiSessionEvent): string | undefined {
-  const isTerminalStopReason = (value: string | undefined) =>
-    value === 'error' || value === 'aborted';
-
-  if (typeof event.error === 'string' && event.error.trim()) {
-    return event.error.trim();
-  }
-
-  if (event.error && typeof event.error === 'object') {
-    const errorMessage = event.error.errorMessage?.trim();
-    if (errorMessage) {
-      return errorMessage;
-    }
-    const stopReason = event.error.stopReason?.trim();
-    if (isTerminalStopReason(stopReason)) {
-      return stopReason;
-    }
-  }
-
   const messageError = event.message?.errorMessage?.trim();
   if (messageError) {
     return messageError;
   }
 
-  const messageStopReason = event.message?.stopReason?.trim();
-  if (isTerminalStopReason(messageStopReason)) {
-    return messageStopReason;
-  }
-
-  if (
-    event.isError &&
-    typeof event.content === 'string' &&
-    event.content.trim()
-  ) {
-    return event.content.trim();
-  }
-
-  return undefined;
+  const stopReason = event.message?.stopReason?.trim();
+  return stopReason === 'error' || stopReason === 'aborted'
+    ? stopReason
+    : undefined;
 }
 
 /** Pull the assistant text from a `turn_end` / `message_end` event payload. */
