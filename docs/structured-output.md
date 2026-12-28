@@ -10,7 +10,7 @@ schema, the model's text is the output.
 import { createAgent } from 'runcell';
 import { z } from 'zod';
 
-const agent = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const agent = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 
 const result = await agent.run({
   prompt: 'Triage this bug report.',

@@ -6,7 +6,7 @@ same thread to consecutive runs and each one continues where the last ended.
 ```ts
 import { createAgent, createThread } from 'runcell';
 
-const agent = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const agent = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 const thread = createThread();
 
 await agent.run({ prompt: 'Remember: the codename is Falcon.', thread });

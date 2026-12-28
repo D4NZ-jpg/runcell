@@ -14,7 +14,7 @@ or thinking effort. Override it for one run with the run-level `pi` option:
 import { createAgent } from 'runcell';
 
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   pi: { thinkingLevel: 'high' },
 });
 
@@ -55,7 +55,7 @@ import { createAgent } from 'runcell';
 import claudeAuth from 'pi-claude-auth';
 
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: 'local',
   pi: { extensions: [claudeAuth] },
 });

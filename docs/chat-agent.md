@@ -23,7 +23,7 @@ import { createAgent, createThread } from 'runcell';
 import readline from 'node:readline/promises';
 
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: 'local',
 });
 const thread = createThread();
@@ -64,7 +64,7 @@ import {
   type ThreadState,
 } from 'runcell';
 
-const agent = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const agent = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 
 // Works as a Next.js route handler, Hono handler, Bun.serve fetch, etc.
 export async function POST(req: Request): Promise<Response> {

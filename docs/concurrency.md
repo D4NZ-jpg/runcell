@@ -13,7 +13,7 @@ import { createAgent, createConcurrencyLimiter } from 'runcell';
 const claude = createConcurrencyLimiter({ maxConcurrent: 4 });
 
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   concurrency: { limiter: claude },
 });
 ```
@@ -77,7 +77,7 @@ const claude = createConcurrencyLimiter({
 });
 
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   concurrency: { limiter: claude, workload: 'background' },
 });
 
@@ -132,7 +132,7 @@ const claude = createConcurrencyLimiter({
 // InMemoryConcurrencyLimiter<'interactive' | 'background'>
 
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   concurrency: { limiter: claude, workload: 'background' },
 });
 // Agent<'interactive' | 'background'>

@@ -205,7 +205,7 @@ const agent = createAgent({
 
 ```ts
 const agent = createAgent({
-  model: 'openai-codex/gpt-5.5',
+  model: 'openai-codex/gpt-6-sol',
   credentials: 'local',
   events: {
     onModelRequest: event => console.log(event),

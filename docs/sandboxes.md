@@ -10,7 +10,7 @@ Every run executes inside a sandbox workspace. There are two ways to get one:
 ```ts
 import { createAgent, createVirtualSandbox } from 'runcell';
 
-const agent = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const agent = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 
 // Ephemeral: fresh workspace, gone after the run.
 await agent.run({ prompt: 'One-off task.' });
@@ -31,9 +31,9 @@ it in `finally`:
 ```ts
 import { createAgent, createSandbox } from 'runcell';
 
-const lead = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const lead = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 const worker = createAgent({ model: 'openai/gpt-5.1-codex' });
-const reviewer = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const reviewer = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 
 const sandbox = await createSandbox({
   type: 'vercel',

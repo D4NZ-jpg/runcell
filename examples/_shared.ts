@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import type { Credentials } from 'runcell';
 
 export function exampleModel(): string {
-  return process.env['RUNCELL_EXAMPLE_MODEL'] ?? 'anthropic/claude-sonnet-4-5';
+  return process.env['RUNCELL_EXAMPLE_MODEL'] ?? 'anthropic/claude-sonnet-5-6';
 }
 
 export function exampleCredentials(): Credentials {

@@ -31,7 +31,7 @@ workspace. A run can return:
 ```ts
 import { createAgent, createThread } from 'runcell';
 
-const agent = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const agent = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 const thread = createThread();
 
 // A chat turn: stream the reply, keep the memory.
@@ -126,19 +126,19 @@ import { createAgent } from 'runcell';
 
 // Local development: run on your subscription login (see npx pi above).
 const dev = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: 'local',
 });
 
 // Production: credentials come from environment variables (default).
-const agent = createAgent({ model: 'anthropic/claude-sonnet-4-5' });
+const agent = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 
 const reply = await agent.run({ prompt: 'Say hello.' });
 console.log(reply.text);
 ```
 
 Model ids can be provider-qualified when one id exists under several providers:
-`openai-codex/gpt-5.5`.
+`openai-codex/gpt-6-sol`.
 
 For a chat UI, the run streams as the wire format [assistant-ui](https://www.assistant-ui.com)
 and AI SDK's `useChat` consume. The whole backend is one route handler:

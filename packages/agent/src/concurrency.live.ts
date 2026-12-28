@@ -15,7 +15,7 @@ import {
 const live = process.env['RUNCELL_LIVE'] === '1' ? it : it.skip;
 const timeoutMs = Number(process.env['RUNCELL_LIVE_TIMEOUT_MS'] ?? 180_000);
 const model =
-  process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-4-5';
+  process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6';
 
 function credentials(): Credentials {
   const value = process.env['RUNCELL_LIVE_CREDENTIALS'] ?? 'local';

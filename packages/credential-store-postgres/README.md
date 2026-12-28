@@ -16,7 +16,7 @@ const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const store = createPostgresCredentialStore({ pool });
 
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: { type: 'shared', key: 'prod-agent-default', store },
 });
 ```

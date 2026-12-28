@@ -26,7 +26,7 @@ describe('live UI message stream conformance', () => {
       const toolCalls: unknown[] = [];
       const agent = createAgent({
         model:
-          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-4-5',
+          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6',
         credentials: credentialsFromEnv(),
         tools: {
           ping: {

@@ -95,7 +95,7 @@ The browser opens, you sign in, and the OAuth tokens land in
 
 ```ts
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: 'local',
 });
 ```
@@ -123,7 +123,7 @@ If you omit `credentials`, `runcell` uses environment variables:
 
 ```ts
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
 });
 ```
 
@@ -131,7 +131,7 @@ This is equivalent to:
 
 ```ts
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: { type: 'env' },
 });
 ```
@@ -144,7 +144,7 @@ configuration layer. Keys are by provider id (the model prefix, for example
 
 ```ts
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: {
     type: 'apiKeys',
     keys: {
@@ -160,7 +160,7 @@ Use a specific local credential directory:
 
 ```ts
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: { type: 'agentDir', path: '/path/to/agent-dir' },
 });
 ```
@@ -171,7 +171,7 @@ Pass an array to try credential sources in order:
 
 ```ts
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: [
     { type: 'shared', key: 'prod', store }, // preferred: shared subscription logins
     { type: 'env' }, // fallback: API keys from the environment
@@ -240,7 +240,7 @@ implement the interface yourself:
 
 ```ts
 const agent = createAgent({
-  model: 'anthropic/claude-sonnet-4-5',
+  model: 'anthropic/claude-sonnet-5-6',
   credentials: {
     type: 'shared',
     key: 'prod-agent-default',
