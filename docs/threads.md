@@ -72,6 +72,11 @@ Use `clone()` to branch a conversation at any point and continue both branches
 independently. This also applies to two `threadFromJSON()` copies of one stored
 thread, for example when a chat client sends twice.
 
+A copy holds the turns recorded so far. Turns added to one copy never reach
+another, also when the copies run at the same time in one
+[shared sandbox](./sandboxes.md#sharing-and-concurrency). runcell does not merge
+copies: if you save two of them under one key, the last save wins.
+
 On the virtual sandbox, branches that run one after the other share the
 provider's prompt cache for their common history. When two branches run at the
 same time in one process, one of them gets a new workspace directory name. Its

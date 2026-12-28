@@ -105,8 +105,17 @@ await Promise.all([
 
 runcell keeps its bookkeeping consistent under concurrent use, but does not
 coordinate application-level access. Two agents may write the same file, just
-as two processes may on a real machine. If you want mutual
-exclusion, one opt-in primitive is provided:
+as two processes may on a real machine.
+
+Conversations stay separate in a shared sandbox: a run never continues with the
+turns of another thread or of another copy of its thread. Everything else in the
+sandbox is shared. An agent can read and change every file, process and
+environment variable there, including what a run for another user left behind,
+and runcell writes a thread's history to a file in the workspace for a moment at
+the start and end of each run. Use one sandbox per user or tenant when they must
+not see each other's data.
+
+If you want mutual exclusion, one opt-in primitive is provided:
 
 ```ts
 await sandbox.lock('package.json', async () => {

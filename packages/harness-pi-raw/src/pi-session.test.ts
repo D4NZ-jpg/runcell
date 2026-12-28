@@ -274,9 +274,9 @@ describe('createPiSession', () => {
 
   it('returns no journal name when stop cannot overwrite the sandbox copy', async () => {
     piMock.session = createPiAgentSession();
-    vi.mocked(SessionManager.open).mockReturnValueOnce({
-      getSessionFile: () => '/host/sessions/resumed.jsonl',
-    } as never);
+    vi.mocked(SessionManager.open).mockImplementationOnce(
+      file => ({ getSessionFile: () => file }) as never,
+    );
     const sandbox = createSandboxSession();
     vi.mocked(sandbox.readBinaryFile).mockResolvedValue(Buffer.from('{}\n'));
     vi.mocked(sandbox.writeBinaryFile).mockRejectedValue(
@@ -312,6 +312,25 @@ describe('createPiSession', () => {
     );
   });
 
+  it('gives sessions with one id their own journal directory and removes it with the session', async () => {
+    const input = { sessionId: 'session-shared-id' };
+    const sessionsDir = path.join(
+      tmpdir(),
+      'ai-sdk-harness',
+      'pi',
+      input.sessionId,
+      'sessions',
+    );
+    const first = await createTestPiSession(input);
+    const second = await createTestPiSession(input);
+    expect(fs.readdirSync(sessionsDir)).toHaveLength(2);
+
+    await first.doDestroy();
+    expect(fs.readdirSync(sessionsDir)).toHaveLength(1);
+    await second.doDestroy();
+    expect(fs.existsSync(sessionsDir)).toBe(false);
+  });
+
   it('releases the host resources when destroy runs while stop waits on the sandbox', async () => {
     // The first subscription is the session's; each turn adds its own.
     const subscribe = vi.fn(() => vi.fn());
@@ -323,9 +342,9 @@ describe('createPiSession', () => {
         emit: shutdown,
       },
     });
-    vi.mocked(SessionManager.open).mockReturnValueOnce({
-      getSessionFile: () => '/host/sessions/resumed.jsonl',
-    } as never);
+    vi.mocked(SessionManager.open).mockImplementationOnce(
+      file => ({ getSessionFile: () => file }) as never,
+    );
     const sandbox = createSandboxSession();
     vi.mocked(sandbox.readBinaryFile).mockResolvedValue(Buffer.from('{}\n'));
     const write = createDeferred<void>();

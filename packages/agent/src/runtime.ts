@@ -703,13 +703,18 @@ async function runAttemptInWorkDir({
     provider: sandboxProvider,
     sessionId: pinnedSessionId,
     ownsSandbox,
+    outlivesRun,
   } = resolveRunSandbox({ config, runOptions });
 
   // A thread carries its own compressed journal, so it can resume the exact
   // conversation in any sandbox. Without one, or with one whose bytes no
   // longer decode, fall back to neutral replay.
   const storedContinuation = readPiContinuation(threadInternals?.continuation);
-  const continuation = decodePiContinuation(storedContinuation);
+  const decoded = decodePiContinuation(storedContinuation);
+  const continuation = decoded && {
+    ...decoded,
+    resume: withOwnJournalFile(decoded.resume),
+  };
   const resumeFrom = continuation?.resume;
   const threadContext =
     threadInternals && continuation === undefined
@@ -783,6 +788,22 @@ async function runAttemptInWorkDir({
     resume: resumeFrom !== undefined,
     ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
   });
+  // Later runs and the caller can see the files of a sandbox that outlives this
+  // run, so the thread's journal is there only while it is handed over.
+  const removeJournal = async (resume: HarnessAgentResumeSessionState) => {
+    if (!outlivesRun || !sandboxContext) return;
+    const { session: sandbox, workDir } = sandboxContext;
+    const file = journalPath(workDir, resume);
+    if (!file) return;
+    await bestEffort(() =>
+      withTimeout(
+        Promise.resolve(
+          sandbox.run({ command: `rm -f -- ${shellQuote(file)}` }),
+        ),
+        REMOVE_JOURNAL_TIMEOUT_MS,
+      ),
+    );
+  };
   // The harness never stops or destroys a sandbox it was handed, so runcell
   // disposes the sandboxes it owns.
   const disposeOwnedSandbox = async () => {
@@ -798,8 +819,11 @@ async function runAttemptInWorkDir({
       ...(resumeFrom ? { resumeFrom } : {}),
       ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
     });
+    // Pi has read the journal by now.
+    if (resumeFrom) await removeJournal(resumeFrom);
   } catch (error) {
     await concurrency?.dispose();
+    if (resumeFrom) await removeJournal(resumeFrom);
     await disposeOwnedSandbox();
     throw error;
   }
@@ -1004,6 +1028,7 @@ async function runAttemptInWorkDir({
           interrupted,
           // A stored journal that did not decode must not be extended.
           previous: continuation && storedContinuation,
+          removeJournal,
         }),
       );
       if (captured) {
@@ -1148,6 +1173,8 @@ function appendCredentialGuidance(message: string): string {
 }
 
 const INTERRUPTED_CAPTURE_TIMEOUT_MS = 10_000;
+/** Shorter than the capture timeout, so a slow removal does not lose a capture. */
+const REMOVE_JOURNAL_TIMEOUT_MS = 5_000;
 
 /**
  * Flush Pi's journal into the sandbox (leaves it running) and return it as
@@ -1162,6 +1189,7 @@ async function captureContinuation({
   sandboxContext,
   interrupted,
   previous,
+  removeJournal,
 }: {
   session: {
     hasUnfinishedTurn(): boolean;
@@ -1171,14 +1199,21 @@ async function captureContinuation({
   interrupted: boolean;
   /** The capture this run resumed from; only its new bytes are compressed. */
   previous: PiContinuation | undefined;
+  removeJournal: (resume: HarnessAgentResumeSessionState) => Promise<void>;
 }): Promise<PiContinuation | undefined> {
   if (interrupted && session.hasUnfinishedTurn()) {
     return undefined;
   }
   const capture = (async () => {
     const resume = await session.detach();
-    const journal = await readJournal(sandboxContext, resume, previous);
-    return journal ? { engine: 'pi' as const, resume, ...journal } : undefined;
+    try {
+      const journal = await readJournal(sandboxContext, resume, previous);
+      return journal
+        ? { engine: 'pi' as const, resume, ...journal }
+        : undefined;
+    } finally {
+      await removeJournal(resume);
+    }
   })();
   return interrupted
     ? withTimeout(capture, INTERRUPTED_CAPTURE_TIMEOUT_MS)
@@ -1381,6 +1416,22 @@ function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
+/**
+ * Copies of a thread store the same journal file name and can run at the same
+ * time in one workspace, so every run reads and writes its own file.
+ */
+function withOwnJournalFile(
+  resume: HarnessAgentResumeSessionState,
+): HarnessAgentResumeSessionState {
+  const data = resume.data as { sessionFileName?: unknown } | undefined;
+  return typeof data?.sessionFileName === 'string'
+    ? {
+        ...resume,
+        data: { ...data, sessionFileName: `${randomUUID()}.jsonl` },
+      }
+    : resume;
+}
+
 function journalPath(
   workDir: string,
   resume: HarnessAgentResumeSessionState,
@@ -1552,6 +1603,8 @@ export function resolveRunSandbox({
   provider: SandboxProvider;
   sessionId: string | undefined;
   ownsSandbox: boolean;
+  /** Whether the workspace files can still exist after the run. */
+  outlivesRun: boolean;
 } {
   const reused = getSandboxInternals(runOptions.sandbox);
   if (reused) {
@@ -1559,6 +1612,7 @@ export function resolveRunSandbox({
       provider: createReusedSandboxProvider(reused),
       sessionId: reused.sessionToken,
       ownsSandbox: false,
+      outlivesRun: true,
     };
   }
 
@@ -1570,6 +1624,8 @@ export function resolveRunSandbox({
     provider: createSandboxProvider(sandboxConfig),
     sessionId: runOptions.sessionId,
     ownsSandbox: true,
+    outlivesRun:
+      sandboxConfig.type === 'host' || sandboxConfig.type === 'custom',
   };
 }
 
