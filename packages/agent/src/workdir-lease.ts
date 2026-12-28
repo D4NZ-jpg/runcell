@@ -1,0 +1,56 @@
+import { createHash } from 'node:crypto';
+
+export interface WorkDirLease {
+  /** Directory name, relative to the sandbox's default working directory. */
+  readonly name: string;
+  readonly release: () => void;
+}
+
+/*
+ * Pi routes host `fs` calls by working directory for the whole process, so two
+ * live runs must never share a name. The table lives on `globalThis` because a
+ * bundler can load more than one copy of this module into one process.
+ */
+const LEASED_NAMES_KEY = Symbol.for('runcell.workdir-leases.v1');
+
+function leasedNames(): Set<string> {
+  const store = globalThis as { [LEASED_NAMES_KEY]?: Set<string> };
+  return (store[LEASED_NAMES_KEY] ??= new Set());
+}
+
+/**
+ * Lease a working directory name that is the same on every run, so the `<cwd>`
+ * in the system prompt does not break provider prompt caches. While a live run
+ * holds the name, the next one gets `-2`, `-3`, and so on. Release it only
+ * after the run's session and sandbox are gone.
+ *
+ * The harness names other runs' directories `pi-<sessionId>`. The underscore
+ * keeps leased names apart from any session id a caller can choose.
+ */
+export function leaseWorkDir(conversationId: string | undefined): WorkDirLease {
+  const names = leasedNames();
+  // Keep application identifiers out of paths the model can see.
+  const base =
+    conversationId === undefined
+      ? 'pi_workspace'
+      : `pi_${createHash('sha256')
+          .update('runcell:workdir:v1\0')
+          .update(conversationId)
+          .digest('hex')
+          .slice(0, 16)}`;
+  let name = base;
+  for (let slot = 2; names.has(name); slot += 1) {
+    name = `${base}-${slot}`;
+  }
+  names.add(name);
+  let released = false;
+  return {
+    name,
+    release: () => {
+      // A second call must not free the name for a run that leased it since.
+      if (released) return;
+      released = true;
+      names.delete(name);
+    },
+  };
+}

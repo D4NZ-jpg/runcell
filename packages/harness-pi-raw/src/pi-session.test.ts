@@ -2690,6 +2690,36 @@ describe('createPiSession', () => {
     fs.rmSync(hostRoot, { recursive: true, force: true });
   });
 
+  it('unmounts the workspace when disposing the Pi session fails', async () => {
+    piMock.session = createPiAgentSession({
+      dispose: () => {
+        throw new Error('dispose boom');
+      },
+    });
+    const start = (sessionId: string) =>
+      createPiSession({
+        sessionId,
+        sandboxSession: createSandboxSession(),
+        sessionWorkDir: '/sandbox/dispose-fail',
+        skills: [],
+        settings: {},
+        isResume: false,
+      });
+
+    const first = await start('dispose-fail-1');
+    const control = await first.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      emit: vi.fn(),
+    });
+    await control.done;
+    await expect(first.doDestroy()).rejects.toThrow('dispose boom');
+
+    // A leftover mount would reject this second backing directory.
+    const second = await start('dispose-fail-2');
+    await second.doDestroy();
+  });
+
   it('rejects when a supplied extension fails to load', async () => {
     piMock.extensionErrors = [
       { path: '<inline:1>', error: 'keychain unavailable' },
