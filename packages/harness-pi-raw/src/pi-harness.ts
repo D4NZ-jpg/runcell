@@ -12,9 +12,7 @@ import { createPiSession, type PiSessionSettings } from './pi-session';
 
 /**
  * Configuration knobs for `createPi`. Pi runs as an in-process Node library
- * (no bridge), so there's no `port` or `startupTimeoutMs` to set. This local
- * fork intentionally exposes raw Pi SDK services/resource loading options in
- * addition to the stock auth/model/thinking settings.
+ * (no bridge), so there's no `port` or `startupTimeoutMs` to set.
  */
 export interface PiHarnessSettings extends PiSessionSettings {
   /**
@@ -103,8 +101,6 @@ const PI_BUILTIN_TOOLS = {
   } as HarnessV1BuiltinTool,
 } as const satisfies Record<string, HarnessV1BuiltinTool<any, any>>;
 
-export { HARNESS_ID } from './pi-harness-id';
-
 export function createPi(
   settings: PiHarnessSettings = {},
 ): HarnessV1<typeof PI_BUILTIN_TOOLS> {
@@ -112,7 +108,6 @@ export function createPi(
     specificationVersion: 'harness-v1',
     harnessId: HARNESS_ID,
     builtinTools: PI_BUILTIN_TOOLS,
-    supportsBuiltinToolApprovals: true,
     lifecycleStateSchema: piResumeStateSchema,
     doStart: async startOpts => {
       const lifecycleState = startOpts.continueFrom ?? startOpts.resumeFrom;
@@ -124,13 +119,9 @@ export function createPi(
         sessionId: startOpts.sessionId,
         sandboxSession: startOpts.sandboxSession,
         sessionWorkDir: startOpts.sessionWorkDir,
-        // @ai-sdk/harness 1.0.124 moved skills from start options to
-        // per-turn settings. runcell does not pass harness skills (Pi loads
-        // its own from `.pi/`/`.agents/`), so the session starts without any.
-        skills: [],
+        // Per-turn harness skills are not supported; Pi loads `.pi`/`.agents`.
         settings,
         isResume: lifecycleState != null,
-        permissionMode: startOpts.permissionMode,
         ...(resumeData?.sessionFileName
           ? { resumeSessionFileName: resumeData.sessionFileName }
           : {}),

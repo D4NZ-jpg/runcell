@@ -38,7 +38,6 @@ import {
   type ConcreteCredentialPlan,
   type CredentialAccount,
   type CredentialLease,
-  type CredentialPlan,
   type CredentialPool,
   type CredentialStore,
 } from './credentials.js';
@@ -46,11 +45,13 @@ import type { ConcurrencyEvent } from './concurrency.js';
 import {
   combineRunConcurrency,
   createRunConcurrency,
+  isInstance,
   type RunConcurrency,
 } from './concurrency-controller.js';
 import {
   ConcurrencyTimeoutError,
   CredentialError,
+  defineUsage,
   ExtensionError,
   IncompleteResultError,
   TurnError,
@@ -159,6 +160,12 @@ interface RunAttempt {
   priorUsage?: RunUsage;
 }
 
+/** What the attempt loop adds to the input of each attempt. */
+interface AttemptInput {
+  attempt: RunAttempt;
+  context: RunContext;
+}
+
 /** Usage of the attempts a run retried, kept across chain and pool hops. */
 interface RetriedUsage {
   usage: RunUsage | undefined;
@@ -221,9 +228,12 @@ export const defaultRuntime: RuncellRuntime = {
       input.agentOptions.events,
       input.runOptions.events,
     );
-    const { context, dispose } = input.context
-      ? { context: input.context, dispose: () => undefined }
-      : createInputRunContext(input);
+    const { context, dispose } = createRunContext({
+      concurrency: input.agentOptions.concurrency,
+      runConcurrency: input.runOptions.concurrency,
+      timeoutMs: input.runOptions.timeoutMs,
+      signal: input.runOptions.signal,
+    });
     try {
       return await runCredentialAttempts(
         { ...input, context },
@@ -235,15 +245,6 @@ export const defaultRuntime: RuncellRuntime = {
     }
   },
 };
-
-function createInputRunContext(input: RuntimeRunInput) {
-  return createRunContext({
-    concurrency: input.agentOptions.concurrency,
-    runConcurrency: input.runOptions.concurrency,
-    timeoutMs: input.runOptions.timeoutMs,
-    signal: input.runOptions.signal,
-  });
-}
 
 async function runCredentialAttempts(
   input: RuntimeRunInput & { context: RunContext },
@@ -288,7 +289,7 @@ async function runCredentialAttempts(
         });
         continue;
       }
-      if (isInstanceOfSafe(error, ExtensionError)) {
+      if (isInstance(error, ExtensionError)) {
         throw error;
       }
       const extensionError = findPiExtensionError(error);
@@ -509,21 +510,6 @@ function isCredentialFailure(error: unknown): boolean {
 }
 
 /**
- * `instanceof` that treats a throwing check (an exotic proxy) as `false`.
- * Callers fall back to wrapping, which never inspects the value again.
- */
-function isInstanceOfSafe(
-  value: unknown,
-  constructor: abstract new (...args: never[]) => object,
-): boolean {
-  try {
-    return value instanceof constructor;
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Find a harness `PiExtensionError` anywhere in an error's cause chain. The
  * harness may surface it directly (session init) or wrapped in a turn error
  * (tool-collision check on the first turn). Cyclic or uninspectable chains
@@ -550,20 +536,6 @@ function findPiExtensionError(error: unknown): { message: string } | undefined {
   return undefined;
 }
 
-async function runWithHarness(
-  input: RuntimeRunInput,
-): Promise<RunResult<unknown>> {
-  if (input.context) {
-    return runAttemptWithHarness({ ...input, context: input.context });
-  }
-  const { context, dispose } = createInputRunContext(input);
-  try {
-    return await runAttemptWithHarness({ ...input, context });
-  } finally {
-    dispose();
-  }
-}
-
 type HarnessAgentModule = typeof import('@ai-sdk/harness/agent');
 
 let harnessAgentModule: Promise<HarnessAgentModule> | undefined;
@@ -583,17 +555,8 @@ function loadHarnessAgent(): Promise<HarnessAgentModule> {
   return harnessAgentModule;
 }
 
-function directCredentials(plan: CredentialPlan): SessionCredentials {
-  const [source] = credentialPlanSources(plan);
-  if (source?.mode === 'pool') {
-    throw new CredentialError('pool credentials need the attempt loop.');
-  }
-  // credentialPlanSources never returns empty; satisfy the type.
-  return source ?? { mode: 'env' };
-}
-
-async function runAttemptWithHarness(
-  input: RuntimeRunInput & { context: RunContext },
+async function runWithHarness(
+  input: RuntimeRunInput & AttemptInput,
 ): Promise<RunResult<unknown>> {
   if (!canUseStableWorkDir(input)) {
     return runAttemptInWorkDir(input);
@@ -640,24 +603,27 @@ async function runAttemptInWorkDir({
   attempt: runAttempt,
   context: runContext,
   workDirName,
-}: RuntimeRunInput & {
-  context: RunContext;
-  /** Leased directory name. The harness derives one from the session if unset. */
-  workDirName?: string;
-}): Promise<RunResult<unknown>> {
+}: RuntimeRunInput &
+  AttemptInput & {
+    /** Leased directory name. The harness derives one from the session if unset. */
+    workDirName?: string;
+  }): Promise<RunResult<unknown>> {
   // The run signal also carries parent cancellation and the run deadline.
   const runOptions: RuntimeRunOptions = runContext.signal
     ? { ...requestedRunOptions, signal: runContext.signal }
     : requestedRunOptions;
-  // Direct callers (tests, custom runtimes) may omit the attempt loop; a
-  // chain then requires it, so resolve the concrete source here.
-  const credentials =
-    runAttempt?.credentials ?? directCredentials(config.credentials);
+  const { credentials, account } = runAttempt;
   const files = normalizeFiles(runOptions.files ?? []);
   const changedFiles = new Map<string, ChangedFile>();
   let text = '';
   let finishReason: string;
-  const usage = createRunUsage();
+  const usage: PiSessionUsageTotals = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    costUsd: 0,
+  };
   let sandboxContext: SandboxContext | undefined;
   const submission: { hasValue: boolean; data: unknown } = {
     hasValue: false,
@@ -669,7 +635,7 @@ async function runAttemptInWorkDir({
   const schema = runOptions.schema;
   const events = mergeEvents(agentOptions.events, runOptions.events);
   const threadInternals = getThreadInternals(runOptions.thread);
-  let succeeded = false;
+  const outcome = { succeeded: false };
   let interrupted = false;
   // The failure this run raised itself keeps its identity; every other
   // thrown value is wrapped.
@@ -677,8 +643,7 @@ async function runAttemptInWorkDir({
   const emitConcurrency = (event: ConcurrencyEvent) => {
     safeEmit(events?.onConcurrency, event);
   };
-  const loginLimit = runAttempt?.concurrency;
-  const account = runAttempt?.account;
+  const loginLimit = runAttempt.concurrency;
   const concurrency: RunConcurrency | undefined = combineRunConcurrency(
     [
       runContext.concurrency,
@@ -742,7 +707,7 @@ async function runAttemptInWorkDir({
     },
   });
 
-  await assertFileCredentialsPresent(credentials, runAttempt?.priorUsage);
+  await assertFileCredentialsPresent(credentials, runAttempt.priorUsage);
 
   const {
     provider: sandboxProvider,
@@ -779,8 +744,8 @@ async function runAttemptInWorkDir({
         concurrency?.gate,
         runOptions.conversationId ?? runOptions.thread?.id,
         events,
-        runAttempt?.onProviderResponse,
-        runAttempt?.onAnswered,
+        runAttempt.onProviderResponse,
+        runAttempt.onAnswered,
         session => {
           adapterSession = session;
         },
@@ -859,9 +824,23 @@ async function runAttemptInWorkDir({
   const usageBaseline = sessionUsageTotals();
   const runUsage = () =>
     withPriorUsage(
-      runAttempt?.priorUsage,
+      runAttempt.priorUsage,
       finalizeRunUsage(usage, usageBaseline, sessionUsageTotals()),
     );
+
+  const complete = (data: unknown): RunResult<unknown> => {
+    recordThreadTurn(threadInternals, runOptions.prompt, text, data);
+    outcome.succeeded = true;
+    return {
+      data,
+      text,
+      files: [...changedFiles.values()],
+      finishReason,
+      sessionId: session.sessionId,
+      usage: runUsage(),
+      ...(account ? { account: copyAccount(account) } : {}),
+    };
+  };
 
   try {
     const maxAttempts = schema ? config.maxRepairs : 0;
@@ -909,7 +888,7 @@ async function runAttemptInWorkDir({
             sessionId: session.sessionId,
             appendText(delta) {
               text += delta;
-              if (runAttempt) runAttempt.progress.textProduced = true;
+              runAttempt.progress.textProduced = true;
               onTextDelta?.(delta);
             },
             setFinishReason(reason) {
@@ -917,15 +896,13 @@ async function runAttemptInWorkDir({
               turnFinishState.emitted = true;
             },
             addUsage(turnUsage) {
-              accumulateRunUsage(usage, turnUsage);
+              addUsageTotals(usage, turnUsage);
             },
             setStreamError(cause) {
               streamError ??= { cause };
             },
             markToolExecuted() {
-              if (runAttempt) {
-                runAttempt.progress.toolExecuted = true;
-              }
+              runAttempt.progress.toolExecuted = true;
             },
           });
         }
@@ -949,22 +926,7 @@ async function runAttemptInWorkDir({
             finishReason,
           });
         }
-        recordThreadTurn(
-          threadInternals,
-          runOptions.prompt,
-          text,
-          submission.data,
-        );
-        succeeded = true;
-        return {
-          data: submission.data,
-          text,
-          files: [...changedFiles.values()],
-          finishReason,
-          sessionId: session.sessionId,
-          usage: runUsage(),
-          ...(account ? { account: copyAccount(account) } : {}),
-        };
+        return complete(submission.data);
       }
 
       if (didStreamThrow) {
@@ -993,17 +955,7 @@ async function runAttemptInWorkDir({
 
       // No schema: the turn's text is the output; return after one turn.
       if (schema === undefined) {
-        recordThreadTurn(threadInternals, runOptions.prompt, text, undefined);
-        succeeded = true;
-        return {
-          data: undefined,
-          text,
-          files: [...changedFiles.values()],
-          finishReason,
-          sessionId: session.sessionId,
-          usage: runUsage(),
-          ...(account ? { account: copyAccount(account) } : {}),
-        };
+        return complete(undefined);
       }
     }
 
@@ -1027,15 +979,13 @@ async function runAttemptInWorkDir({
     const useConcurrencyFailure =
       concurrencyFailure !== undefined &&
       (!callerAborted ||
-        isInstanceOfSafe(concurrencyFailure, ConcurrencyTimeoutError));
+        isInstance(concurrencyFailure, ConcurrencyTimeoutError));
     const extensionError =
       callerAborted || useConcurrencyFailure
         ? undefined
         : findPiExtensionError(runError);
     const failureUsage = runUsage();
-    if (runAttempt) {
-      runAttempt.progress.usage = copyUsage(failureUsage);
-    }
+    runAttempt.progress.usage = copyUsage(failureUsage);
     const failure = useConcurrencyFailure
       ? withUsage(concurrencyFailure, failureUsage)
       : extensionError
@@ -1047,7 +997,7 @@ async function runAttemptInWorkDir({
     if (account) withAccount(failure, account);
     // A credential failure that the chain will retry on the next source is
     // reported through onCredentialFallback instead of onError.
-    if (!(await runAttempt?.willRetry(failure))) {
+    if (!(await runAttempt.willRetry(failure))) {
       safeEmit(events?.onError, failure);
     }
     throw failure;
@@ -1055,7 +1005,7 @@ async function runAttemptInWorkDir({
     await concurrency?.dispose();
     // An interrupted turn is kept too, so the next run on the thread picks
     // the conversation up where the caller stopped it.
-    if ((succeeded || interrupted) && threadInternals) {
+    if ((outcome.succeeded || interrupted) && threadInternals) {
       // A failed capture destroys the session, and an owned sandbox is
       // disposed regardless of how the capture went.
       const captured = await bestEffort(() =>
@@ -1076,7 +1026,7 @@ async function runAttemptInWorkDir({
         // A completed turn outdates the previous journal, so neutral replay
         // replaces it. The messages of an interrupted turn are unchanged, so
         // the previous journal still matches them and stays.
-        if (succeeded) {
+        if (outcome.succeeded) {
           threadInternals.continuation = undefined;
         }
         await bestEffort(() => session.destroy());
@@ -1090,11 +1040,7 @@ async function runAttemptInWorkDir({
 
 function withUsage(error: ConcurrencyError, usage: RunUsage): ConcurrencyError {
   if (error.usage === undefined) {
-    Object.defineProperty(error, 'usage', {
-      value: usage,
-      configurable: true,
-      enumerable: true,
-    });
+    defineUsage(error, usage);
   }
   return error;
 }
@@ -1121,11 +1067,7 @@ function toRunFailure(
   ownFailure: TurnError | IncompleteResultError | undefined,
 ): Error {
   if (ownFailure !== undefined && error === ownFailure) {
-    Object.defineProperty(ownFailure, 'usage', {
-      value: usage,
-      configurable: true,
-      enumerable: true,
-    });
+    defineUsage(ownFailure, usage);
     return ownFailure;
   }
   return new TurnError(failureMessage(error), { cause: error, usage });
@@ -1827,31 +1769,20 @@ function toToolInputSchema<TSchema extends AgentSchema>(
     {},
     {
       validate: async value => {
-        const result = await validateAgentSchema(schema, value);
-        if (result.success) {
-          return { success: true, value: result.data };
+        const result = await schema['~standard'].validate(value);
+        if (result.issues !== undefined) {
+          return {
+            success: false,
+            error: new Error(formatStandardSchemaIssues(result.issues)),
+          };
         }
         return {
-          success: false,
-          error: new Error(formatStandardSchemaIssues(result.issues)),
+          success: true,
+          value: result.value as InferSchemaOutput<TSchema>,
         };
       },
     },
   );
-}
-
-async function validateAgentSchema<TSchema extends AgentSchema>(
-  schema: TSchema,
-  value: unknown,
-): Promise<
-  | { success: true; data: InferSchemaOutput<TSchema> }
-  | { success: false; issues: readonly StandardSchemaV1.Issue[] }
-> {
-  const result = await schema['~standard'].validate(value);
-  if (result.issues !== undefined) {
-    return { success: false, issues: result.issues };
-  }
-  return { success: true, data: result.value as InferSchemaOutput<TSchema> };
 }
 
 function isZodSchema(schema: AgentSchema): boolean {
@@ -1947,15 +1878,28 @@ async function seedFiles({
   }
 }
 
-function createRunUsage(): RunUsage {
+/**
+ * `costMeasured` is `false` only when tokens were consumed but no cost could
+ * be attributed (an unpriced model — cost loss in transit is repaired by
+ * {@link finalizeRunUsage}).
+ */
+function toRunUsage({
+  inputTokens,
+  outputTokens,
+  cacheReadTokens,
+  cacheWriteTokens,
+  costUsd,
+}: PiSessionUsageTotals): RunUsage {
+  const totalTokens =
+    inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
   return {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    totalTokens: 0,
-    costUsd: 0,
-    costMeasured: true,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    totalTokens,
+    costUsd,
+    costMeasured: totalTokens === 0 || costUsd > 0,
   };
 }
 
@@ -1965,49 +1909,24 @@ function createRunUsage(): RunUsage {
  * stats pair tokens and cost atomically per assistant message, so the delta
  * is immune to stream completion paths that drop finish-part metadata. The
  * stream-accumulated usage is the fallback when no totals exist.
- * `costMeasured` is `false` only when tokens were consumed but no cost could
- * be attributed (an unpriced model — cost loss in transit is repaired by the
- * reconciliation above).
  */
 function finalizeRunUsage(
-  streamUsage: RunUsage,
+  streamUsage: PiSessionUsageTotals,
   baseline: PiSessionUsageTotals | undefined,
   totals: PiSessionUsageTotals | undefined,
 ): RunUsage {
-  let usage = streamUsage;
-  if (totals) {
-    const inputTokens = Math.max(
-      0,
-      totals.inputTokens - (baseline?.inputTokens ?? 0),
-    );
-    const outputTokens = Math.max(
-      0,
-      totals.outputTokens - (baseline?.outputTokens ?? 0),
-    );
-    const cacheReadTokens = Math.max(
-      0,
-      totals.cacheReadTokens - (baseline?.cacheReadTokens ?? 0),
-    );
-    const cacheWriteTokens = Math.max(
-      0,
-      totals.cacheWriteTokens - (baseline?.cacheWriteTokens ?? 0),
-    );
-    const costUsd = Math.max(0, totals.costUsd - (baseline?.costUsd ?? 0));
-    usage = {
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      cacheWriteTokens,
-      totalTokens:
-        inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
-      costUsd,
-      costMeasured: true,
-    };
+  if (!totals) {
+    return toRunUsage(streamUsage);
   }
-  return {
-    ...usage,
-    costMeasured: usage.totalTokens === 0 || usage.costUsd > 0,
-  };
+  const delta = (field: keyof PiSessionUsageTotals) =>
+    Math.max(0, totals[field] - (baseline?.[field] ?? 0));
+  return toRunUsage({
+    inputTokens: delta('inputTokens'),
+    outputTokens: delta('outputTokens'),
+    cacheReadTokens: delta('cacheReadTokens'),
+    cacheWriteTokens: delta('cacheWriteTokens'),
+    costUsd: delta('costUsd'),
+  });
 }
 
 /** The usage of this attempt on top of the run's retried attempts. */
@@ -2018,20 +1937,22 @@ function withPriorUsage(
   if (!prior) {
     return current;
   }
-  const total = {
-    ...prior,
+  const total = { ...prior };
+  addUsageTotals(total, current);
+  return {
+    ...toRunUsage(total),
     costMeasured: prior.costMeasured && current.costMeasured,
   };
-  accumulateRunUsage(total, current);
-  return total;
 }
 
-function accumulateRunUsage(target: RunUsage, delta: RunUsage): void {
+function addUsageTotals(
+  target: PiSessionUsageTotals,
+  delta: PiSessionUsageTotals,
+): void {
   target.inputTokens += delta.inputTokens;
   target.outputTokens += delta.outputTokens;
   target.cacheReadTokens += delta.cacheReadTokens;
   target.cacheWriteTokens += delta.cacheWriteTokens;
-  target.totalTokens += delta.totalTokens;
   target.costUsd += delta.costUsd;
 }
 
@@ -2047,7 +1968,7 @@ function asCount(value: unknown): number {
  * `harnessMetadata` (carrying the turn's catalog-priced dollar cost under
  * `pi.costUsd`) is renamed to `providerMetadata`.
  */
-function readTurnUsage(part: Record<string, unknown>): RunUsage {
+function readTurnUsage(part: Record<string, unknown>): PiSessionUsageTotals {
   const totalUsage = asRecord(part['totalUsage']);
   const inputDetails = asRecord(totalUsage?.['inputTokenDetails']);
 
@@ -2069,11 +1990,7 @@ function readTurnUsage(part: Record<string, unknown>): RunUsage {
     outputTokens: output,
     cacheReadTokens: cacheRead,
     cacheWriteTokens: cacheWrite,
-    totalTokens: input + cacheRead + cacheWrite + output,
     costUsd,
-    // Per-turn parts cannot judge measurability; the run-level finalizer
-    // decides once the totals are known.
-    costMeasured: true,
   };
 }
 
@@ -2124,7 +2041,7 @@ async function handleStreamPart({
   sessionId: string;
   appendText: (delta: string) => void;
   setFinishReason: (reason: string) => void;
-  addUsage: (usage: RunUsage) => void;
+  addUsage: (usage: PiSessionUsageTotals) => void;
   setStreamError: (cause: unknown) => void;
   markToolExecuted: () => void;
 }): Promise<void> {
@@ -2301,25 +2218,13 @@ async function createPiSettings(
             if (!events?.onModelRequest) return;
             const { usage: measured, ...request } = event;
             const usage = measured
-              ? {
+              ? toRunUsage({
                   inputTokens: measured.input,
                   outputTokens: measured.output,
                   cacheReadTokens: measured.cacheRead,
                   cacheWriteTokens: measured.cacheWrite,
-                  totalTokens:
-                    measured.input +
-                    measured.output +
-                    measured.cacheRead +
-                    measured.cacheWrite,
                   costUsd: measured.cost.total,
-                  costMeasured:
-                    measured.cost.total > 0 ||
-                    measured.input +
-                      measured.output +
-                      measured.cacheRead +
-                      measured.cacheWrite ===
-                      0,
-                }
+                })
               : undefined;
             safeEmit(events.onModelRequest, {
               ...request,
@@ -2343,12 +2248,10 @@ async function createPiSettings(
       : {}),
     ...(systemPrompt
       ? {
-          resourceLoaderOptions: {
-            appendSystemPromptOverride: (sections: string[]) => [
-              ...sections,
-              systemPrompt,
-            ],
-          },
+          appendSystemPromptOverride: (sections: string[]) => [
+            ...sections,
+            systemPrompt,
+          ],
         }
       : {}),
     ...(extensions.length > 0

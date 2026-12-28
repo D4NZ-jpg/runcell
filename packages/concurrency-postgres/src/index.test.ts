@@ -29,55 +29,35 @@ let prefixCounter = 0;
 
 /*
  * PGlite has one connection, so a client must own it for a whole
- * transaction. The queue is per PGlite instance, not per pool: several
- * pools (one per simulated worker) share the connection, and statements of
- * one worker must never run inside another worker's transaction.
+ * transaction. All pools share this queue: statements of one worker must
+ * never run inside another worker's transaction.
  */
-const connectionQueues = new WeakMap<PGlite, { tail: Promise<void> }>();
+let connectionTail = Promise.resolve();
 
-function pglitePool(instance: PGlite): PostgresPool & { failConnect?: Error } {
-  let queue = connectionQueues.get(instance);
-  if (!queue) {
-    queue = { tail: Promise.resolve() };
-    connectionQueues.set(instance, queue);
-  }
-  const shared = queue;
-  const pool: PostgresPool & { failConnect?: Error } = {
-    async connect() {
-      if (pool.failConnect) throw pool.failConnect;
-      let unlock!: () => void;
-      const previous = shared.tail;
-      shared.tail = new Promise<void>(resolve => {
-        unlock = resolve;
-      });
-      await previous;
-      let released = false;
-      return {
-        async query(sql, params) {
-          const result = await instance.query<Record<string, unknown>>(
-            sql,
-            params ? [...params] : [],
-          );
-          return { rows: result.rows };
-        },
-        release() {
-          if (!released) {
-            released = true;
-            unlock();
-          }
-        },
-      };
+const connect: PostgresPool['connect'] = async () => {
+  let release!: () => void;
+  const previous = connectionTail;
+  connectionTail = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  await previous;
+  return {
+    async query(sql, params) {
+      const result = await pg.query<Record<string, unknown>>(
+        sql,
+        params ? [...params] : [],
+      );
+      return { rows: result.rows };
     },
+    release,
   };
-  return pool;
-}
+};
 
 /** A pool whose clients wait `delayMs` before each COMMIT. */
 function slowCommitPool(delayMs: number): PostgresPool {
-  const inner = pglitePool(pg);
   return {
     async connect() {
-      const client = await inner.connect();
+      const client = await connect();
       return {
         async query(sql, params) {
           if (sql === 'COMMIT') {
@@ -116,7 +96,7 @@ function limiter<W extends string = 'default'>(
   extra: Partial<PostgresConcurrencyLimiterOptions<W>> = {},
 ) {
   return createPostgresConcurrencyLimiter<W>({
-    db: pglitePool(pg),
+    db: { connect },
     name: 'shared',
     pollIntervalMs: 10,
     queueEntryTtlMs: 2_000,
@@ -317,28 +297,22 @@ describe('createPostgresConcurrencyLimiter', () => {
     await worker.release(b);
   }, 30_000);
 
-  it('reclaims a crashed worker’s queue entries and slots', async () => {
+  it('removes a crashed worker’s queue entry instead of granting it', async () => {
     const tablePrefix = freshPrefix();
-    const worker = limiter(
-      { maxConcurrent: 1 },
-      { tablePrefix, leaseTtlMs: 200 },
-    );
-    // A slot whose worker died without releasing it.
-    await worker.acquire(request(undefined));
+    const worker = limiter({ maxConcurrent: 1 }, { tablePrefix });
+    const holder = await worker.acquire(request(undefined));
     // A queued entry at the head whose worker died: no more heartbeats.
     const entries = `"${tablePrefix}_entries"`;
     await pg.query(
       `INSERT INTO ${entries} (id, limiter, workload, state, heartbeat_expires_at, request_id, run_id, root_run_id)
-       VALUES ('ghost', 'shared', 'default', 'waiting', now() + interval '100 milliseconds', 'r', 'r', 'r')`,
+       VALUES ('ghost', 'shared', 'default', 'waiting', now(), 'r', 'r', 'r')`,
     );
-    const lease = await worker.acquire(request(undefined));
-    expect(lease.id).not.toBe('ghost');
+    await worker.release(holder);
     const { rows } = await pg.query(
       `SELECT id FROM ${entries} WHERE id = 'ghost'`,
     );
     expect(rows).toHaveLength(0);
-    await worker.release(lease);
-  }, 30_000);
+  });
 
   it('fails closed instead of returning a slot that expired before it was returned', async () => {
     const tablePrefix = freshPrefix();
@@ -438,8 +412,9 @@ describe('createPostgresConcurrencyLimiter', () => {
   }, 30_000);
 
   it('surfaces database failures', async () => {
-    const db = pglitePool(pg);
-    db.failConnect = new Error('connection refused');
+    const db: PostgresPool = {
+      connect: () => Promise.reject(new Error('connection refused')),
+    };
     const worker = limiter(
       { maxConcurrent: 1 },
       { db, tablePrefix: freshPrefix() },

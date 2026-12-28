@@ -18,46 +18,6 @@ function makeRuntime(providers: readonly string[] = []) {
 }
 
 describe('resolvePiAuth', () => {
-  it('uses explicit gateway settings when configured', async () => {
-    const r = makeRuntime();
-    const env = await resolvePiAuth(
-      { gateway: { apiKey: 'gw-key', baseUrl: 'https://gw.example' } },
-      {},
-      r.modelRuntime,
-    );
-    expect(env).toEqual({
-      AI_GATEWAY_API_KEY: 'gw-key',
-      AI_GATEWAY_BASE_URL: 'https://gw.example',
-    });
-    expect(r.setRuntimeApiKey).toHaveBeenCalledWith(
-      'vercel-ai-gateway',
-      'gw-key',
-    );
-    expect(r.registerProvider).toHaveBeenCalledWith('vercel-ai-gateway', {
-      apiKey: 'gw-key',
-      baseUrl: 'https://gw.example',
-      authHeader: true,
-    });
-  });
-
-  it('uses env gateway auth when explicit gateway only sets base URL', async () => {
-    const r = makeRuntime();
-    const env = await resolvePiAuth(
-      { gateway: { baseUrl: 'https://gw.example' } },
-      { VERCEL_OIDC_TOKEN: 'oidc-env' },
-      r.modelRuntime,
-    );
-    expect(env).toEqual({
-      AI_GATEWAY_API_KEY: 'oidc-env',
-      AI_GATEWAY_BASE_URL: 'https://gw.example',
-    });
-    expect(r.registerProvider).toHaveBeenCalledWith('vercel-ai-gateway', {
-      apiKey: 'oidc-env',
-      baseUrl: 'https://gw.example',
-      authHeader: true,
-    });
-  });
-
   it('uses customEnv when provided and registers all known providers', async () => {
     const r = makeRuntime();
     const env = await resolvePiAuth(

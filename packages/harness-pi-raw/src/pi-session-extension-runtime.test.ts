@@ -1,6 +1,4 @@
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   HarnessV1NetworkSandboxSession,
   HarnessV1PromptControl,
@@ -10,7 +8,6 @@ import type {
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import {
   DefaultResourceLoader,
-  SettingsManager,
   type ExtensionFactory,
 } from '@earendil-works/pi-coding-agent';
 import { createPiSession } from './pi-session';
@@ -21,6 +18,10 @@ import { createPiSession } from './pi-session';
  * holds, and a mocked loader hides that.
  */
 describe('Pi extension runtime across turns', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('keeps extension actions live when the tool set changes between turns', async () => {
     const extension = createProbeExtension();
     const session = await startSession('tools-change', {
@@ -118,21 +119,6 @@ describe('Pi extension runtime across turns', () => {
     await session.doDestroy();
   });
 
-  it('does not share one extension runtime between sessions on a supplied loader', async () => {
-    const extension = createProbeExtension();
-    const resourceLoader = createRealResourceLoader(extension.factory);
-    const first = await startSession('shared-loader-1', { resourceLoader });
-    const second = await startSession('shared-loader-2', { resourceLoader });
-
-    await prompt(first, ['a']);
-    await prompt(second, ['a']);
-    await first.doDestroy();
-    await prompt(second, ['a']);
-
-    expect(extension.turns).toHaveLength(3);
-    await second.doDestroy();
-  });
-
   it('reloads every session on a shared mirror after one of them synced a new skill', async () => {
     const files = new Map<string, string>();
     const start = async () => {
@@ -213,28 +199,24 @@ describe('Pi extension runtime across turns', () => {
     'retries a failed reload on the next turn after $change changed',
     async ({ tools, file }) => {
       const extension = createProbeExtension();
-      const resourceLoader = createRealResourceLoader(extension.factory);
       const files = new Map<string, string>();
       const session = await startSession(
         `failed-reload-${tools.join()}`,
-        { resourceLoader },
+        { extensionFactories: [extension.factory] },
         { files },
       );
       await prompt(session, ['a']);
 
       if (file) files.set('AGENTS.md', file);
-      const reload = resourceLoader.reload.bind(resourceLoader);
-      resourceLoader.reload = () => Promise.reject(new Error('reload failed'));
+      const reload = vi
+        .spyOn(DefaultResourceLoader.prototype, 'reload')
+        .mockRejectedValueOnce(new Error('reload failed'));
       await expect(prompt(session, tools)).rejects.toThrow('reload failed');
 
-      let reloads = 0;
-      resourceLoader.reload = options => {
-        reloads += 1;
-        return reload(options);
-      };
+      reload.mockClear();
       await prompt(session, tools);
 
-      expect(reloads).toBe(1);
+      expect(reload).toHaveBeenCalledTimes(1);
       expect(extension.turns.map(turn => turn.activeUserTools)).toEqual([
         ['a'],
         tools,
@@ -328,19 +310,6 @@ function createProbeExtension(options: { firstReplyCallsTool?: string } = {}) {
   return { factory, turns };
 }
 
-function createRealResourceLoader(
-  extensionFactory: ExtensionFactory,
-): DefaultResourceLoader {
-  const root = path.join(tmpdir(), 'runcell-extension-runtime-test');
-  return new DefaultResourceLoader({
-    cwd: path.join(root, 'workspace'),
-    agentDir: path.join(root, 'agent'),
-    settingsManager: SettingsManager.inMemory(),
-    extensionFactories: [extensionFactory],
-    noExtensions: true,
-  });
-}
-
 function startSession(
   name: string,
   settings: Parameters<typeof createPiSession>[0]['settings'],
@@ -357,7 +326,6 @@ function startSession(
     sessionId: `extension-runtime-${name}`,
     sandboxSession: createSandboxSession(files, options.unreadable),
     sessionWorkDir: `/sandbox/extension-runtime-${name}`,
-    skills: [],
     settings: { model: 'fake/model', ...settings },
     isResume,
     ...(options.resumeSessionFileName

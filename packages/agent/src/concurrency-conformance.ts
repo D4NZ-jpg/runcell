@@ -1,9 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  ConcurrencyLease,
-  ConcurrencyLimiter,
-  ConcurrencyRequest,
-} from './concurrency.js';
+import type { ConcurrencyLease, ConcurrencyLimiter } from './concurrency.js';
 
 /** Settings the suite asks a limiter factory to honor. */
 export interface ConcurrencyConformanceSetup {
@@ -115,12 +111,12 @@ export function concurrencyConformanceCases(
       }
     };
 
-  const request = (
-    signal: AbortSignal,
-    overrides: Partial<ConcurrencyRequest> = {},
-  ): ConcurrencyRequest => {
+  const acquire = (
+    limiter: ConcurrencyLimiter,
+    signal = new AbortController().signal,
+  ) => {
     const runId = randomUUID();
-    return {
+    return limiter.acquire({
       workload: undefined,
       runId,
       rootRunId: runId,
@@ -129,11 +125,8 @@ export function concurrencyConformanceCases(
       metadata: {},
       timeoutMs: undefined,
       signal,
-      ...overrides,
-    };
+    });
   };
-  const acquire = (limiter: ConcurrencyLimiter, signal?: AbortSignal) =>
-    limiter.acquire(request(signal ?? new AbortController().signal));
   const renew = (limiter: ConcurrencyLimiter, lease: ConcurrencyLease) =>
     limiter.renew(lease, { signal: new AbortController().signal });
 

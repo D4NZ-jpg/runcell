@@ -4,17 +4,12 @@ import { getAiGatewayAuthFromEnv } from '@ai-sdk/harness/utils';
 type ProviderConfigInput = Parameters<ModelRuntime['registerProvider']>[1];
 
 /**
- * Pi auth options. Exactly one of `apiKeys`, `customEnv` or `gateway` is
- * honoured (precedence: explicit `apiKeys`, then explicit `customEnv`, then
- * explicit `gateway`, then ambient gateway from `process.env`). To use
+ * Pi auth options. Exactly one source is honoured (precedence: `apiKeys`,
+ * then `customEnv`, then ambient gateway auth from `process.env`). To use
  * multiple providers, use `apiKeys`, or `customEnv` with the standard
  * `<PREFIX>_API_KEY` / `<PREFIX>_BASE_URL` pattern.
  */
 export type PiAuthOptions = {
-  readonly gateway?: {
-    readonly apiKey?: string;
-    readonly baseUrl?: string;
-  };
   /**
    * API keys by Pi provider id (`openai`, `google`, `groq`, ...). Each key
    * becomes the provider's runtime key, which wins over any ambient
@@ -42,9 +37,8 @@ export type PiAuthOptions = {
 
 /**
  * Env subset returned by `resolvePiAuth` for use by the Pi model resolver
- * (it reads `AI_GATEWAY_API_KEY` / `VERCEL_OIDC_TOKEN` to decide whether
- * to fall back to the default gateway model, and whether a model may be
- * routed through the gateway).
+ * (it reads `AI_GATEWAY_API_KEY` / `VERCEL_OIDC_TOKEN` to decide whether a
+ * model may be routed through the gateway).
  */
 export type PiResolverEnv = Record<string, string>;
 
@@ -64,44 +58,22 @@ async function register(
   modelRuntime.registerProvider(provider, config);
 }
 
-function hasConfiguredValue(value: unknown): boolean {
-  if (value == null) return false;
-  if (typeof value === 'string') return value.length > 0;
-  if (typeof value !== 'object') return true;
-  return Object.values(value).some(hasConfiguredValue);
-}
-
 export async function resolvePiAuth(
   options: PiAuthOptions | undefined,
   env: NodeJS.ProcessEnv,
   modelRuntime: ModelRuntime,
 ): Promise<PiResolverEnv> {
-  if (hasConfiguredValue(options?.apiKeys)) {
-    return applyApiKeys(options!.apiKeys ?? {}, modelRuntime);
+  const { apiKeys, customEnv } = options ?? {};
+  if (apiKeys && Object.values(apiKeys).some(Boolean)) {
+    return applyApiKeys(apiKeys, modelRuntime);
   }
 
-  const customEnvConfigured = hasConfiguredValue(options?.customEnv);
-  if (customEnvConfigured) {
-    return applyCustomEnv(options!.customEnv ?? {}, modelRuntime);
-  }
-
-  const gatewayConfigured = hasConfiguredValue(options?.gateway);
-  const gatewayAuthFromEnv = getAiGatewayAuthFromEnv({ env });
-  if (gatewayConfigured) {
-    const apiKey = options!.gateway?.apiKey ?? gatewayAuthFromEnv.apiKey;
-    const baseUrl = options!.gateway?.baseUrl ?? gatewayAuthFromEnv.baseUrl;
-    if (apiKey) {
-      await register(modelRuntime, 'vercel-ai-gateway', apiKey, {
-        apiKey,
-        baseUrl,
-        authHeader: true,
-      });
-      return { AI_GATEWAY_API_KEY: apiKey, AI_GATEWAY_BASE_URL: baseUrl };
-    }
-    return {};
+  if (customEnv && Object.values(customEnv).some(Boolean)) {
+    return applyCustomEnv(customEnv, modelRuntime);
   }
 
   // Ambient gateway fallback.
+  const gatewayAuthFromEnv = getAiGatewayAuthFromEnv({ env });
   if (gatewayAuthFromEnv.apiKey) {
     await register(
       modelRuntime,

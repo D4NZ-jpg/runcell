@@ -94,6 +94,15 @@ export function getRunUsage(value: unknown): RunUsage | undefined {
   }
 }
 
+/** Defined, not assigned, so `usage` stays read-only and runs no setter. */
+export function defineUsage(error: Error, usage: RunUsage): void {
+  Object.defineProperty(error, 'usage', {
+    value: usage,
+    configurable: true,
+    enumerable: true,
+  });
+}
+
 /**
  * Base class for all errors thrown by runcell.
  */
@@ -129,11 +138,7 @@ export class IncompleteResultError extends RuncellError {
     super(message, options);
     this.name = 'IncompleteResultError';
     if (options?.usage !== undefined) {
-      Object.defineProperty(this, 'usage', {
-        value: options.usage,
-        configurable: true,
-        enumerable: true,
-      });
+      defineUsage(this, options.usage);
     }
   }
 }
@@ -153,11 +158,7 @@ export class TurnError extends RuncellError {
     super(message, options);
     this.name = 'TurnError';
     if (options?.usage !== undefined) {
-      Object.defineProperty(this, 'usage', {
-        value: options.usage,
-        configurable: true,
-        enumerable: true,
-      });
+      defineUsage(this, options.usage);
     }
   }
 }
@@ -179,11 +180,7 @@ export class ExtensionError extends RuncellError {
     super(message, options);
     this.name = 'ExtensionError';
     if (options?.usage !== undefined) {
-      Object.defineProperty(this, 'usage', {
-        value: options.usage,
-        configurable: true,
-        enumerable: true,
-      });
+      defineUsage(this, options.usage);
     }
   }
 }
@@ -203,11 +200,7 @@ export class CredentialError extends RuncellError {
     super(message, options);
     this.name = 'CredentialError';
     if (options?.usage !== undefined) {
-      Object.defineProperty(this, 'usage', {
-        value: options.usage,
-        configurable: true,
-        enumerable: true,
-      });
+      defineUsage(this, options.usage);
     }
   }
 }
@@ -255,11 +248,7 @@ export class ConcurrencyError extends RuncellError {
     this.parentRunId = options.parentRunId;
     this.requestId = options.requestId;
     if (options.usage !== undefined) {
-      Object.defineProperty(this, 'usage', {
-        value: options.usage,
-        configurable: true,
-        enumerable: true,
-      });
+      defineUsage(this, options.usage);
     }
   }
 }

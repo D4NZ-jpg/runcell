@@ -157,7 +157,6 @@ export async function createSandbox(
  * of the public surface.
  */
 interface SandboxInternals {
-  session: HarnessV1NetworkSandboxSession;
   reusedSession: HarnessV1NetworkSandboxSession;
   sessionToken: string;
 }
@@ -187,11 +186,10 @@ export async function createVirtualSandbox(
   const provider = createVirtualSandboxProvider(
     options.env ? { env: options.env } : {},
   );
-  return createHandleFromProvider(provider, {
-    ports: false,
-    nativeSnapshot: false,
-    resume: false,
-  });
+  return createHandleFromProvider(
+    provider,
+    capabilitiesFor({ type: 'virtual' }),
+  );
 }
 
 async function createHandleFromProvider(
@@ -216,7 +214,6 @@ async function createHandleFromProvider(
 
     const sandbox = new SessionSandbox(session, capabilities, workDir);
     internalsRegistry.set(sandbox, {
-      session,
       reusedSession: guardSession(session),
       sessionToken,
     });
@@ -313,7 +310,6 @@ export function createReusedSandboxProvider(
     specificationVersion: 'harness-sandbox-v1',
     providerId: 'runcell-reused-sandbox',
     createSession: () => Promise.resolve(internals.reusedSession),
-    resumeSession: () => Promise.resolve(internals.reusedSession),
   };
 }
 
@@ -449,7 +445,10 @@ class SessionSandbox implements Sandbox {
         path: path.posix.join(this.workDir, relativePath),
       });
       if (bytes != null) {
-        files.push({ path: relativePath, data: bytesToBase64(bytes) });
+        files.push({
+          path: relativePath,
+          data: Buffer.from(bytes).toString('base64'),
+        });
       }
     }
     return { version: 1, files };
@@ -508,8 +507,4 @@ function isAgentStatePath(relativePath: string): boolean {
     relativePath === AGENT_STATE_DIR ||
     relativePath.startsWith(`${AGENT_STATE_DIR}/`)
   );
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString('base64');
 }

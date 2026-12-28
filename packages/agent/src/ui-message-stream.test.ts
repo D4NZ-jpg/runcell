@@ -11,15 +11,6 @@ import {
 import type { UIChatMessage, UIMessageChunk } from './types.js';
 import { uiChatMessageAttachments } from './index.js';
 
-async function* toAsyncIterable(
-  chunks: readonly UIMessageChunk[],
-): AsyncIterable<UIMessageChunk> {
-  await Promise.resolve();
-  for (const chunk of chunks) {
-    yield chunk;
-  }
-}
-
 const usage: RunUsage = {
   inputTokens: 10,
   outputTokens: 5,
@@ -1033,7 +1024,7 @@ describe('uiChatMessageAttachments', () => {
 describe('uiMessageChunksToResponse', () => {
   it('serializes chunks as the UI message stream SSE format', async () => {
     const response = uiMessageChunksToResponse(
-      toAsyncIterable([
+      ReadableStream.from<UIMessageChunk>([
         { type: 'start' },
         { type: 'text-delta', id: 't1', delta: 'hi' },
       ]),
@@ -1052,7 +1043,7 @@ describe('uiMessageChunksToResponse', () => {
   });
 
   it('honors caller-provided status and extra headers', async () => {
-    const response = uiMessageChunksToResponse(toAsyncIterable([]), {
+    const response = uiMessageChunksToResponse(ReadableStream.from([]), {
       status: 201,
       headers: { 'x-custom': 'yes' },
     });

@@ -221,7 +221,7 @@ for (const type of ['virtual', 'host'] as const) {
       );
     });
 
-    it('executes bash and supports read, edit and access', async () => {
+    it('executes bash and supports read and edit', async () => {
       const chunks: Buffer[] = [];
       expect(
         await ops.exec("printf 'hello' > created.txt; cat created.txt", '.', {
@@ -229,10 +229,7 @@ for (const type of ['virtual', 'host'] as const) {
         }),
       ).toEqual({ exitCode: 0 });
       expect(Buffer.concat(chunks).toString()).toBe('hello');
-      await ops.access('created.txt');
-      expect(await ops.editFile('created.txt', 'hello', 'updated')).toBe(
-        'updated',
-      );
+      await ops.editFile('created.txt', 'hello', 'updated');
       expect((await ops.readBuffer('created.txt')).toString()).toBe('updated');
     });
 

@@ -67,12 +67,12 @@ describe('resolveAgentConfig', () => {
     });
   });
 
-  it('collects tool names', () => {
+  it.each(['lookup', 'webSearch'])('collects tool name %s', name => {
     const config = resolveAgentConfig(
       {
         model: 'm',
         tools: {
-          lookup: {
+          [name]: {
             description: 'Look something up',
             schema: z.object({ id: z.string() }),
             execute: () => ({ ok: true }),
@@ -81,7 +81,7 @@ describe('resolveAgentConfig', () => {
       },
       { nodeEnv: 'development' },
     );
-    expect(config.toolNames).toEqual(['lookup']);
+    expect(config.toolNames).toEqual([name]);
   });
 
   it.each([
@@ -217,23 +217,6 @@ describe('resolveAgentConfig', () => {
         ),
       ).toThrow(InvalidOptionError);
     }
-  });
-
-  it('allows non-runtime tool names', () => {
-    const config = resolveAgentConfig(
-      {
-        model: 'm',
-        tools: {
-          webSearch: {
-            description: 'Search the web',
-            schema: z.object({ query: z.string() }),
-            execute: () => ({ ok: true }),
-          },
-        },
-      },
-      { nodeEnv: 'development' },
-    );
-    expect(config.toolNames).toEqual(['webSearch']);
   });
 });
 

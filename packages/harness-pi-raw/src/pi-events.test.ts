@@ -24,32 +24,17 @@ describe('parseNativeEvent', () => {
 });
 
 describe('getPiTerminalError', () => {
-  it('extracts a string error', () => {
-    expect(getPiTerminalError({ type: 'x', error: 'boom' } as never)).toBe(
-      'boom',
-    );
-  });
-
-  it('extracts error.errorMessage', () => {
-    expect(
-      getPiTerminalError({
-        type: 'x',
-        error: { errorMessage: 'oops' },
-      } as never),
-    ).toBe('oops');
-  });
-
   it('returns stopReason when it is error/aborted', () => {
     expect(
       getPiTerminalError({
-        type: 'x',
-        error: { stopReason: 'error' },
+        type: 'message_end',
+        message: { stopReason: 'error' },
       } as never),
     ).toBe('error');
     expect(
       getPiTerminalError({
-        type: 'x',
-        error: { stopReason: 'aborted' },
+        type: 'message_end',
+        message: { stopReason: 'aborted' },
       } as never),
     ).toBe('aborted');
   });
@@ -57,8 +42,8 @@ describe('getPiTerminalError', () => {
   it('ignores non-terminal stopReasons', () => {
     expect(
       getPiTerminalError({
-        type: 'x',
-        error: { stopReason: 'tool_use' },
+        type: 'message_end',
+        message: { stopReason: 'tool_use' },
       } as never),
     ).toBeUndefined();
   });
@@ -70,16 +55,6 @@ describe('getPiTerminalError', () => {
         message: { errorMessage: 'msg' },
       } as never),
     ).toBe('msg');
-  });
-
-  it('extracts isError + content', () => {
-    expect(
-      getPiTerminalError({
-        type: 'x',
-        isError: true,
-        content: 'failed',
-      } as never),
-    ).toBe('failed');
   });
 
   it('returns undefined for normal events', () => {

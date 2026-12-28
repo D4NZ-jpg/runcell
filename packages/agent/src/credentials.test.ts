@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   normalizeCredentials,
-  type AuthBlob,
   type CredentialPool,
   type CredentialSource,
   type CredentialStore,
@@ -160,14 +159,7 @@ describe('normalizeCredentials', () => {
   });
 
   describe('chains', () => {
-    const store: CredentialStore = {
-      withLock: async <T>(
-        _key: string,
-        fn: (
-          current: AuthBlob | undefined,
-        ) => Promise<{ result: T; next?: AuthBlob }>,
-      ): Promise<T> => (await fn(undefined)).result,
-    };
+    const store: CredentialStore = { withLock: vi.fn() };
 
     it('resolves an ordered chain of sources', () => {
       const plan = normalizeCredentials(

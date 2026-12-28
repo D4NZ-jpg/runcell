@@ -83,11 +83,7 @@ const sandboxWorkDir = '/sandbox/workspace';
 
 function makeOps(behaviors: Parameters<typeof makeMockSandbox>[0]) {
   const env = makeMockSandbox(behaviors);
-  const paths = createPiPathMapper({
-    hostWorkDir,
-    sandboxWorkDir,
-    readableRoots: [{ sandboxDir: '/home/vercel-sandbox/.agents/skills' }],
-  });
+  const paths = createPiPathMapper({ hostWorkDir, sandboxWorkDir });
   const ops = createPiRemoteOps({ sandbox: env.sandbox, paths });
   return { ...env, paths, ops };
 }
@@ -109,17 +105,6 @@ describe('createPiRemoteOps.readBuffer', () => {
     await expect(env.ops.readBuffer('nope.txt')).rejects.toThrow(
       /Path not found/,
     );
-  });
-
-  it('reads configured sandbox skill roots', async () => {
-    const skillPath =
-      '/home/vercel-sandbox/.agents/skills/weather-codes/SKILL.md';
-    const env = makeOps({
-      readBinary: p =>
-        p === skillPath ? new TextEncoder().encode('skill') : null,
-    });
-    const buf = await env.ops.readBuffer(skillPath);
-    expect(buf.toString('utf8')).toBe('skill');
   });
 });
 
@@ -173,11 +158,7 @@ describe('createPiRemoteOps.writeFile', () => {
       });
       await ops.writeFile('a.txt', 'x');
       expect(readCalls).toEqual([`${sandboxWorkDir}/a.txt`]);
-      expect(onFileChange).toHaveBeenCalledWith(
-        event,
-        'a.txt',
-        expect.anything(),
-      );
+      expect(onFileChange).toHaveBeenCalledWith(event, 'a.txt');
     });
   });
 
@@ -190,11 +171,7 @@ describe('createPiRemoteOps.writeFile', () => {
       onFileChange,
     });
     await ops.writeFile('a.txt', 'x');
-    expect(onFileChange).toHaveBeenCalledWith(
-      'create',
-      'a.txt',
-      expect.anything(),
-    );
+    expect(onFileChange).toHaveBeenCalledWith('create', 'a.txt');
   });
 
   it('fires onFileChange with modify when the file exists', async () => {
@@ -206,17 +183,13 @@ describe('createPiRemoteOps.writeFile', () => {
       onFileChange,
     });
     await ops.writeFile('a.txt', 'x');
-    expect(onFileChange).toHaveBeenCalledWith(
-      'modify',
-      'a.txt',
-      expect.anything(),
-    );
+    expect(onFileChange).toHaveBeenCalledWith('modify', 'a.txt');
   });
 });
 
 describe('createPiRemoteOps.editFile', () => {
   it('replaces first occurrence and writes back', async () => {
-    let current = 'old text here, and old text again';
+    const current = 'old text here, and old text again';
     const sandboxEnv = makeMockSandbox({
       readBinary: () => new TextEncoder().encode(current),
     });
@@ -224,8 +197,13 @@ describe('createPiRemoteOps.editFile', () => {
       sandbox: sandboxEnv.sandbox,
       paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
     });
-    const result = await ops.editFile('a.txt', 'old text', 'new text');
-    expect(result).toBe('new text here, and old text again');
+    await ops.editFile('a.txt', 'old text', 'new text');
+    expect(sandboxEnv.writeCalls).toEqual([
+      {
+        path: `${sandboxWorkDir}/a.txt`,
+        content: 'new text here, and old text again',
+      },
+    ]);
   });
 
   it('throws if oldText not found', async () => {
@@ -293,7 +271,7 @@ describe('createPiRemoteOps.grepFiles', () => {
     const cmd = env.runCalls.at(-1)?.command ?? '';
     expect(cmd).toContain('grep');
     expect(cmd).toContain('-r');
-    expect(cmd).toContain('-i');
+    expect(cmd).toContain("'-i'");
     expect(cmd).toContain('-F');
     expect(cmd).toContain('-C');
     expect(cmd).toContain('-e');
@@ -418,7 +396,7 @@ describe('createPiRemoteOps.exec', () => {
     expect(env.runCalls).toEqual([]);
   });
 
-  it('runs through bash -lc and returns exit code', async () => {
+  it('forwards output and returns the exit code', async () => {
     const env = makeOps({ run: () => ({ stdout: 'hello\n', exitCode: 0 }) });
     const chunks: Buffer[] = [];
     const result = await env.ops.exec('echo hello', '.', {

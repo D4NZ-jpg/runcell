@@ -3,49 +3,24 @@ import { getAiGatewayAuthFromEnv } from '@ai-sdk/harness/utils';
 
 type PiModel = ReturnType<ModelRuntime['getModels']>[number];
 
-/**
- * Default model id used when no `model` is configured AND gateway credentials
- * are available in the environment. Looked up from Pi's own model registry —
- * the entry must exist under the `vercel-ai-gateway` provider in
- * `@earendil-works/pi-ai`'s catalog.
- */
-export const DEFAULT_PI_GATEWAY_MODEL_ID = 'anthropic/claude-sonnet-4.6';
-
 export function createPiModelResolver(
   modelRuntime: ModelRuntime,
   env: NodeJS.ProcessEnv = process.env,
 ) {
-  let cachedModels: readonly PiModel[] | undefined;
-
-  const loadModels = (): readonly PiModel[] => {
-    if (cachedModels) {
-      return cachedModels;
-    }
-    try {
-      cachedModels = modelRuntime.getModels();
-    } catch {
-      cachedModels = [];
-    }
-    return cachedModels;
-  };
-
   return async (modelId: string | undefined): Promise<PiModel | undefined> => {
-    const useGateway = Boolean(getAiGatewayAuthFromEnv({ env }).apiKey);
-    const effectiveId =
-      modelId ?? (useGateway ? DEFAULT_PI_GATEWAY_MODEL_ID : undefined);
-    if (!effectiveId) return undefined;
+    if (!modelId) return undefined;
 
-    const models = loadModels();
-    const matches = (m: PiModel) =>
-      m.id === effectiveId || m.name === effectiveId;
+    const useGateway = Boolean(getAiGatewayAuthFromEnv({ env }).apiKey);
+    const models = modelRuntime.getModels();
+    const matches = (m: PiModel) => m.id === modelId || m.name === modelId;
     // A `provider/id` (or `provider/name`) form disambiguates ids that Pi's
     // catalog lists under multiple providers (e.g. `gpt-5.5` exists under
     // `openai-codex`, `azure-openai-responses`, and others). Without this a
     // bare id resolves to whichever provider happens to come first, which may
     // be one the caller has no credentials for.
     const matchesQualified = (m: PiModel) =>
-      `${m.provider}/${m.id}` === effectiveId ||
-      `${m.provider}/${m.name}` === effectiveId;
+      `${m.provider}/${m.id}` === modelId ||
+      `${m.provider}/${m.name}` === modelId;
 
     const direct = models.find(matchesQualified) ?? models.find(matches);
     // VERCEL_OIDC_TOKEN alone is the token Vercel injects into every

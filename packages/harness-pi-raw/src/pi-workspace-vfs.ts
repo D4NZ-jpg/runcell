@@ -38,6 +38,7 @@
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
+import { isInsidePath } from './pi-paths';
 
 type MountedRoot = {
   backingRoot: string;
@@ -53,16 +54,8 @@ type MountedPath = {
   relativePath: string;
 };
 
-type WrappedRealpathSync = typeof fs.realpathSync & {
-  native?: typeof fs.realpathSync.native;
-};
-
 type WrappedRealpath = typeof fs.realpath & {
   native?: typeof fs.realpath.native;
-};
-
-type Mutable<T> = {
-  -readonly [K in keyof T]: T[K];
 };
 
 const mountedRoots = new Map<string, MountedRoot>();
@@ -74,8 +67,7 @@ const mountedRoots = new Map<string, MountedRoot>();
  * the patched `fs` sees every one of them for every live session.
  */
 let mountPointsCommonPrefix = '';
-const mutableFs = fs as Mutable<typeof fs>;
-const mutableFsPromises = fs.promises as Mutable<typeof fs.promises>;
+const fsPromises = fs.promises;
 
 const originalFsSyncMethods = {
   existsSync: fs.existsSync,
@@ -124,16 +116,6 @@ function updateMountPointsCommonPrefix(): void {
     prefix = prefix.slice(0, length);
   }
   mountPointsCommonPrefix = prefix ?? '';
-}
-
-function isInsidePath(parent: string, candidate: string): boolean {
-  const relative = path.relative(parent, candidate);
-  return (
-    relative === '' ||
-    (relative !== '..' &&
-      !relative.startsWith(`..${path.sep}`) &&
-      !path.isAbsolute(relative))
-  );
 }
 
 /*
@@ -376,26 +358,18 @@ function wrapSinglePathPromise<
   }) as Fn;
 }
 
-function createWrappedRealpathSync(): WrappedRealpathSync {
-  const wrapped = wrapSinglePathSync(originalFsSyncMethods.realpathSync, {
-    mapResult: (inputPath, result) =>
+function createWrappedRealpathSync(): typeof fs.realpathSync {
+  const options = {
+    mapResult: (inputPath: string, result: string | NonSharedBuffer) =>
       typeof result === 'string'
         ? mapRealpathResult(inputPath, result)
         : result,
-  }) as WrappedRealpathSync;
-
-  if (originalFsSyncMethods.realpathSync.native) {
-    wrapped.native = wrapSinglePathSync(
-      originalFsSyncMethods.realpathSync.native,
-      {
-        mapResult: (inputPath, result) =>
-          typeof result === 'string'
-            ? mapRealpathResult(inputPath, result)
-            : result,
-      },
-    ) as typeof fs.realpathSync.native;
+  };
+  const { realpathSync } = originalFsSyncMethods;
+  const wrapped = wrapSinglePathSync(realpathSync, options);
+  if (realpathSync.native) {
+    wrapped.native = wrapSinglePathSync(realpathSync.native, options);
   }
-
   return wrapped;
 }
 
@@ -427,7 +401,7 @@ const wrappedFsSyncMethods = {
   rmSync: wrapSinglePathSync(originalFsSyncMethods.rmSync),
   statSync: wrapSinglePathSync(originalFsSyncMethods.statSync),
   writeFileSync: wrapSinglePathSync(originalFsSyncMethods.writeFileSync),
-};
+} satisfies typeof originalFsSyncMethods;
 
 const wrappedFsCallbackMethods = {
   mkdir: wrapSinglePathCallback(originalFsCallbackMethods.mkdir),
@@ -436,7 +410,7 @@ const wrappedFsCallbackMethods = {
   stat: wrapSinglePathCallback(originalFsCallbackMethods.stat),
   utimes: wrapSinglePathCallback(originalFsCallbackMethods.utimes),
   writeFile: wrapSinglePathCallback(originalFsCallbackMethods.writeFile),
-};
+} satisfies typeof originalFsCallbackMethods;
 
 const wrappedFsPromises = {
   mkdir: wrapSinglePathPromise(originalFsPromises.mkdir.bind(fs.promises)),
@@ -446,36 +420,17 @@ const wrappedFsPromises = {
   writeFile: wrapSinglePathPromise(
     originalFsPromises.writeFile.bind(fs.promises),
   ),
-};
+} satisfies typeof originalFsPromises;
 
 function areExtraFsPatchesInstalled(): boolean {
-  return mutableFs.existsSync === wrappedFsSyncMethods.existsSync;
+  return fs.existsSync === wrappedFsSyncMethods.existsSync;
 }
 
 function installExtraFsPatches() {
   if (areExtraFsPatchesInstalled()) return;
 
-  mutableFs.existsSync = wrappedFsSyncMethods.existsSync;
-  mutableFs.mkdirSync = wrappedFsSyncMethods.mkdirSync;
-  mutableFs.openSync = wrappedFsSyncMethods.openSync;
-  mutableFs.readFileSync = wrappedFsSyncMethods.readFileSync;
-  mutableFs.readdirSync = wrappedFsSyncMethods.readdirSync;
-  mutableFs.realpathSync = wrappedFsSyncMethods.realpathSync;
-  mutableFs.renameSync = wrappedFsSyncMethods.renameSync;
-  mutableFs.rmSync = wrappedFsSyncMethods.rmSync;
-  mutableFs.statSync = wrappedFsSyncMethods.statSync;
-  mutableFs.writeFileSync = wrappedFsSyncMethods.writeFileSync;
-
-  mutableFs.mkdir = wrappedFsCallbackMethods.mkdir;
-  mutableFs.realpath = wrappedFsCallbackMethods.realpath;
-  mutableFs.rmdir = wrappedFsCallbackMethods.rmdir;
-  mutableFs.stat = wrappedFsCallbackMethods.stat;
-  mutableFs.utimes = wrappedFsCallbackMethods.utimes;
-  mutableFs.writeFile = wrappedFsCallbackMethods.writeFile;
-
-  mutableFsPromises.mkdir = wrappedFsPromises.mkdir;
-  mutableFsPromises.readFile = wrappedFsPromises.readFile;
-  mutableFsPromises.writeFile = wrappedFsPromises.writeFile;
+  Object.assign(fs, wrappedFsSyncMethods, wrappedFsCallbackMethods);
+  Object.assign(fsPromises, wrappedFsPromises);
 
   syncBuiltinESMExports();
 }
@@ -483,57 +438,18 @@ function installExtraFsPatches() {
 function restoreExtraFsPatches() {
   if (!areExtraFsPatchesInstalled()) return;
 
-  mutableFs.existsSync = originalFsSyncMethods.existsSync;
-  mutableFs.mkdirSync = originalFsSyncMethods.mkdirSync;
-  mutableFs.openSync = originalFsSyncMethods.openSync;
-  mutableFs.readFileSync = originalFsSyncMethods.readFileSync;
-  mutableFs.readdirSync = originalFsSyncMethods.readdirSync;
-  mutableFs.realpathSync = originalFsSyncMethods.realpathSync;
-  mutableFs.renameSync = originalFsSyncMethods.renameSync;
-  mutableFs.rmSync = originalFsSyncMethods.rmSync;
-  mutableFs.statSync = originalFsSyncMethods.statSync;
-  mutableFs.writeFileSync = originalFsSyncMethods.writeFileSync;
-
-  mutableFs.mkdir = originalFsCallbackMethods.mkdir;
-  mutableFs.realpath = originalFsCallbackMethods.realpath;
-  mutableFs.rmdir = originalFsCallbackMethods.rmdir;
-  mutableFs.stat = originalFsCallbackMethods.stat;
-  mutableFs.utimes = originalFsCallbackMethods.utimes;
-  mutableFs.writeFile = originalFsCallbackMethods.writeFile;
-
-  mutableFsPromises.mkdir = originalFsPromises.mkdir;
-  mutableFsPromises.readFile = originalFsPromises.readFile;
-  mutableFsPromises.writeFile = originalFsPromises.writeFile;
+  Object.assign(fs, originalFsSyncMethods, originalFsCallbackMethods);
+  Object.assign(fsPromises, originalFsPromises);
 
   syncBuiltinESMExports();
 }
 
 export class PiWorkspaceVfs {
-  private backingRoot: string | null = null;
   private mountPoint: string | null = null;
 
-  private disposeMount(): void {
-    if (this.mountPoint) {
-      const entry = mountedRoots.get(this.mountPoint);
-      if (entry && --entry.refs === 0) {
-        mountedRoots.delete(this.mountPoint);
-        updateMountPointsCommonPrefix();
-      }
-    }
-    this.backingRoot = null;
-    this.mountPoint = null;
-  }
-
   mount(backingRoot: string, mountPoint: string): void {
-    if (this.backingRoot === backingRoot && this.mountPoint === mountPoint) {
-      return;
-    }
-
     const resolvedBackingRoot = path.resolve(backingRoot);
     const resolvedMountPoint = path.resolve(mountPoint);
-    if (this.mountPoint) {
-      this.disposeMount();
-    }
 
     const existing = mountedRoots.get(resolvedMountPoint);
     if (existing) {
@@ -556,12 +472,18 @@ export class PiWorkspaceVfs {
     }
     installExtraFsPatches();
 
-    this.backingRoot = resolvedBackingRoot;
     this.mountPoint = resolvedMountPoint;
   }
 
   unmount(): void {
-    this.disposeMount();
+    if (this.mountPoint) {
+      const entry = mountedRoots.get(this.mountPoint);
+      if (entry && --entry.refs === 0) {
+        mountedRoots.delete(this.mountPoint);
+        updateMountPointsCommonPrefix();
+      }
+    }
+    this.mountPoint = null;
 
     if (mountedRoots.size === 0) {
       restoreExtraFsPatches();

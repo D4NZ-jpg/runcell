@@ -592,7 +592,7 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
     abortSignal?: AbortSignal;
   }): Promise<void> => {
     const chunks: Uint8Array[] = [];
-    for await (const chunk of streamToAsyncIterable(options.content)) {
+    for await (const chunk of options.content) {
       chunks.push(chunk);
     }
     await this.writeBinaryFile({
@@ -818,13 +818,13 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
   ): NodeJS.ProcessEnv {
     return {
       ...baseHostEnv(process.env, this.settings.inheritHostEnv),
-      ...this.toHostEnv(dropUndefined(this.settings.env)),
       ...this.toHostEnv(env),
     };
   }
 
   /**
-   * Translate virtual-root paths in env values, mirroring `toHostCommand`
+   * Merge the sandbox and command env, without `undefined` sandbox entries,
+   * and translate virtual-root paths in the values, mirroring `toHostCommand`
    * for the command string. Callers (the harness included) pass workspace
    * paths through env — `mkdir -p "$WORK_DIR"` with
    * `WORK_DIR=/workspace/pi-<id>` — and the shell expands them literally, so
@@ -835,15 +835,19 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
   private toHostEnv(
     env: Record<string, string> | undefined,
   ): Record<string, string> {
-    if (!env) {
-      return {};
-    }
-    const out: Record<string, string> = {};
-    for (const [name, value] of Object.entries(env)) {
-      out[name] = value
+    const translate = (value: string) =>
+      value
         .split(':')
         .map(segment => this.toHostEnvSegment(segment))
         .join(':');
+    const out: Record<string, string> = {};
+    for (const [name, value] of Object.entries(this.settings.env ?? {})) {
+      if (value !== undefined) {
+        out[name] = translate(value);
+      }
+    }
+    for (const [name, value] of Object.entries(env ?? {})) {
+      out[name] = translate(value);
     }
     return out;
   }
@@ -993,28 +997,12 @@ function toOptionalStringRecord(
   return out;
 }
 
-function dropUndefined(
-  env: Record<string, string | undefined> | undefined,
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env ?? {})) {
-    if (value !== undefined) {
-      out[key] = value;
-    }
-  }
-  return out;
-}
-
 function toBufferEncoding(encoding: string | undefined): BufferEncoding {
   return (encoding ?? 'utf-8') as BufferEncoding;
 }
 
 function isNotFound(error: unknown): boolean {
-  return (
-    error != null &&
-    typeof error === 'object' &&
-    (error as { code?: unknown }).code === 'ENOENT'
-  );
+  return isRecord(error) && error['code'] === 'ENOENT';
 }
 
 function nodeReadableToWeb(stream: Readable): ReadableStream<Uint8Array> {
@@ -1026,7 +1014,10 @@ function nodeReadableToWeb(stream: Readable): ReadableStream<Uint8Array> {
         controller.close();
         return;
       }
-      controller.enqueue(toUint8Array(result.value));
+      const chunk = result.value as Uint8Array | string;
+      controller.enqueue(
+        typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk,
+      );
     },
     async cancel() {
       await iterator.return?.();
@@ -1039,38 +1030,11 @@ async function collectText(
 ): Promise<string> {
   const decoder = new TextDecoder();
   let text = '';
-  for await (const chunk of streamToAsyncIterable(stream)) {
+  for await (const chunk of stream) {
     text += decoder.decode(chunk, { stream: true });
   }
   text += decoder.decode();
   return text;
-}
-
-async function* streamToAsyncIterable(
-  stream: ReadableStream<Uint8Array>,
-): AsyncIterable<Uint8Array> {
-  const reader = stream.getReader();
-  try {
-    for (;;) {
-      const result = await reader.read();
-      if (result.done) {
-        return;
-      }
-      yield result.value;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-function toUint8Array(value: unknown): Uint8Array {
-  if (value instanceof Uint8Array) {
-    return value;
-  }
-  if (typeof value === 'string') {
-    return new TextEncoder().encode(value);
-  }
-  return Buffer.from(value as ArrayBufferLike);
 }
 
 function escapeRegExp(value: string): string {

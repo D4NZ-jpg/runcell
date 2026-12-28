@@ -17,8 +17,6 @@ export const piResumeStateSchema = z
   })
   .passthrough();
 
-export type PiResumeStateData = z.infer<typeof piResumeStateSchema>;
-
 const PI_SESSIONS_DIR = '.pi-sessions';
 
 /**
@@ -31,7 +29,6 @@ export async function persistSessionFileToSandbox(args: {
   readonly sessionWorkDir: string;
   readonly hostSessionDir: string;
   readonly sessionFileName: string;
-  readonly abortSignal?: AbortSignal;
 }): Promise<void> {
   const hostPath = path.join(args.hostSessionDir, args.sessionFileName);
   const content = await readFile(hostPath);
@@ -43,13 +40,8 @@ export async function persistSessionFileToSandbox(args: {
   // Ensure the parent dir exists in the sandbox before writing.
   await args.sandbox.run({
     command: `mkdir -p ${shellQuote(path.posix.dirname(remotePath))}`,
-    ...(args.abortSignal ? { abortSignal: args.abortSignal } : {}),
   });
-  await args.sandbox.writeBinaryFile({
-    path: remotePath,
-    content,
-    ...(args.abortSignal ? { abortSignal: args.abortSignal } : {}),
-  });
+  await args.sandbox.writeBinaryFile({ path: remotePath, content });
 }
 
 /**

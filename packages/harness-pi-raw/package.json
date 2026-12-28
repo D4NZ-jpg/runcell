@@ -19,13 +19,11 @@
     "README.md"
   ],
   "scripts": {
-    "build": "npm run clean && tsup --tsconfig tsconfig.build.json",
+    "build": "npm run clean && tsup",
     "build:watch": "npm run clean && tsup --watch",
     "clean": "del-cli dist *.tsbuildinfo",
-    "type-check": "npm run typecheck",
     "typecheck": "node ../../node_modules/@typescript/native/bin/tsc --noEmit",
-    "test": "vitest --config vitest.node.config.js --run",
-    "test:vendored": "vitest --config vitest.node.config.js --run"
+    "test": "vitest --run"
   },
   "exports": {
     "./package.json": "./package.json",
@@ -51,11 +49,5 @@
   },
   "engines": {
     "node": ">=22.19.0"
-  },
-  "keywords": [
-    "ai",
-    "harness",
-    "pi",
-    "raw-pi"
-  ]
+  }
 }

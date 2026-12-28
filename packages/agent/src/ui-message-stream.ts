@@ -342,29 +342,35 @@ export function uiChatMessagesToRunInput(
 /** Tools that are runcell plumbing, not conversation content. */
 const INTERNAL_TOOL_NAMES = new Set(['submitResult', 'fileChange']);
 
+type ToolPolicy = 'full' | 'names-only' | 'hidden';
+
+function resolveToolPolicy(
+  options: UIMessageStreamOptions,
+  toolName: string,
+): ToolPolicy {
+  if (!toolName || INTERNAL_TOOL_NAMES.has(toolName)) {
+    return 'hidden';
+  }
+  const { sendTools } = options;
+  const policy =
+    sendTools === undefined ||
+    typeof sendTools === 'boolean' ||
+    sendTools === 'names-only'
+      ? sendTools
+      : sendTools[toolName];
+  return policy === false
+    ? 'hidden'
+    : policy === 'names-only'
+      ? 'names-only'
+      : 'full';
+}
+
 /**
  * Stateful converter from the runtime's normalized stream parts to UI
  * Message Stream chunks. One instance per run: it opens the message on the
  * first part, maps repair turns onto step boundaries, and closes any block
  * left open by an interrupted turn before terminal chunks.
  */
-type ToolPolicy = 'full' | 'names-only' | 'hidden';
-
-function resolveToolPolicy(
-  sendTools: UIMessageStreamOptions['sendTools'],
-  toolName: string,
-): ToolPolicy {
-  const asPolicy = (value: boolean | 'names-only' | undefined): ToolPolicy =>
-    value === false ? 'hidden' : value === 'names-only' ? 'names-only' : 'full';
-  if (sendTools === undefined || typeof sendTools === 'boolean') {
-    return asPolicy(sendTools);
-  }
-  if (sendTools === 'names-only') {
-    return 'names-only';
-  }
-  return asPolicy(sendTools[toolName]);
-}
-
 export function createUIMessageChunkConverter(
   options: UIMessageStreamOptions = {},
 ): {
@@ -409,6 +415,18 @@ export function createUIMessageChunkConverter(
     if (openReasoningId !== undefined) {
       chunks.push({ type: 'reasoning-end', id: openReasoningId });
       openReasoningId = undefined;
+    }
+  };
+
+  const closeMessage = (chunks: UIMessageChunk[]): void => {
+    if (!messageStarted) {
+      messageStarted = true;
+      chunks.push({ type: 'start' });
+    }
+    closeOpenBlocks(chunks);
+    if (stepOpen) {
+      chunks.push({ type: 'finish-step' });
+      stepOpen = false;
     }
   };
 
@@ -491,10 +509,7 @@ export function createUIMessageChunkConverter(
         }
         case 'tool-call': {
           const toolName = readToolName(part);
-          if (!toolName || INTERNAL_TOOL_NAMES.has(toolName)) {
-            return chunks;
-          }
-          const policy = resolveToolPolicy(options.sendTools, toolName);
+          const policy = resolveToolPolicy(options, toolName);
           if (policy === 'hidden') {
             return chunks;
           }
@@ -510,10 +525,7 @@ export function createUIMessageChunkConverter(
         }
         case 'tool-result': {
           const toolName = readToolName(part);
-          if (!toolName || INTERNAL_TOOL_NAMES.has(toolName)) {
-            return chunks;
-          }
-          const policy = resolveToolPolicy(options.sendTools, toolName);
+          const policy = resolveToolPolicy(options, toolName);
           if (policy === 'hidden') {
             return chunks;
           }
@@ -527,10 +539,7 @@ export function createUIMessageChunkConverter(
         }
         case 'tool-error': {
           const toolName = readToolName(part);
-          if (!toolName || INTERNAL_TOOL_NAMES.has(toolName)) {
-            return chunks;
-          }
-          const policy = resolveToolPolicy(options.sendTools, toolName);
+          const policy = resolveToolPolicy(options, toolName);
           if (policy === 'hidden') {
             return chunks;
           }
@@ -566,15 +575,7 @@ export function createUIMessageChunkConverter(
       const chunks: UIMessageChunk[] = [];
       // A run that produced no parts still emits a well-formed message; a
       // step already closed by the last turn's `finish` part stays closed.
-      if (!messageStarted) {
-        messageStarted = true;
-        chunks.push({ type: 'start' });
-      }
-      closeOpenBlocks(chunks);
-      if (stepOpen) {
-        chunks.push({ type: 'finish-step' });
-        stepOpen = false;
-      }
+      closeMessage(chunks);
       chunks.push({
         type: 'finish',
         messageMetadata: { usage: result.usage, sessionId: result.sessionId },
@@ -586,15 +587,7 @@ export function createUIMessageChunkConverter(
       const chunks: UIMessageChunk[] = [];
       // A failure before any parts still opens the message, so consumers
       // always receive a well-formed `start` before the in-band error.
-      if (!messageStarted) {
-        messageStarted = true;
-        chunks.push({ type: 'start' });
-      }
-      closeOpenBlocks(chunks);
-      if (stepOpen) {
-        chunks.push({ type: 'finish-step' });
-        stepOpen = false;
-      }
+      closeMessage(chunks);
       const usage = getRunUsage(error);
       if (usage) {
         chunks.push({ type: 'message-metadata', messageMetadata: { usage } });

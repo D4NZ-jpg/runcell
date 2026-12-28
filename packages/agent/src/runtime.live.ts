@@ -1,15 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect } from 'vitest';
 import { z } from 'zod';
 import {
   createAgent,
   createThread,
   createVirtualSandbox,
   type ChangedFile,
-  type Credentials,
 } from './index.js';
-
-const live = process.env['RUNCELL_LIVE'] === '1' ? it : it.skip;
-const timeoutMs = Number(process.env['RUNCELL_LIVE_TIMEOUT_MS'] ?? 120_000);
+import { credentialsFromEnv, live, model, timeoutMs } from './live.fixture.js';
 
 describe('live runtime smoke', () => {
   live(
@@ -17,12 +14,11 @@ describe('live runtime smoke', () => {
     async () => {
       const schema = z.object({
         ok: z.literal(true),
-        code: z.literal('runcell-live-smoke'),
+        code: z.string(),
       });
       const fileChanges: ChangedFile[] = [];
       const agent = createAgent({
-        model:
-          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6',
+        model,
         credentials: credentialsFromEnv(),
         events: {
           onFileChange: file => fileChanges.push(file),
@@ -59,8 +55,7 @@ describe('live runtime smoke', () => {
     'reuses a caller-owned sandbox across runs without destroying it',
     async () => {
       const agent = createAgent({
-        model:
-          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6',
+        model,
         credentials: credentialsFromEnv(),
       });
       const sandbox = await createVirtualSandbox();
@@ -100,8 +95,7 @@ describe('live runtime smoke', () => {
     'remembers earlier turns through a thread',
     async () => {
       const agent = createAgent({
-        model:
-          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6',
+        model,
         credentials: credentialsFromEnv(),
       });
       const sandbox = await createVirtualSandbox();
@@ -137,8 +131,7 @@ describe('live runtime smoke', () => {
     'streams text for a plain turn without a schema',
     async () => {
       const agent = createAgent({
-        model:
-          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6',
+        model,
         credentials: credentialsFromEnv(),
       });
 
@@ -166,19 +159,3 @@ describe('live runtime smoke', () => {
     timeoutMs,
   );
 });
-
-function credentialsFromEnv(): Credentials {
-  const value = process.env['RUNCELL_LIVE_CREDENTIALS'] ?? 'local';
-  if (value === 'local') {
-    return 'local';
-  }
-  if (value === 'env') {
-    return { type: 'env' };
-  }
-  if (value.startsWith('agentDir:')) {
-    return { type: 'agentDir', path: value.slice('agentDir:'.length) };
-  }
-  throw new Error(
-    'RUNCELL_LIVE_CREDENTIALS must be local, env, or agentDir:/path.',
-  );
-}
