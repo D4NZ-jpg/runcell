@@ -3,7 +3,6 @@ import {
   isToolContent,
   TOOL_CONTENT_TYPE,
   toolContent,
-  toPiToolResultContent,
 } from './tool-content';
 
 const PNG = 'image/png';
@@ -345,25 +344,5 @@ describe('isToolContent', () => {
     expect(
       isToolContent({ type: TOOL_CONTENT_TYPE, version: 1, content: partial }),
     ).toBe(false);
-  });
-});
-
-describe('toPiToolResultContent', () => {
-  it('maps mediaType to Pi mimeType and passes text through', () => {
-    const envelope = toolContent([
-      { type: 'text', text: 'Page 3:' },
-      { type: 'image', data: bytes(3), mediaType: PNG },
-    ]);
-    expect(toPiToolResultContent(envelope)).toEqual({
-      content: [
-        { type: 'text', text: 'Page 3:' },
-        {
-          type: 'image',
-          data: Buffer.from(bytes(3)).toString('base64'),
-          mimeType: PNG,
-        },
-      ],
-      details: undefined,
-    });
   });
 });
