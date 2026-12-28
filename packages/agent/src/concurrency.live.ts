@@ -2,71 +2,25 @@
  * Live smoke tests for concurrency limits against a real model. Run with:
  *   RUNCELL_LIVE=1 RUNCELL_LIVE_CREDENTIALS=local npm run test:live
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect } from 'vitest';
 import { z } from 'zod';
-import {
-  createAgent,
-  createConcurrencyLimiter,
-  type ConcurrencyEvent,
-  type ConcurrencyLimiter,
-  type Credentials,
-} from './index.js';
+import { trackedLimiter } from './concurrency.fixture.js';
+import { createAgent, type ConcurrencyEvent } from './index.js';
+import { credentialsFromEnv, live, model } from './live.fixture.js';
 
-const live = process.env['RUNCELL_LIVE'] === '1' ? it : it.skip;
 const timeoutMs = Number(process.env['RUNCELL_LIVE_TIMEOUT_MS'] ?? 180_000);
-const model =
-  process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6';
-
-function credentials(): Credentials {
-  const value = process.env['RUNCELL_LIVE_CREDENTIALS'] ?? 'local';
-  if (value === 'local') {
-    return 'local';
-  }
-  if (value === 'env') {
-    return { type: 'env' };
-  }
-  if (value.startsWith('agentDir:')) {
-    return { type: 'agentDir', path: value.slice('agentDir:'.length) };
-  }
-  throw new Error(
-    'RUNCELL_LIVE_CREDENTIALS must be local, env, or agentDir:/path.',
-  );
-}
-
-/** A capacity-1 limiter that counts held slots, so tests can check the limit. */
-function countedLimiter() {
-  const inner = createConcurrencyLimiter({ maxConcurrent: 1 });
-  const state = { active: 0, peak: 0, grants: 0 };
-  const limiter: ConcurrencyLimiter<'default'> = {
-    name: 'live',
-    workloads: inner.workloads,
-    async acquire(request) {
-      const lease = await inner.acquire(request);
-      state.active += 1;
-      state.grants += 1;
-      state.peak = Math.max(state.peak, state.active);
-      return lease;
-    },
-    renew: (lease, options) => inner.renew(lease, options),
-    async release(lease) {
-      state.active -= 1;
-      await inner.release(lease);
-    },
-  };
-  return { limiter, inner, state };
-}
 
 describe('live concurrency limits', () => {
   live(
     'runs a parent that calls a child agent with one slot',
     async () => {
-      const { limiter, inner, state } = countedLimiter();
+      const { limiter, inner, state } = trackedLimiter(1, 'live');
       const events: ConcurrencyEvent[] = [];
       const activeDuringTool: number[] = [];
-      const child = createAgent({ model, credentials: credentials() });
+      const child = createAgent({ model, credentials: credentialsFromEnv() });
       const parent = createAgent({
         model,
-        credentials: credentials(),
+        credentials: credentialsFromEnv(),
         concurrency: { limiter },
         events: { onConcurrency: e => events.push(e) },
         tools: {
@@ -124,10 +78,10 @@ describe('live concurrency limits', () => {
   live(
     'holds the slot for the whole streamed response',
     async () => {
-      const { limiter, state } = countedLimiter();
+      const { limiter, state } = trackedLimiter(1, 'live');
       const agent = createAgent({
         model,
-        credentials: credentials(),
+        credentials: credentialsFromEnv(),
         concurrency: { limiter },
       });
       const run = agent.stream({
@@ -153,11 +107,11 @@ describe('live concurrency limits', () => {
   live(
     'makes a second run wait for the only slot',
     async () => {
-      const { limiter, state } = countedLimiter();
+      const { limiter, state } = trackedLimiter(1, 'live');
       const waits: number[] = [];
       const agent = createAgent({
         model,
-        credentials: credentials(),
+        credentials: credentialsFromEnv(),
         concurrency: { limiter },
         events: {
           onConcurrency: e => {

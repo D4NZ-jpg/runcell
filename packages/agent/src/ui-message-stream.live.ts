@@ -8,16 +8,14 @@
  * `UIMessage` by `readUIMessageStream`. assistant-ui's `useChatRuntime`
  * consumes the identical protocol.
  *
- * Opt in with RUNCELL_LIVE=1; see runtime.live.ts for credential options.
+ * Opt in with RUNCELL_LIVE=1; see live.fixture.ts for credential options.
  */
 import { readUIMessageStream, uiMessageChunkSchema } from 'ai';
 import type { UIMessageChunk } from 'ai';
-import { describe, expect, it } from 'vitest';
+import { describe, expect } from 'vitest';
 import { z } from 'zod';
-import { createAgent, type Credentials, type RunUsage } from './index.js';
-
-const live = process.env['RUNCELL_LIVE'] === '1' ? it : it.skip;
-const timeoutMs = Number(process.env['RUNCELL_LIVE_TIMEOUT_MS'] ?? 120_000);
+import { createAgent, type RunUsage } from './index.js';
+import { credentialsFromEnv, live, model, timeoutMs } from './live.fixture.js';
 
 describe('live UI message stream conformance', () => {
   live(
@@ -25,8 +23,7 @@ describe('live UI message stream conformance', () => {
     async () => {
       const toolCalls: unknown[] = [];
       const agent = createAgent({
-        model:
-          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6',
+        model,
         credentials: credentialsFromEnv(),
         tools: {
           ping: {
@@ -133,19 +130,3 @@ describe('live UI message stream conformance', () => {
     timeoutMs,
   );
 });
-
-function credentialsFromEnv(): Credentials {
-  const value = process.env['RUNCELL_LIVE_CREDENTIALS'] ?? 'local';
-  if (value === 'local') {
-    return 'local';
-  }
-  if (value === 'env') {
-    return { type: 'env' };
-  }
-  if (value.startsWith('agentDir:')) {
-    return { type: 'agentDir', path: value.slice('agentDir:'.length) };
-  }
-  throw new Error(
-    'RUNCELL_LIVE_CREDENTIALS must be local, env, or agentDir:/path.',
-  );
-}
