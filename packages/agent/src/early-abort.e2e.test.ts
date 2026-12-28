@@ -182,6 +182,15 @@ describe('early cancellation (end to end)', { timeout: 30_000 }, () => {
     expect(provider.requests()).toBe(0);
     expect(error).toBeInstanceOf(TurnError);
     expect((error as TurnError).cause).toBe(reason);
+    expect((error as TurnError).usage).toEqual({
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+      costUsd: 0,
+      costMeasured: true,
+    });
     expect(onError.mock.calls).toEqual([[error]]);
   });
 
