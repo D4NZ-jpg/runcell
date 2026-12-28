@@ -86,6 +86,7 @@ function mutationOptions() {
     fileMutations: new Map(),
     sandboxId: 'sandbox',
     settleOnAbort: () => true,
+    isStopped: () => false,
   };
 }
 

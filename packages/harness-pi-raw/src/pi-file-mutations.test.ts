@@ -1,14 +1,24 @@
 import { describe, expect, it, vi } from 'vitest';
 import { runFileMutation, type PiFileMutations } from './pi-file-mutations';
 
-function makeQueue(settleOnAbort: () => boolean = () => true) {
+function makeQueue({
+  settleOnAbort = () => true,
+  isStopped = () => false,
+}: { settleOnAbort?: () => boolean; isStopped?: () => boolean } = {}) {
   const mutations: PiFileMutations = new Map();
   const run = (
     file: string,
     mutate: () => Promise<void>,
     signal?: AbortSignal,
   ) =>
-    runFileMutation({ mutations, file, signal, settleOnAbort, mutate });
+    runFileMutation({
+      mutations,
+      file,
+      signal,
+      settleOnAbort,
+      isStopped,
+      mutate,
+    });
   return { mutations, run };
 }
 
@@ -97,7 +107,7 @@ describe('runFileMutation', () => {
   });
 
   it('runs a waiting mutation when the abort only ends the turn early', async () => {
-    const { run } = makeQueue(() => false);
+    const { run } = makeQueue({ settleOnAbort: () => false });
     const abort = new AbortController();
     const first = makeHeldMutation();
     const next = vi.fn(() => Promise.resolve());
@@ -111,17 +121,23 @@ describe('runFileMutation', () => {
     expect(next).toHaveBeenCalledTimes(1);
   });
 
-  it('drops a waiting mutation when the session ends after such an abort', async () => {
-    let ended = false;
-    const { mutations, run } = makeQueue(() => ended);
+  it.each([
+    { title: 'after such an abort', aborts: true },
+    { title: 'without an abort', aborts: false },
+  ])('drops a waiting mutation when the session ends $title', async ({ aborts }) => {
+    let stopped = false;
+    const { mutations, run } = makeQueue({
+      settleOnAbort: () => false,
+      isStopped: () => stopped,
+    });
     const abort = new AbortController();
     const first = makeHeldMutation();
     const next = vi.fn(() => Promise.resolve());
     const firstDone = run('/w/a.txt', first.mutate, abort.signal);
     const nextDone = run('/w/a.txt', next, abort.signal);
     await nextTask();
-    abort.abort();
-    ended = true;
+    if (aborts) abort.abort();
+    stopped = true;
     first.finish();
     await firstDone;
     await expect(nextDone).rejects.toThrow('Operation aborted');

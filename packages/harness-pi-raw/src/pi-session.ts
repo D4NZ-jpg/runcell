@@ -930,7 +930,8 @@ export async function createPiSession(
     fileMutations,
     sandboxId:
       'id' in input.sandboxSession ? input.sandboxSession.id : hostRoot,
-    settleOnAbort: () => stopped || !silentAbort,
+    settleOnAbort: () => !silentAbort,
+    isStopped: () => stopped,
     onFileChange: (event, relPath) => {
       currentEmit?.({ type: 'file-change', event, path: relPath });
     },

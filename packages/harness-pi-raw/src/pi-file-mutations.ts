@@ -14,22 +14,24 @@ export type PiFileMutations = Map<string, Promise<void>>;
  * host, where a sandbox path does not exist or cannot be read.
  *
  * An abort rejects a waiting mutation at once and `mutate` never runs, unless
- * `settleOnAbort` says that the turn only ends early. It is asked again when
- * the wait is over, because the session can end after such an abort. Later
- * mutations still wait for the one in progress, also when it never settles:
- * its write could otherwise land on top of theirs.
+ * `settleOnAbort` says that the turn only ends early. Once `isStopped`, no
+ * mutation starts, also without an abort: a session can end before Pi's turn
+ * is aborted. Later mutations still wait for the one in progress, also when it
+ * never settles: its write could otherwise land on top of theirs.
  */
 export async function runFileMutation({
   mutations,
   file,
   signal,
   settleOnAbort,
+  isStopped,
   mutate,
 }: {
   mutations: PiFileMutations;
   file: string;
   signal: AbortSignal | undefined;
   settleOnAbort: () => boolean;
+  isStopped: () => boolean;
   mutate: () => Promise<void>;
 }): Promise<void> {
   const previous = mutations.get(file);
@@ -55,7 +57,7 @@ export async function runFileMutation({
   else signal?.addEventListener('abort', abort, { once: true });
   try {
     await Promise.race([aborted, previous]);
-    if (signal?.aborted && settleOnAbort()) {
+    if (isStopped() || (signal?.aborted && settleOnAbort())) {
       throw new Error('Operation aborted');
     }
     await mutate();

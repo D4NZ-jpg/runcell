@@ -532,4 +532,42 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
       await session.doDestroy();
     },
   );
+
+  it('starts no waiting write while doDestroy waits for a slow session_shutdown', async () => {
+    const write = (id: string) => ({
+      id,
+      name: 'write',
+      arguments: { file_path: 'a.txt', content: id },
+    });
+    let finishWrite = () => {};
+    const held = new Promise<void>(resolve => {
+      finishWrite = resolve;
+    });
+    const sandboxSession = createSandboxSession();
+    vi.mocked(sandboxSession.writeTextFile).mockReturnValue(held);
+    const session = await startSession(
+      'pi-late-write-shutdown',
+      [
+        fakeProvider([write('call-0'), write('call-1')]),
+        pi => {
+          pi.on('session_shutdown', async () => {
+            finishWrite();
+            await new Promise(resolve => setTimeout(resolve, 50));
+          });
+        },
+      ],
+      { sandboxSession },
+    );
+    await session.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      emit: () => undefined,
+    });
+    await vi.waitFor(() => {
+      expect(sandboxSession.writeTextFile).toHaveBeenCalledTimes(1);
+    });
+
+    await session.doDestroy();
+    expect(sandboxSession.writeTextFile).toHaveBeenCalledTimes(1);
+  });
 });

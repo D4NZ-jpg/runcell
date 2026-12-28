@@ -17,6 +17,8 @@ export interface PiRemoteOpsOptions {
   readonly sandboxId: string;
   /** Whether an abort cancels an edit or write that waits for its turn. */
   readonly settleOnAbort: () => boolean;
+  /** Whether the session has ended, so no edit or write may start. */
+  readonly isStopped: () => boolean;
   readonly onFileChange?: (
     event: PiRemoteFileChangeKind,
     relativePath: string,
@@ -169,6 +171,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       file: mutationKey(remotePath),
       signal,
       settleOnAbort: options.settleOnAbort,
+      isStopped: options.isStopped,
       mutate: () => replaceFile(remotePath, content),
     });
   };
@@ -185,6 +188,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       file: mutationKey(remotePath),
       signal,
       settleOnAbort: options.settleOnAbort,
+      isStopped: options.isStopped,
       mutate: async () => {
         const current = (await readBuffer(inputPath)).toString('utf8');
         const index = current.indexOf(oldText);

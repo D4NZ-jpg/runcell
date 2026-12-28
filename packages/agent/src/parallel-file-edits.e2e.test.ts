@@ -26,7 +26,7 @@ type BinaryRead = Parameters<SandboxSession['readBinaryFile']>[0];
 interface FileHooks {
   onWrite: (input: TextWrite, write: () => PromiseLike<void>) => Promise<void>;
   /** Runs before each binary read; a throw fails the read. */
-  onRead?: (input: BinaryRead) => void;
+  onRead?: (input: BinaryRead) => void | Promise<void>;
 }
 
 interface ToolCall {
@@ -139,7 +139,7 @@ function hookFiles<T extends object>(session: T, hooks: FileHooks): T {
             hooks.onWrite(input, () => method(input) as PromiseLike<void>);
         case 'readBinaryFile':
           return async (input: BinaryRead) => {
-            hooks.onRead?.(input);
+            await hooks.onRead?.(input);
             return await method(input);
           };
         default:
@@ -436,6 +436,231 @@ describe('parallel edits of one file (end to end)', { timeout: 60_000 }, () => {
         await expect(sandbox.readTextFile('a.txt')).resolves.toBe(
           'one 2 3 four',
         );
+      } finally {
+        await sandbox.destroy();
+      }
+    },
+  );
+
+  describe.each([
+    "another run's hung write",
+    'its own hung write',
+    'a hung read-back',
+    'a hung read-back that ignores its signal',
+  ])('an accepted submission behind %s', blocker => {
+    const ownWrite = blocker === 'its own hung write';
+    const otherRun = blocker === "another run's hung write";
+
+    it.each(
+      (['timeout', 'caller abort'] as const).flatMap(cut =>
+        (['run', 'stream'] as const).flatMap(method =>
+          [false, true].map(withThread => ({ cut, method, withThread })),
+        ),
+      ),
+    )(
+      'ends within the grace period after a $cut ($method, thread: $withThread)',
+      async ({ cut, method, withThread }) => {
+        const never = makeGate();
+        const abort = new AbortController();
+        const timeoutMs = 60_000;
+        const writes: string[] = [];
+        const changes: string[] = [];
+        const unanswered = new Map<string, string>();
+        let accepted = false;
+        let hanging = false;
+        const sandbox = await createSandbox(
+          customSandbox(
+            async ({ path: file, content }, write) => {
+              const name = path.posix.basename(file);
+              writes.push(`${name}: ${content}`);
+              const hangs = otherRun
+                ? content === 'other'
+                : ownWrite && content === '1 two';
+              if (hangs) {
+                hanging = true;
+                await never.opened;
+              }
+              await write();
+            },
+            async ({ abortSignal, path: file }) => {
+              // Only the read-back of a changed file passes a signal.
+              if (!abortSignal || ownWrite || otherRun) return;
+              if (!file.endsWith('a.txt')) return;
+              hanging = true;
+              await new Promise<void>((resolve, reject) => {
+                void never.opened.then(resolve);
+                if (blocker.endsWith('ignores its signal')) return;
+                abortSignal.addEventListener('abort', () => {
+                  reject(abortSignal.reason as Error);
+                });
+              });
+            },
+          ),
+        );
+        await sandbox.writeFile('a.txt', 'one two');
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+        const thread = withThread ? createThread() : undefined;
+        let other: Promise<unknown> | undefined;
+        try {
+          if (otherRun) {
+            other = agentWith(
+              parallelCallsProvider([write('a.txt', 'other')]),
+            ).run({ prompt: 'go', sandbox });
+            await vi.waitFor(() => {
+              expect(hanging).toBe(true);
+            }, 20_000);
+          }
+
+          const agent = agentWith(
+            parallelCallsProvider([
+              edit('a.txt', 'one', '1'),
+              edit('a.txt', 'two', '2'),
+              write('b.txt', 'b'),
+              { name: 'submitResult', arguments: { ok: true } },
+            ]),
+          );
+          const options = {
+            prompt: 'go',
+            sandbox,
+            schema: z.object({ ok: z.boolean() }).refine(() => {
+              accepted = true;
+              return true;
+            }),
+            events: {
+              onFileChange: ({ path: file }: { path: string }) =>
+                changes.push(file),
+              onToolCall: ({ id, name }: { id: string; name: string }) => {
+                if (name !== 'fileChange') unanswered.set(id, name);
+              },
+              onToolResult: ({ id }: { id: string }) => unanswered.delete(id),
+            },
+            ...(cut === 'timeout' ? { timeoutMs } : { signal: abort.signal }),
+            ...(thread ? { thread } : {}),
+          };
+          const startedAt = Date.now();
+          let settledAt = 0;
+          const start = async () => {
+            if (method === 'run') return agent.run(options);
+            const { textStream, result } = agent.stream(options);
+            // The iterator has to end too.
+            for await (const delta of textStream) expect(delta).toBe('');
+            return result;
+          };
+          const result = start().finally(() => {
+            settledAt = Date.now();
+          });
+          await vi.waitFor(() => {
+            expect({ accepted, hanging }).toEqual({
+              accepted: true,
+              hanging: true,
+            });
+          }, 20_000);
+
+          if (cut === 'timeout') {
+            await vi.advanceTimersByTimeAsync(
+              startedAt + timeoutMs - Date.now(),
+            );
+          } else {
+            abort.abort(new Error('caller left'));
+          }
+          const cutAt = Date.now();
+          await vi.advanceTimersByTimeAsync(9_900);
+          expect(settledAt).toBe(0);
+          await vi.waitFor(() => {
+            expect(settledAt).toBeGreaterThan(0);
+          }, 5_000);
+          expect(settledAt - cutAt).toBeLessThan(11_000);
+
+          const { data, files } = await result;
+          expect(data).toEqual({ ok: true });
+          expect(files.map(file => file.path)).toEqual(['b.txt']);
+          // The calls that did not end, or whose result came after the hung
+          // read-back, are the ones without a result.
+          expect([...unanswered.values()]).toEqual(
+            blocker.startsWith('a hung read-back')
+              ? ['edit', 'edit', 'write']
+              : ['edit', 'edit'],
+          );
+
+          // Neither the hung call nor a waiting edit goes on in the ended run.
+          const writesAtEnd = [...writes];
+          const changesAtEnd = [...changes];
+          never.open();
+          await other;
+          await vi.advanceTimersByTimeAsync(100);
+          await new Promise(resolve => setImmediate(resolve));
+          expect(writes).toEqual(writesAtEnd);
+          expect(changes).toEqual(changesAtEnd);
+
+          if (thread) {
+            vi.useRealTimers();
+            await agentWith(
+              parallelCallsProvider([write('c.txt', 'next')]),
+            ).run({ prompt: 'again', sandbox, thread, timeoutMs: 20_000 });
+            await expect(sandbox.readTextFile('c.txt')).resolves.toBe('next');
+          }
+        } finally {
+          vi.useRealTimers();
+          never.open();
+          await sandbox.destroy();
+        }
+      },
+    );
+  });
+
+  it.each([
+    { title: 'many edits follow submitResult', submitFirst: true, hook: false },
+    { title: 'a tool_call hook is slow', submitFirst: false, hook: true },
+  ])(
+    'gives no result for edits that the submission cancelled when $title',
+    async ({ submitFirst, hook }) => {
+      const indexes = Array.from({ length: 32 }, (_, index) => index);
+      const seed = indexes.map(index => `<${index}:old>`).join();
+      const edits = indexes.map(index =>
+        edit('a.txt', `<${index}:old>`, `<${index}:new>`),
+      );
+      const submit: ToolCall = {
+        name: 'submitResult',
+        arguments: { ok: true },
+      };
+      const slowHook: ExtensionFactory = pi => {
+        pi.on('tool_call', async () => {
+          await new Promise(resolve => setTimeout(resolve, 5));
+          return undefined;
+        });
+      };
+      const calls: string[] = [];
+      const results: unknown[] = [];
+      const sandbox = await createSandbox('virtual');
+      try {
+        await sandbox.writeFile('a.txt', seed);
+        const result = await createAgent({
+          model: 'fake/model',
+          credentials: { type: 'apiKeys', keys: { fake: 'x' } },
+          pi: {
+            extensions: [
+              parallelCallsProvider(
+                submitFirst ? [submit, ...edits] : [...edits, submit],
+              ),
+              ...(hook ? [slowHook] : []),
+            ],
+          },
+        }).run({
+          prompt: 'go',
+          sandbox,
+          schema: z.object({ ok: z.boolean() }),
+          timeoutMs: 20_000,
+          events: {
+            onToolCall: ({ name }) => calls.push(name),
+            onToolResult: ({ output }) => results.push(output),
+          },
+        });
+
+        expect(result.data).toEqual({ ok: true });
+        expect(calls).toEqual(indexes.map(() => 'edit'));
+        expect(results).toEqual([]);
+        expect(result.files).toEqual([]);
+        await expect(sandbox.readTextFile('a.txt')).resolves.toBe(seed);
       } finally {
         await sandbox.destroy();
       }

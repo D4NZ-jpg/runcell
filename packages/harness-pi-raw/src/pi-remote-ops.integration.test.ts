@@ -28,6 +28,7 @@ for (const type of ['virtual', 'host'] as const) {
         fileMutations,
         sandboxId: "sandbox",
         settleOnAbort: () => true,
+        isStopped: () => false,
       });
     });
 
