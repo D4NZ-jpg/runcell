@@ -1,5 +1,6 @@
 import type {
   Account,
+  AccountStats,
   AccountQuotaWindow,
   AccountsAction,
   AccountsSnapshot,
@@ -109,6 +110,28 @@ export function sampleAccounts(): Account[] {
 export type Outcome = 'connected' | LoginFailure;
 
 /** The admin API of `accounts.handler()`, in memory. */
+/** The accounts that serve runs, with a limit of 4 requests at once. */
+function sampleStats(): AccountStats[] {
+  const stats = (
+    id: string,
+    name: string,
+    active: number,
+    queued: number,
+    startedLastMinute: number,
+  ): AccountStats => ({
+    id,
+    name,
+    active,
+    queued,
+    workloads: null,
+    maxConcurrent: 4,
+    requestsPerMinute: 60,
+    startedLastMinute,
+    rejectedLast5Minutes: 0,
+  });
+  return [stats('1', 'prod-1', 4, 2, 38), stats('2', 'prod-2', 1, 0, 9)];
+}
+
 export class MockApi {
   outcome: Outcome = 'connected';
   isOffline = false;
@@ -122,10 +145,13 @@ export class MockApi {
     this.#isApproved = true;
   }
 
-  async handle(init: RequestInit | undefined): Promise<Response> {
+  async handle(url: string, init: RequestInit | undefined): Promise<Response> {
     await new Promise(resolve => setTimeout(resolve, 250));
     if (this.isOffline) return new Response(null, { status: 503 });
-    if (init?.method !== 'POST') return Response.json(this.#snapshot());
+    if (init?.method !== 'POST') {
+      const isStats = url.endsWith('view=stats');
+      return Response.json(isStats ? sampleStats() : this.#snapshot());
+    }
     const action = JSON.parse(String(init.body)) as AccountsAction;
     return Response.json(this.#perform(action));
   }

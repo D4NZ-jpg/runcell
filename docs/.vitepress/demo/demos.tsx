@@ -28,7 +28,7 @@ const apis = new Map<string, MockApi>();
 const networkFetch = window.fetch.bind(window);
 window.fetch = (input, init) =>
   (typeof input === 'string'
-    ? apis.get(input.split('?')[0] ?? input)?.handle(init)
+    ? apis.get(input.split('?')[0] ?? input)?.handle(input, init)
     : undefined) ?? networkFetch(input, init);
 
 function useMockApi(create: () => MockApi, key: string) {
