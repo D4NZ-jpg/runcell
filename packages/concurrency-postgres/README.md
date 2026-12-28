@@ -50,7 +50,7 @@ takes these options:
 | `tablePrefix`     | `runcell_concurrency` | Table prefix of at most 54 characters. It can include a schema name.       |
 | `ensureSchema`    | `true`                | Create the tables on first use.                                            |
 | `leaseTtlMs`      | `30000`               | How long a slot stays valid without renewal.                               |
-| `pollIntervalMs`  | `100`                 | How often a waiting request checks for a slot.                             |
+| `pollIntervalMs`  | `100`                 | How often a worker checks for slots for its waiting requests.              |
 | `queueEntryTtlMs` | `15000`               | How long a waiting request stays in the queue without a check.             |
 | `onConflict`      | `'reject'`            | `'replace'` writes over different stored limits, for a coordinated change. |
 
@@ -63,14 +63,18 @@ takes these options:
 - The limiter holds no transaction or connection while a request waits or
   while a provider request runs.
 - Only one worker at a time allocates. The other workers use `SKIP LOCKED`
-  and examine only their own queue entry.
+  and examine only their own queue entries.
+- One check covers all requests that wait on the same limiter object. A
+  slot that a worker releases goes to its own next waiting request
+  without a check.
 - Slot expiry and wait deadlines use database time.
 - After a worker crashes, its slots come back after `leaseTtlMs`. The
   limiter removes its queue entries after `queueEntryTtlMs`.
 - The limiter uses no session state. Thus, transaction-mode poolers such
   as PgBouncer work.
-- A database error rejects the operation. RunCell then fails the run
-  closed with `ConcurrencyLimiterError`.
+- A database error rejects the operation. A waiting request rejects when
+  two checks in a row fail. RunCell then fails the run closed with
+  `ConcurrencyLimiterError`.
 
 ## Migrations
 
@@ -117,9 +121,9 @@ RUNCELL_PG_TEST_URL=postgres://user:pass@localhost:5432/db npm test
 
 ## Database load
 
-Each waiting request runs one short transaction at each poll. Thus, the
-load is approximately the number of waiting requests divided by
-`pollIntervalMs`. With 200 waiting requests, a test measured about 1,800
-commits per second at the default 100 ms, and about 400 at 500 ms.
+Each limiter object with waiting requests runs one short transaction at
+each poll. Thus, the load is approximately the number of these limiter
+objects divided by `pollIntervalMs`. It does not increase with the number
+of waiting requests in a worker.
 
 See the [concurrency guide](https://runcell.run/concurrency).

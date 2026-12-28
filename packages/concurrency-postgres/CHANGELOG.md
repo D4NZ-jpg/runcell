@@ -4,6 +4,18 @@ This file records all notable changes to `@runcell/postgres-concurrency`. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- One check now covers all requests that wait on a limiter object. Before,
+  each waiting request ran its own transaction every `pollIntervalMs`, so the
+  database load increased with the queue.
+- A slot that a worker releases goes to its own next waiting request
+  immediately, not at the next check.
+- A waiting request rejects after two failed checks in a row, not after one.
+  Thus, one lost connection does not fail the requests that share a check.
+
 ## 0.1.1 - 2026-12-27
 
 ### Fixed
