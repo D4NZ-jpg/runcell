@@ -849,6 +849,17 @@ async function runAttemptInWorkDir({
         ? AbortSignal.any([runOptions.signal, turnAbortController.signal])
         : turnAbortController.signal;
       activeTurnAbortController = turnAbortController;
+      // An accepted submission makes the run succeed, so from then on nothing
+      // cancels the read-back of the files it changed.
+      const readBackAbortController = new AbortController();
+      const abortReadBack = () => {
+        if (!submission.hasValue) {
+          readBackAbortController.abort(runOptions.signal?.reason);
+        }
+      };
+      runOptions.signal?.addEventListener('abort', abortReadBack, {
+        once: true,
+      });
 
       let streamError: { cause: unknown } | undefined;
       let streamThrown: unknown;
@@ -873,7 +884,7 @@ async function runAttemptInWorkDir({
             events,
             sandboxContext,
             changedFiles,
-            abortSignal: runOptions.signal,
+            abortSignal: readBackAbortController.signal,
             sessionId: session.sessionId,
             appendText(delta) {
               text += delta;
@@ -893,12 +904,17 @@ async function runAttemptInWorkDir({
             markToolExecuted() {
               runAttempt.progress.toolExecuted = true;
             },
+          }).catch((error: unknown) => {
+            // Leaving the loop would end the session and drop the edits that
+            // still wait, although the run succeeds.
+            if (!submission.hasValue) throw error;
           });
         }
       } catch (error) {
         streamThrown = error;
         didStreamThrow = true;
       } finally {
+        runOptions.signal?.removeEventListener('abort', abortReadBack);
         // Do not let a callback from this completed attempt cancel a repair.
         if (activeTurnAbortController === turnAbortController) {
           activeTurnAbortController = undefined;

@@ -8,10 +8,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createAgent } from './create-agent.js';
 import { createSandbox } from './sandbox-handle.js';
+import { createThread } from './thread.js';
 import {
   createSandboxProvider,
   type SandboxOption,
@@ -20,6 +21,13 @@ import {
 
 type SandboxSession = Awaited<ReturnType<SandboxProvider['createSession']>>;
 type TextWrite = Parameters<SandboxSession['writeTextFile']>[0];
+type BinaryRead = Parameters<SandboxSession['readBinaryFile']>[0];
+
+interface FileHooks {
+  onWrite: (input: TextWrite, write: () => PromiseLike<void>) => Promise<void>;
+  /** Runs before each binary read; a throw fails the read. */
+  onRead?: (input: BinaryRead) => void;
+}
 
 interface ToolCall {
   name: 'edit' | 'write' | 'submitResult';
@@ -62,9 +70,14 @@ function parallelCallsProvider(
         },
       ],
       streamSimple: (_model, context) => {
-        const results = (
-          context.messages as { role: string; content: { text?: string }[] }[]
-        ).filter(message => message.role === 'toolResult');
+        const messages = context.messages as {
+          role: string;
+          content: { text?: string }[];
+        }[];
+        // A thread also sends the tool results of its earlier turns.
+        const results = messages
+          .slice(messages.map(message => message.role).lastIndexOf('user'))
+          .filter(message => message.role === 'toolResult');
         toolResults.push(
           ...results.map(result => result.content[0]?.text ?? ''),
         );
@@ -111,30 +124,35 @@ function parallelCallsProvider(
   return Object.assign(factory, { toolResults });
 }
 
-/** Route `writeTextFile` through `onWrite`, also on the restricted view. */
-function overrideWrites<T extends object>(
-  session: T,
-  onWrite: (input: TextWrite, write: () => PromiseLike<void>) => Promise<void>,
-): T {
+/** Route file calls through `hooks`, also on the restricted view. */
+function hookFiles<T extends object>(session: T, hooks: FileHooks): T {
   return new Proxy(session, {
     get(target, property) {
       const value = Reflect.get(target, property, target) as unknown;
       if (typeof value !== 'function') return value;
       const method = (value as (...args: unknown[]) => unknown).bind(target);
-      if (property === 'restricted') {
-        return () => overrideWrites(method() as object, onWrite);
+      switch (property) {
+        case 'restricted':
+          return () => hookFiles(method() as object, hooks);
+        case 'writeTextFile':
+          return (input: TextWrite) =>
+            hooks.onWrite(input, () => method(input) as PromiseLike<void>);
+        case 'readBinaryFile':
+          return async (input: BinaryRead) => {
+            hooks.onRead?.(input);
+            return await method(input);
+          };
+        default:
+          return method;
       }
-      return property === 'writeTextFile'
-        ? (input: TextWrite) =>
-            onWrite(input, () => method(input) as PromiseLike<void>)
-        : method;
     },
   });
 }
 
 /** A custom sandbox whose tool writes go through `onWrite`. */
 function customSandbox(
-  onWrite: (input: TextWrite, write: () => PromiseLike<void>) => Promise<void>,
+  onWrite: FileHooks['onWrite'],
+  onRead?: FileHooks['onRead'],
 ): SandboxOption {
   const base = createSandboxProvider({ type: 'virtual' });
   return {
@@ -143,9 +161,20 @@ function customSandbox(
       specificationVersion: 'harness-sandbox-v1',
       providerId: 'custom-e2e',
       createSession: async options =>
-        overrideWrites(await base.createSession(options), onWrite),
+        hookFiles(await base.createSession(options), {
+          onWrite,
+          ...(onRead ? { onRead } : {}),
+        }),
     },
   };
+}
+
+function makeGate() {
+  let open!: () => void;
+  const opened = new Promise<void>(resolve => {
+    open = resolve;
+  });
+  return { open, opened };
 }
 
 const slowSandbox = () =>
@@ -328,6 +357,162 @@ describe('parallel edits of one file (end to end)', { timeout: 60_000 }, () => {
       await expect(sandbox.readTextFile('a.txt')).resolves.toBe('1 2 3');
     } finally {
       await sandbox.destroy();
+    }
+  });
+
+  it.each([
+    { cut: 'the run times out', withThread: false },
+    { cut: 'the run times out', withThread: true },
+    { cut: 'a read-back fails', withThread: false },
+    { cut: 'a read-back fails', withThread: true },
+  ])(
+    'finishes queued edits when $cut after submitResult (thread: $withThread)',
+    async ({ cut, withThread }) => {
+      const timeoutMs = 3_000;
+      const timesOut = cut === 'the run times out';
+      let startedAt = 0;
+      let writes = 0;
+      let readBacks = 0;
+      const sandbox = await createSandbox(
+        customSandbox(
+          async (_input, write) => {
+            writes += 1;
+            // The seed is the first write, so two edits still wait here.
+            const waitMs =
+              timesOut && writes === 3
+                ? startedAt + timeoutMs + 100 - Date.now()
+                : 30;
+            await new Promise(resolve => setTimeout(resolve, waitMs));
+            await write();
+          },
+          ({ abortSignal }) => {
+            // Only the read-back of a changed file passes a signal.
+            if (!abortSignal) return;
+            abortSignal.throwIfAborted();
+            readBacks += 1;
+            if (!timesOut && readBacks === 2) throw new Error('read failed');
+          },
+        ),
+      );
+      const thread = withThread ? createThread() : undefined;
+      try {
+        await sandbox.writeFile('a.txt', 'one two three four');
+        startedAt = Date.now();
+        const result = await agentWith(
+          parallelCallsProvider([
+            edit('a.txt', 'one', '1'),
+            edit('a.txt', 'two', '2'),
+            edit('a.txt', 'three', '3'),
+            edit('a.txt', 'four', '4'),
+            { name: 'submitResult', arguments: { ok: true } },
+          ]),
+        ).run({
+          prompt: 'go',
+          sandbox,
+          schema: z.object({ ok: z.boolean() }),
+          timeoutMs: timesOut ? timeoutMs : 20_000,
+          ...(thread ? { thread } : {}),
+        });
+
+        expect(result.data).toEqual({ ok: true });
+        expect(writes).toBe(5);
+        await expect(sandbox.readTextFile('a.txt')).resolves.toBe('1 2 3 4');
+        expect(
+          result.files.map(file => Buffer.from(file.bytes).toString('utf8')),
+        ).toEqual(['1 2 3 4']);
+
+        await agentWith(
+          parallelCallsProvider([
+            edit('a.txt', '1', 'one'),
+            edit('a.txt', '4', 'four'),
+          ]),
+        ).run({
+          prompt: 'again',
+          sandbox,
+          timeoutMs: 20_000,
+          ...(thread ? { thread } : {}),
+        });
+        expect(writes).toBe(7);
+        await expect(sandbox.readTextFile('a.txt')).resolves.toBe(
+          'one 2 3 four',
+        );
+      } finally {
+        await sandbox.destroy();
+      }
+    },
+  );
+
+  it('holds the edit of another run until the write of an aborted run ends', async () => {
+    const abort = new AbortController();
+    const heldWrite = makeGate();
+    let writes = 0;
+    const sandbox = await createSandbox(
+      customSandbox(async (_input, write) => {
+        writes += 1;
+        if (writes === 2) {
+          abort.abort(new Error('caller left'));
+          await heldWrite.opened;
+        }
+        await write();
+      }),
+    );
+    try {
+      await sandbox.writeFile('a.txt', 'one two');
+      let settled = false;
+      const aborted = agentWith(
+        parallelCallsProvider([edit('a.txt', 'one', '1')]),
+      )
+        .run({ prompt: 'go', sandbox, signal: abort.signal })
+        .finally(() => {
+          settled = true;
+        });
+      const rejected = expect(aborted).rejects.toThrow('caller left');
+      await vi.waitFor(() => {
+        expect(writes).toBe(2);
+      }, 10_000);
+
+      const next = agentWith(
+        parallelCallsProvider([edit('a.txt', 'two', '2')]),
+      ).run({ prompt: 'go', sandbox, timeoutMs: 20_000 });
+      await new Promise(resolve => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+      expect(writes).toBe(2);
+      heldWrite.open();
+      await Promise.all([rejected, next]);
+      await expect(sandbox.readTextFile('a.txt')).resolves.toBe('1 2');
+    } finally {
+      heldWrite.open();
+      await sandbox.destroy();
+    }
+  });
+
+  it('does not queue behind a run with the same sessionId in another sandbox', async () => {
+    const started = makeGate();
+    const finish = makeGate();
+    const run = (sandbox: SandboxOption) =>
+      agentWith(parallelCallsProvider([write('a.txt', 'text')])).run({
+        prompt: 'go',
+        sandbox,
+        sessionId: 'parallel-edits-shared-id',
+        timeoutMs: 20_000,
+      });
+    const first = run(
+      customSandbox(async (_input, write) => {
+        started.open();
+        await finish.opened;
+        await write();
+      }),
+    );
+    try {
+      await started.opened;
+      const second = await Promise.race([
+        run(slowSandbox()),
+        new Promise(resolve => setTimeout(resolve, 5_000, 'still waiting')),
+      ]);
+      expect(second).toMatchObject({ files: [{ path: 'a.txt' }] });
+    } finally {
+      finish.open();
+      await first;
     }
   });
 

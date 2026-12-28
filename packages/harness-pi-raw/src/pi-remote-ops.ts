@@ -12,8 +12,9 @@ export type PiRemoteFileChangeKind = 'create' | 'modify';
 export interface PiRemoteOpsOptions {
   readonly sandbox: Experimental_SandboxSession;
   readonly paths: PiPathMapper;
-  /** Shared by all sessions that work in the same sandbox directory. */
   readonly fileMutations: PiFileMutations;
+  /** Tells the files of this sandbox apart from others in `fileMutations`. */
+  readonly sandboxId: string;
   /** Whether an abort cancels an edit or write that waits for its turn. */
   readonly settleOnAbort: () => boolean;
   readonly onFileChange?: (
@@ -140,6 +141,10 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     return Buffer.from(bytes);
   };
 
+  // An absolute input path keeps its trailing slash, but names the same file.
+  const mutationKey = (remotePath: string) =>
+    `${options.sandboxId}\0${remotePath.replace(/\/$/, '')}`;
+
   const replaceFile = async (
     remotePath: string,
     content: string,
@@ -161,7 +166,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     const remotePath = options.paths.toSandboxPath(inputPath);
     await runFileMutation({
       mutations: options.fileMutations,
-      sandboxPath: remotePath,
+      file: mutationKey(remotePath),
       signal,
       settleOnAbort: options.settleOnAbort,
       mutate: () => replaceFile(remotePath, content),
@@ -177,7 +182,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     const remotePath = options.paths.toSandboxPath(inputPath);
     await runFileMutation({
       mutations: options.fileMutations,
-      sandboxPath: remotePath,
+      file: mutationKey(remotePath),
       signal,
       settleOnAbort: options.settleOnAbort,
       mutate: async () => {

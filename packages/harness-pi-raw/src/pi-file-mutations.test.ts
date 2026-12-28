@@ -4,11 +4,11 @@ import { runFileMutation, type PiFileMutations } from './pi-file-mutations';
 function makeQueue(settleOnAbort: () => boolean = () => true) {
   const mutations: PiFileMutations = new Map();
   const run = (
-    sandboxPath: string,
+    file: string,
     mutate: () => Promise<void>,
     signal?: AbortSignal,
   ) =>
-    runFileMutation({ mutations, sandboxPath, signal, settleOnAbort, mutate });
+    runFileMutation({ mutations, file, signal, settleOnAbort, mutate });
   return { mutations, run };
 }
 
@@ -109,6 +109,25 @@ describe('runFileMutation', () => {
     first.finish();
     await Promise.all(done);
     expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a waiting mutation when the session ends after such an abort', async () => {
+    let ended = false;
+    const { mutations, run } = makeQueue(() => ended);
+    const abort = new AbortController();
+    const first = makeHeldMutation();
+    const next = vi.fn(() => Promise.resolve());
+    const firstDone = run('/w/a.txt', first.mutate, abort.signal);
+    const nextDone = run('/w/a.txt', next, abort.signal);
+    await nextTask();
+    abort.abort();
+    ended = true;
+    first.finish();
+    await firstDone;
+    await expect(nextDone).rejects.toThrow('Operation aborted');
+    expect(next).not.toHaveBeenCalled();
+    await nextTask();
+    expect(mutations.size).toBe(0);
   });
 
   it('keeps nothing once the mutations have settled', async () => {

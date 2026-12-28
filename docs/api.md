@@ -140,6 +140,11 @@ cancels the active model turn and returns that submission. A trailing stream
 timeout or transport error does not discard an already accepted result. Runcell
 keeps the text and file changes that it observed before the submission.
 
+`edit` and `write` calls in the same message as the submission still finish
+before the run resolves, and `files` contains them. Neither `signal` nor
+`timeoutMs` cancels them after the submission was accepted, so a slow sandbox can
+make the run take longer than `timeoutMs`.
+
 ### `RunResult<TData>`
 
 | Field          | Type                 | Description                                                                           |

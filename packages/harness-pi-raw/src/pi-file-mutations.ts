@@ -1,44 +1,46 @@
 /**
- * The last file mutation requested for each sandbox path. An entry goes away
- * when that mutation settles, so an idle map is empty.
+ * The last mutation requested for each file, keyed by sandbox and path. An
+ * entry goes away when that mutation settles, so an idle map is empty.
  */
 export type PiFileMutations = Map<string, Promise<void>>;
 
 /**
- * Run `mutate` after every mutation of `sandboxPath` requested before it. Pi
- * runs the tool calls of one message in parallel, so without this two edits
- * read the same content and the second write drops the first edit. Mutations of
- * different paths still run in parallel.
+ * Run `mutate` after every mutation of `file` requested before it. Pi runs the
+ * tool calls of one message in parallel, so without this two edits read the
+ * same content and the second write drops the first edit. Mutations of
+ * different files still run in parallel.
  *
  * Pi's own `withFileMutationQueue` does not fit: it resolves the path on the
  * host, where a sandbox path does not exist or cannot be read.
  *
  * An abort rejects a waiting mutation at once and `mutate` never runs, unless
- * `settleOnAbort` says that the turn only ends early. Later mutations still
- * wait for the one in progress.
+ * `settleOnAbort` says that the turn only ends early. It is asked again when
+ * the wait is over, because the session can end after such an abort. Later
+ * mutations still wait for the one in progress, also when it never settles:
+ * its write could otherwise land on top of theirs.
  */
 export async function runFileMutation({
   mutations,
-  sandboxPath,
+  file,
   signal,
   settleOnAbort,
   mutate,
 }: {
   mutations: PiFileMutations;
-  sandboxPath: string;
+  file: string;
   signal: AbortSignal | undefined;
   settleOnAbort: () => boolean;
   mutate: () => Promise<void>;
 }): Promise<void> {
-  const previous = mutations.get(sandboxPath);
+  const previous = mutations.get(file);
   let finish = () => {};
   const own = new Promise<void>(resolve => {
     finish = resolve;
   });
   const settled = previous ? previous.then(() => own) : own;
-  mutations.set(sandboxPath, settled);
+  mutations.set(file, settled);
   void settled.then(() => {
-    if (mutations.get(sandboxPath) === settled) mutations.delete(sandboxPath);
+    if (mutations.get(file) === settled) mutations.delete(file);
   });
 
   let abort = () => {};
@@ -53,6 +55,9 @@ export async function runFileMutation({
   else signal?.addEventListener('abort', abort, { once: true });
   try {
     await Promise.race([aborted, previous]);
+    if (signal?.aborted && settleOnAbort()) {
+      throw new Error('Operation aborted');
+    }
     await mutate();
   } finally {
     signal?.removeEventListener('abort', abort);

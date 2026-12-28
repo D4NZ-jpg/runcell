@@ -82,7 +82,11 @@ const hostWorkDir = '/tmp/pi-test-host';
 const sandboxWorkDir = '/sandbox/workspace';
 
 function mutationOptions() {
-  return { fileMutations: new Map(), settleOnAbort: () => true };
+  return {
+    fileMutations: new Map(),
+    sandboxId: 'sandbox',
+    settleOnAbort: () => true,
+  };
 }
 
 function makeOps(behaviors: Parameters<typeof makeMockSandbox>[0]) {

@@ -256,28 +256,27 @@ async function emitPiSessionShutdown(
  * `mirrorVersion` counts changes to the shared workspace mirror. A session
  * whose own sync finds nothing to copy may still have to reload, because
  * another session copied the change first.
- *
- * `fileMutations` orders the file edits of all these runs: they work in one
- * sandbox directory.
  */
 interface HostRootState {
   leases: number;
   mirrorVersion: number;
-  readonly fileMutations: PiFileMutations;
 }
 const hostRootStates = new Map<string, HostRootState>();
 const hostRootRemovals = new Map<string, Promise<void>>();
+
+/*
+ * Orders the file edits of all sessions in this process. Not part of
+ * `HostRootState`: runs with one session id can use separate sandboxes, and a
+ * write in progress can outlive the last lease.
+ */
+const fileMutations: PiFileMutations = new Map();
 
 function acquireHostRootLease(hostRoot: string): {
   state: HostRootState;
   ready: Promise<void>;
   release: () => Promise<void>;
 } {
-  const state = hostRootStates.get(hostRoot) ?? {
-    leases: 0,
-    mirrorVersion: 0,
-    fileMutations: new Map(),
-  };
+  const state = hostRootStates.get(hostRoot) ?? { leases: 0, mirrorVersion: 0 };
   hostRootStates.set(hostRoot, state);
   state.leases += 1;
   const ready =
@@ -891,7 +890,8 @@ export async function createPiSession(
    * `PI_SILENT_TURN_ABORT_REASON`. The structured-result tool raises it from
    * inside its own execute and the host submits that tool's result right
    * after, so waiting host tools must keep waiting instead of settling as
-   * aborted, or the journal records the submission as a failed call.
+   * aborted, or the journal records the submission as a failed call. Parking
+   * the session clears it: the run is over, so waiting edits must not start.
    */
   let silentAbort = false;
   /*
@@ -927,8 +927,10 @@ export async function createPiSession(
   const remoteOps = createPiRemoteOps({
     sandbox,
     paths,
-    fileMutations: hostRootState.fileMutations,
-    settleOnAbort: () => !silentAbort,
+    fileMutations,
+    sandboxId:
+      'id' in input.sandboxSession ? input.sandboxSession.id : hostRoot,
+    settleOnAbort: () => stopped || !silentAbort,
     onFileChange: (event, relPath) => {
       currentEmit?.({ type: 'file-change', event, path: relPath });
     },
@@ -1603,6 +1605,7 @@ export async function createPiSession(
 
     doDetach: async (): Promise<HarnessV1ResumeSessionState> => {
       if (activeTurn != null || pendingToolResults.size > 0) {
+        silentAbort = false;
         parkPiSession(parkKey(input.sessionId, sessionFileName), sessionImpl);
         // The parked in-process session is the authoritative continuation path
         // while the live turn is waiting on host input. Persistence is only a
@@ -1623,6 +1626,7 @@ export async function createPiSession(
         throw new Error('Pi session has been stopped.');
       }
       if (activeTurn != null && pendingToolResults.size > 0) {
+        silentAbort = false;
         parkPiSession(parkKey(input.sessionId, sessionFileName), sessionImpl);
         // While waiting on host input, the live parked session is the
         // authoritative same-process continuation path. The sandbox copy

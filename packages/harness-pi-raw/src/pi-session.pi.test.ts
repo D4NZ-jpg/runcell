@@ -10,7 +10,11 @@ import type {
   HarnessV1StreamPart,
 } from '@ai-sdk/harness';
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
-import { createPiSession, loadPiCodingAgent } from './pi-session';
+import {
+  createPiSession,
+  loadPiCodingAgent,
+  PI_SILENT_TURN_ABORT_REASON,
+} from './pi-session';
 
 // The first session loads Pi's engine; keep that out of the first test's budget.
 beforeAll(async () => {
@@ -42,7 +46,7 @@ function assistantMessage(content: unknown[], stopReason: string) {
  * the next one stops.
  */
 function fakeProvider(
-  toolCalls: { id: string; name: string }[],
+  toolCalls: { id: string; name: string; arguments?: object }[],
   rounds = 1,
 ): ExtensionFactory {
   let calls = 0;
@@ -74,8 +78,8 @@ function fakeProvider(
                   message: assistantMessage(
                     toolCalls.map(call => ({
                       type: 'toolCall',
-                      ...call,
                       arguments: {},
+                      ...call,
                     })),
                     'toolUse',
                   ),
@@ -480,4 +484,52 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     ).resolves.toBeUndefined();
     await session.doDestroy();
   });
+
+  it.each(['doDestroy', 'doDetach', 'doSuspendTurn'] as const)(
+    'starts no waiting write after %s when a submission ended the turn',
+    async method => {
+      const write = (id: string) => ({
+        id,
+        name: 'write',
+        arguments: { file_path: 'a.txt', content: id },
+      });
+      let finishWrite = () => {};
+      const held = new Promise<void>(resolve => {
+        finishWrite = resolve;
+      });
+      const sandboxSession = createSandboxSession();
+      vi.mocked(sandboxSession.writeTextFile).mockReturnValue(held);
+      const session = await startSession(
+        `pi-late-write-${method}`,
+        [
+          fakeProvider([
+            write('call-0'),
+            write('call-1'),
+            { id: 'call-2', name: 'submit' },
+            // Never answered, so detach and suspend park the live turn.
+            { id: 'call-3', name: 'lookup' },
+          ]),
+        ],
+        { sandboxSession },
+      );
+      const abort = new AbortController();
+      const control = await session.doPromptTurn({
+        prompt: 'go',
+        tools: [{ name: 'submit' }, { name: 'lookup' }],
+        emit: () => undefined,
+        abortSignal: abort.signal,
+      });
+      await vi.waitFor(() => {
+        expect(sandboxSession.writeTextFile).toHaveBeenCalledTimes(1);
+      });
+      abort.abort(PI_SILENT_TURN_ABORT_REASON);
+      await control.submitToolResult({ toolCallId: 'call-2', output: 'ok' });
+
+      await session[method]();
+      finishWrite();
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(sandboxSession.writeTextFile).toHaveBeenCalledTimes(1);
+      await session.doDestroy();
+    },
+  );
 });

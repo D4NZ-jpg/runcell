@@ -26,6 +26,7 @@ for (const type of ['virtual', 'host'] as const) {
         sandbox,
         paths: createPiPathMapper({ hostWorkDir: rootDir, sandboxWorkDir }),
         fileMutations,
+        sandboxId: "sandbox",
         settleOnAbort: () => true,
       });
     });
@@ -58,6 +59,7 @@ for (const type of ['virtual', 'host'] as const) {
         './src/a.ts',
         'src/../src//a.ts',
         absolute,
+        `${absolute}/`,
         path.join(rootDir, 'src/a.ts'),
       ];
       await ops.writeFile(
