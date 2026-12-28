@@ -23,6 +23,7 @@ const base: Omit<Account, 'id' | 'name'> = {
   disabledReason: null,
   lastCheckedAt: null,
   limits: { maxConcurrent: null, requestsPerMinute: null },
+  lastCheckFailure: null,
 };
 
 /** A window of `hoursLong` with `left` percent that resets in `hours`. */
@@ -66,6 +67,7 @@ export function sampleAccounts(): Account[] {
       ...base,
       id: '2',
       name: 'prod-2',
+      lastCheckFailure: { kind: 'unreachable', at: inHours(-0.2) },
       ...quotas(shortQuota(100, 4), quota(69, 119)),
     },
     {
@@ -130,6 +132,28 @@ export class MockApi {
 
   #perform(action: AccountsAction): unknown {
     switch (action.action) {
+      case 'rename':
+        return this.#update(action.accountId, { name: action.name });
+      case 'refresh':
+        return this.#update(action.accountId, {
+          lastCheckedAt: inHours(0),
+          lastCheckFailure: null,
+        });
+      case 'pause':
+        return this.#update(action.accountId, {
+          status: 'paused',
+          statusUntil: action.until,
+        });
+      case 'resume':
+        return this.#update(action.accountId, {
+          status: 'ready',
+          statusUntil: null,
+        });
+      case 'remove': {
+        const removed = this.#update(action.accountId, {});
+        this.accounts = this.accounts.filter(it => it !== removed);
+        return removed;
+      }
       case 'disable':
         return this.#update(action.accountId, {
           status: 'disabled',

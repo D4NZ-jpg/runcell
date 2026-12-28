@@ -13,6 +13,15 @@ import {
   type PostgresPool,
 } from '@runcell/postgres-credentials';
 import type { ConcurrencyLimiter } from 'runcell/concurrency';
+import {
+  announcedOf,
+  crossedThresholds,
+  validateQuotaAlerts,
+  withAlert,
+  withoutAlert,
+  withResets,
+  type QuotaAlerts,
+} from './alerts.js';
 import { codexAccounts } from './codex.js';
 import type { AccountsEvent } from './events.js';
 import {
@@ -50,6 +59,7 @@ import type {
   AccountsSnapshot,
   AccountStats,
   AccountStatus,
+  CheckFailureKind,
   DeviceLogin,
   LoginFailure,
   LoginProgress,
@@ -108,6 +118,11 @@ export interface AccountsOptions<W extends string = string> {
    * always, unless the run produced text or executed a tool.
    */
   failover?: FailoverPolicy;
+  /**
+   * Send `account.quota_threshold` when a quota window of an account reaches
+   * one of these percentages. Without it, only `account.quota_low` at 90 %.
+   */
+  quotaAlerts?: QuotaAlerts;
   /**
    * Limits for the requests of each account, across all processes. Without
    * them, any number of runs can use an account at once.
@@ -190,6 +205,32 @@ export interface Accounts<W extends string = string> {
     limits: Partial<AccountOwnLimits>,
     options: ActionContext,
   ): Promise<Account>;
+  rename(
+    accountId: string,
+    options: ActionContext & { name: string },
+  ): Promise<Account>;
+  /**
+   * Check this account now, as `check()` does: refresh its login when due
+   * and read its quota. Rejects when the provider cannot be reached; the
+   * account then shows `lastCheckFailure`.
+   */
+  refresh(accountId: string, options: ActionContext): Promise<Account>;
+  /** Keep runs off the account until `until`. */
+  pause(
+    accountId: string,
+    options: ActionContext & { until: Date },
+  ): Promise<Account>;
+  /** End a pause, by a person or by the provider. */
+  resume(accountId: string, options: ActionContext): Promise<Account>;
+  /**
+   * Delete the account and its login. `confirm` must be the account's name.
+   * Refuses with {@link RemoveRefusedError} while runs use the account,
+   * unless it is disabled: runs that hold its login then fail.
+   */
+  remove(
+    accountId: string,
+    options: ActionContext & { confirm: string },
+  ): Promise<Account>;
   startLogin(target: LoginTarget, options: ActionContext): Promise<DeviceLogin>;
   pollLogin(loginId: string, options: ActionContext): Promise<LoginProgress>;
   /**
@@ -239,6 +280,17 @@ export class ExternalIdConflictError extends Error {
   }
 }
 
+export class RemoveRefusedError extends Error {
+  constructor(readonly reason: 'wrong_name' | 'in_use') {
+    super(
+      reason === 'wrong_name'
+        ? 'The confirmation is not the name of the account.'
+        : 'Runs use the account. Disable it first to remove it anyway.',
+    );
+    this.name = 'RemoveRefusedError';
+  }
+}
+
 export function createAccounts<W extends string = string>(
   options: AccountsOptions<W>,
 ): Accounts<W> {
@@ -251,6 +303,7 @@ export function createAccounts<W extends string = string>(
     ensureSchema = true,
     limits,
     strategy = 'balanced',
+    quotaAlerts,
   } = options;
   if (typeof encryptionKey !== 'string' || encryptionKey === '') {
     throw new Error('createAccounts requires a non-empty "encryptionKey".');
@@ -258,6 +311,7 @@ export function createAccounts<W extends string = string>(
   validateStrategy(strategy);
   const subagents = validateSubagentPolicy(options.subagents);
   const failover = validateFailoverPolicy(options.failover);
+  const thresholds = quotaAlerts && validateQuotaAlerts(quotaAlerts);
   const validateWorkload = limits && validateLimits(limits);
   const db = openDatabase({ ...options, ensureSchema });
   const store = createPostgresCredentialStore({
@@ -374,12 +428,66 @@ export function createAccounts<W extends string = string>(
         }
       }
     }
+    await announceThresholds(accountId);
     await announcePool(row.provider);
   };
 
+  /**
+   * Send `account.quota_threshold` for each window that crossed a threshold,
+   * once across processes. The database remembers the highest threshold sent
+   * for each window period, one window at a time, and a failed `onEvent`
+   * restores that window's entry unless another process changed it since.
+   * An entry that learns the reset of its period keeps it, so that the next
+   * period is told apart by its reset.
+   */
+  const announceThresholds = async (accountId: string): Promise<void> => {
+    if (!thresholds) return;
+    for (;;) {
+      const claim = await db.updateQuotaAlerts(accountId, row => {
+        const account = toAccount(row);
+        const learned = withResets(row.quotaAlerts ?? [], account.quotas);
+        const alerted = learned ?? row.quotaAlerts ?? [];
+        const [first] = crossedThresholds(account.quotas, alerted, thresholds);
+        if (!first) return learned && { next: learned, result: null };
+        return {
+          next: withAlert(alerted, first.alert),
+          result: {
+            account,
+            ...first,
+            previous: announcedOf(alerted, first.window),
+          },
+        };
+      });
+      if (!claim) return;
+      const { account, window, alert, previous } = claim;
+      try {
+        await emit({
+          type: 'account.quota_threshold',
+          account,
+          window,
+          threshold: alert.threshold,
+        });
+      } catch (error) {
+        await db.updateQuotaAlerts(accountId, row => {
+          const next = withoutAlert(row.quotaAlerts ?? [], alert, previous);
+          return next && { next, result: undefined };
+        });
+        throw error;
+      }
+    }
+  };
+
+  /**
+   * A pool without accounts says nothing, so that a deployment without any
+   * stays quiet, unless the last one was removed.
+   */
   const announcePool = async (provider: string): Promise<void> => {
     const rows = (await db.accounts()).filter(row => row.provider === provider);
-    const isEmpty = rows.length > 0 && !rows.some(isUsable);
+    if (rows.length === 0) {
+      const removedFrom = await db.providersWithRemovals();
+      if (!removedFrom.includes(provider)) return;
+    }
+    const isEmpty = !rows.some(isUsable);
     if (!(await db.setPoolEmpty(provider, isEmpty))) return;
     try {
       await emit(
@@ -477,6 +585,7 @@ export function createAccounts<W extends string = string>(
       row =>
         !triedKeys.includes(keyOf(row.id)) &&
         (excludedUntil.get(row.id) ?? 0) <= now &&
+        !isFuture(row.adminPausedUntil) &&
         ['ready', 'paused'].includes(
           statusOf({ ...row, unreadableAt: null }).status,
         ),
@@ -487,7 +596,7 @@ export function createAccounts<W extends string = string>(
       subagents.account === 'inherit' && parent
         ? candidates.find(({ id }) => id === parent.accountId)
         : undefined;
-    if (inherited) return lend(inherited, provider, lent, request);
+    if (inherited) return countedLease(inherited, provider, lent, request);
     const unpaused = candidates.filter(row => !isFuture(row.pausedUntil));
     const pickedId = await pickCandidate(
       await Promise.all(
@@ -510,7 +619,23 @@ export function createAccounts<W extends string = string>(
       await announcePool(providerId).catch(() => undefined);
       throw new NoAccountAvailableError(providerId, nextResetOf(rows));
     }
-    return lend(row, provider, lent, request);
+    return countedLease(row, provider, lent, request);
+  };
+
+  /** Lend the account, and count the run in all processes for `remove`. */
+  const countedLease = async (
+    row: AccountRow,
+    provider: AccountProvider,
+    workload: W | undefined,
+    request: CredentialLeaseRequest,
+  ) => {
+    // Runs go on before `accountsSql()` added the column.
+    let isCounted = true;
+    await db.countLease(row.id, 1).catch((error: unknown) => {
+      if ((error as { code?: string }).code !== '42703') throw error;
+      isCounted = false;
+    });
+    return lend(row, provider, workload, request, isCounted);
   };
 
   const lend = (
@@ -518,6 +643,7 @@ export function createAccounts<W extends string = string>(
     provider: AccountProvider,
     workload: W | undefined,
     request: CredentialLeaseRequest,
+    isCounted: boolean,
   ) => {
     const key = keyOf(row.id);
     let accessToken: string | undefined;
@@ -527,6 +653,8 @@ export function createAccounts<W extends string = string>(
     const observed: CredentialStore = {
       withLock: (lockKey, fn) =>
         store.withLock(lockKey, async current => {
+          // Removed during the run. Throwing rolls the row's recreation back.
+          if (!current) throw new Error('No login is stored for the account.');
           accessToken = oauthOf(current, provider.id)?.access;
           const update = await fn(current);
           if (update.next) {
@@ -600,6 +728,10 @@ export function createAccounts<W extends string = string>(
         if (running > 0) inFlight.set(row.id, running);
         else inFlight.delete(row.id);
         leaseOfRun.delete(request.runId);
+        // The count serves `remove`; it must not change what release decides.
+        if (isCounted) {
+          await db.countLease(row.id, -1).catch(() => undefined);
+        }
         await writes;
 
         const causes = causesOf(error);
@@ -686,38 +818,44 @@ export function createAccounts<W extends string = string>(
     const readQuota = (credential: OAuthCredential) =>
       provider.readQuota(credential, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
     const seen: { refresh?: string | undefined } = {};
+    let reading: QuotaReading | undefined;
     try {
       const credential = await currentLogin(row, provider, seen);
-      const reading = await readQuota(credential).catch(
-        async (error: unknown) => {
-          if (!(error instanceof LoginRejectedError)) throw error;
-          // Only a refused refresh proves that the login is lost.
-          const renewed = await currentLogin(
-            row,
-            provider,
-            seen,
-            credential.access,
-          );
-          return readQuota(renewed).catch((cause: unknown) => {
-            throw new Error('The provider refuses a login it just renewed.', {
-              cause,
-            });
+      reading = await readQuota(credential).catch(async (error: unknown) => {
+        if (!(error instanceof LoginRejectedError)) throw error;
+        // Only a refused refresh proves that the login is lost.
+        const renewed = await currentLogin(
+          row,
+          provider,
+          seen,
+          credential.access,
+        );
+        return readQuota(renewed).catch((cause: unknown) => {
+          throw new Error('The provider refuses a login it just renewed.', {
+            cause,
           });
-        },
-      );
-      await db.setChecked(row.id);
-      if (reading) await recordQuota(row.id, reading);
-      else await announce(row.id);
+        });
+      });
     } catch (error) {
       if (error instanceof LoginRejectedError) {
+        await db.setCheckFailed(row.id, 'refused');
         await loseLogin(row.id, seen.refresh);
-      } else if (error instanceof CredentialDecryptError) {
+        return;
+      }
+      if (error instanceof CredentialDecryptError) {
         await db.setUnreadable(row.id);
         await announce(row.id);
-      } else {
-        throw error;
+        return;
       }
+      // The error itself is reported; a failed note must not replace it.
+      await db
+        .setCheckFailed(row.id, checkFailureOf(error))
+        .catch(() => undefined);
+      throw error;
     }
+    await db.setChecked(row.id);
+    if (reading) await recordQuota(row.id, reading);
+    else await announce(row.id);
   };
 
   const list = async (): Promise<AccountsSnapshot> => {
@@ -773,19 +911,30 @@ export function createAccounts<W extends string = string>(
         failures.push({ accountId: row.id, error });
       }
     }
+    // A pool that lost its last account has no account that announces it.
+    for (const provider of await db.providersWithRemovals()) {
+      await announcePool(provider).catch(() => undefined);
+    }
     await db.finishCheck();
     return { ...(await list()), failures };
   };
 
-  /** Replace the login of an account that exists. */
+  /**
+   * Replace the login of an account that exists. Returns `false` when it was
+   * removed since it was read: the login must not outlive the account.
+   */
   const reconnect = async (
     row: AccountRow,
     blob: AuthBlob,
     plan: string | null,
   ) => {
     await store.replace(keyOf(row.id), blob, { overwriteUnreadable: true });
-    await db.setReconnected(row.id, plan);
+    if (!(await db.setReconnected(row.id, plan))) {
+      await db.deleteCredentials(keyOf(row.id));
+      return false;
+    }
     excludedUntil.delete(row.id);
+    return true;
   };
 
   const saveLogin = async (
@@ -799,7 +948,7 @@ export function createAccounts<W extends string = string>(
     if ('accountId' in target) {
       const row = await find(target.accountId);
       if (row.identity !== identity) return { reason: 'different_account' };
-      await reconnect(row, blob, plan);
+      if (!(await reconnect(row, blob, plan))) return { reason: 'unknown' };
       return { accountId: row.id };
     }
     const isKnown = (await db.accounts()).some(
@@ -892,7 +1041,10 @@ export function createAccounts<W extends string = string>(
         );
       }
       if (replaceLogin) {
-        await reconnect(known, blob, plan);
+        // Removed since it was read: import it as a new account.
+        if (!(await reconnect(known, blob, plan))) {
+          return importAccount(login, { actor, replaceLogin });
+        }
         await announce(known.id);
       }
       const account = toAccount(await find(known.id));
@@ -1092,6 +1244,63 @@ export function createAccounts<W extends string = string>(
       return account;
     },
 
+    async rename(accountId, { actor, name }) {
+      const { name: previousName } = await find(accountId);
+      await db.setName(accountId, name);
+      const account = toAccount(await find(accountId));
+      if (name !== previousName) {
+        await emit({ type: 'account.renamed', account, actor, previousName });
+      }
+      return account;
+    },
+
+    async refresh(accountId, { actor }) {
+      const row = await find(accountId);
+      if (row.loginLostAt) await announce(accountId);
+      else await checkAccount(row);
+      const account = toAccount(await find(accountId));
+      await emit({ type: 'account.refreshed', account, actor });
+      return account;
+    },
+
+    async pause(accountId, { actor, until }) {
+      await db.setAdminPaused(accountId, until);
+      const row = await find(accountId);
+      const account = toAccount(row);
+      await emit({
+        type: 'account.paused',
+        account,
+        actor,
+        until: until.toISOString(),
+      });
+      await announcePool(row.provider);
+      return account;
+    },
+
+    async resume(accountId, { actor }) {
+      await db.setAdminPaused(accountId, null);
+      const row = await find(accountId);
+      const account = toAccount(row);
+      await emit({ type: 'account.resumed', account, actor });
+      await announcePool(row.provider);
+      return account;
+    },
+
+    async remove(accountId, { actor, confirm }) {
+      const row = await find(accountId);
+      const outcome = await db.removeAccount(
+        accountId,
+        confirm,
+        keyOf(accountId),
+      );
+      if (outcome === 'missing') throw new AccountNotFoundError(accountId);
+      if (outcome !== 'removed') throw new RemoveRefusedError(outcome);
+      const account = toAccount(row);
+      await emit({ type: 'account.removed', account, actor });
+      await announcePool(row.provider);
+      return account;
+    },
+
     handler: handlerOptions => createHandler(accounts, handlerOptions),
   };
   return accounts;
@@ -1149,13 +1358,21 @@ function statusOf(row: AccountRow): {
     return { status: 'unreadable', since: row.unreadableAt };
   if (isFuture(row.exhaustedUntil))
     return { status: 'exhausted', until: row.exhaustedUntil };
-  if (isFuture(row.pausedUntil))
-    return { status: 'paused', until: row.pausedUntil };
+  const pausedUntil = laterOf(row.pausedUntil, row.adminPausedUntil);
+  if (isFuture(pausedUntil)) return { status: 'paused', until: pausedUntil };
   return { status: 'ready' };
 }
 
+function laterOf(a: Date | null, b: Date | null): Date | null {
+  return a === null || (b !== null && b > a) ? b : a;
+}
+
+/** Runs may use the account: it is not out, and nobody paused it. */
 function isUsable(row: AccountRow): boolean {
-  return ['ready', 'paused'].includes(statusOf(row).status);
+  return (
+    ['ready', 'paused'].includes(statusOf(row).status) &&
+    !isFuture(row.adminPausedUntil)
+  );
 }
 
 /** Its reset has not passed. */
@@ -1275,7 +1492,25 @@ function toAccount(row: AccountRow): Account {
       maxConcurrent: row.maxConcurrent,
       requestsPerMinute: row.requestsPerMinute,
     },
+    lastCheckFailure:
+      row.checkFailedAt && row.checkFailure
+        ? { kind: row.checkFailure, at: row.checkFailedAt.toISOString() }
+        : null,
+    pausedUntil: isFuture(row.adminPausedUntil)
+      ? row.adminPausedUntil.toISOString()
+      : null,
   };
+}
+
+/** `fetch` throws a `TypeError`; `AbortSignal.timeout()` a `TimeoutError`. */
+function checkFailureOf(error: unknown): CheckFailureKind {
+  const isUnreachable = causesOf(error).some(
+    cause =>
+      cause instanceof TypeError ||
+      cause.name === 'TimeoutError' ||
+      cause.name === 'AbortError',
+  );
+  return isUnreachable ? 'unreachable' : 'refused';
 }
 
 function toQuota({

@@ -5,12 +5,13 @@ import {
   type PostgresClient,
   type PostgresPool,
 } from '@runcell/postgres-credentials';
+import type { QuotaAlert } from './alerts.js';
 import {
   REJECTIONS_WINDOW_SECONDS,
   STARTS_WINDOW_SECONDS,
   type Counter,
 } from './counters.js';
-import type { AccountOwnLimits } from './protocol.js';
+import type { AccountOwnLimits, CheckFailureKind } from './protocol.js';
 import type { StoredWindow } from './quota.js';
 
 export interface AccountRow {
@@ -28,8 +29,13 @@ export interface AccountRow {
   quotaResetsAt: Date | null;
   /** `null` on rows written by 0.1.0. */
   quotaWindows: StoredWindow[] | null;
+  /** The thresholds announced for each window. `null` before the first. */
+  quotaAlerts: QuotaAlert[] | null;
   exhaustedUntil: Date | null;
+  /** The provider asked to slow down. */
   pausedUntil: Date | null;
+  /** Someone paused the account. Runs never use it until then. */
+  adminPausedUntil: Date | null;
   loginLostAt: Date | null;
   /** Changes with every reconnect. */
   loginVersion: number;
@@ -45,6 +51,10 @@ export interface AccountRow {
   starts: Counter;
   /** `429` responses. */
   rejections: Counter;
+  checkFailedAt: Date | null;
+  checkFailure: CheckFailureKind | null;
+  /** Runs that hold the login, in all processes on this version. */
+  leases: number;
 }
 
 export interface TableOptions {
@@ -91,6 +101,11 @@ function statements({
   rejections_at timestamptz,
   rejections integer,
   rejections_before integer,
+  quota_alerts jsonb,
+  admin_paused_until timestamptz,
+  check_failed_at timestamptz,
+  check_failure text,
+  leases integer NOT NULL DEFAULT 0,
   UNIQUE (provider, identity)
 )`,
     `CREATE TABLE IF NOT EXISTS ${quote(`${table}_state`)} (
@@ -130,6 +145,26 @@ function upgrades(
     addColumn('rejections_at', 'timestamptz'),
     addColumn('rejections', 'integer'),
     addColumn('rejections_before', 'integer'),
+    {
+      exists: column('quota_alerts'),
+      statement: `ALTER TABLE ${quote(table)} ADD COLUMN IF NOT EXISTS quota_alerts jsonb`,
+    },
+    {
+      exists: column('admin_paused_until'),
+      statement: `ALTER TABLE ${quote(table)} ADD COLUMN IF NOT EXISTS admin_paused_until timestamptz`,
+    },
+    {
+      exists: column('check_failed_at'),
+      statement: `ALTER TABLE ${quote(table)} ADD COLUMN IF NOT EXISTS check_failed_at timestamptz`,
+    },
+    {
+      exists: column('check_failure'),
+      statement: `ALTER TABLE ${quote(table)} ADD COLUMN IF NOT EXISTS check_failure text`,
+    },
+    {
+      exists: column('leases'),
+      statement: `ALTER TABLE ${quote(table)} ADD COLUMN IF NOT EXISTS leases integer NOT NULL DEFAULT 0`,
+    },
     {
       exists: {
         sql: `SELECT 1 FROM pg_index JOIN pg_class ON pg_class.oid = indexrelid
@@ -382,6 +417,80 @@ export function openDatabase({
          OR requests_per_minute IS DISTINCT FROM $3::float8`,
       ),
 
+    /** Pause until `until`. `null` resumes, ending a provider's pause too. */
+    setAdminPaused: (id: string, until: Date | null) =>
+      until === null
+        ? update(id, 'admin_paused_until = NULL, paused_until = NULL')
+        : update(id, 'admin_paused_until = $2::timestamptz', [
+            until.toISOString(),
+          ]),
+
+    setName: (id: string, name: string) => update(id, 'name = $2', [name]),
+
+    /**
+     * Change the alerts that were sent, under a lock on the account. Returns
+     * what `fn` returned with the change, or `undefined` when it made none.
+     */
+    async updateQuotaAlerts<T>(
+      id: string,
+      fn: (row: AccountRow) => { next: QuotaAlert[]; result: T } | undefined,
+    ): Promise<T | undefined> {
+      await ensure();
+      return oneAtATime(`alerts-${id}`, async client => {
+        const { rows } = await client.query(
+          `SELECT * FROM ${accounts} WHERE id = $1`,
+          [id],
+        );
+        const row = rows[0] && toRow(rows[0]);
+        const change = row && fn(row);
+        if (!change) return undefined;
+        await client.query(
+          `UPDATE ${accounts} SET quota_alerts = $2::jsonb WHERE id = $1`,
+          [id, JSON.stringify(change.next)],
+        );
+        return change.result;
+      });
+    },
+
+    /** A run took the login (`1`) or gave it back (`-1`). */
+    countLease: (id: string, change: 1 | -1) =>
+      update(id, 'leases = greatest(leases + $2::int, 0)', [change]),
+
+    /**
+     * Delete the account named `name` with its login, unless runs hold the
+     * login of an enabled account. Says why when nothing was deleted.
+     */
+    async removeAccount(
+      id: string,
+      name: string,
+      credentialKey: string,
+    ): Promise<'removed' | 'missing' | 'wrong_name' | 'in_use'> {
+      await ensure();
+      return oneAtATime(`remove-${id}`, async client => {
+        const { rows } = await client.query(
+          `DELETE FROM ${accounts}
+           WHERE id = $1 AND name = $2 AND (disabled_at IS NOT NULL OR leases = 0)
+           RETURNING provider`,
+          [id, name],
+        );
+        if (rows.length === 0) {
+          const [row] = (
+            await client.query(`SELECT * FROM ${accounts} WHERE id = $1`, [id])
+          ).rows;
+          if (!row) return 'missing';
+          return toRow(row).name === name ? 'in_use' : 'wrong_name';
+        }
+        await client.query(`DELETE FROM ${credentials} WHERE key = $1`, [
+          credentialKey,
+        ]);
+        await client.query(
+          `INSERT INTO ${state} (key) VALUES ($1) ON CONFLICT (key) DO NOTHING`,
+          [`removed:${rows[0]?.provider as string}`],
+        );
+        return 'removed';
+      });
+    },
+
     /**
      * Give the turn to the account of `ids` that waited longest for one. The
      * lock makes each call see the turns that the calls before it gave.
@@ -518,11 +627,22 @@ export function openDatabase({
     setRefreshed: (id: string) => update(id, 'refreshed_at = now()'),
 
     setUnreadable: (id: string) =>
-      update(id, 'unreadable_at = coalesce(unreadable_at, now())'),
+      update(
+        id,
+        `unreadable_at = coalesce(unreadable_at, now()),
+         check_failed_at = now(), check_failure = 'unreadable'`,
+      ),
+
+    setCheckFailed: (id: string, kind: CheckFailureKind) =>
+      update(id, 'check_failed_at = now(), check_failure = $2', [kind]),
 
     /** The login was readable and the provider accepted it. */
     setChecked: (id: string) =>
-      update(id, 'checked_at = now(), unreadable_at = NULL'),
+      update(
+        id,
+        `checked_at = now(), unreadable_at = NULL,
+         check_failed_at = NULL, check_failure = NULL`,
+      ),
 
     /** Disable with a reason, or enable with `null`. */
     setDisabled: (id: string, reason: string | null) =>
@@ -562,6 +682,15 @@ export function openDatabase({
         [`empty:${provider}`],
       );
       return rows.length > 0;
+    },
+
+    /** The providers that had an account removed at some time. */
+    async providersWithRemovals(): Promise<string[]> {
+      const rows = await query(
+        `SELECT substr(key, 9) AS provider FROM ${state}
+         WHERE key LIKE 'removed:%'`,
+      );
+      return rows.map(row => row.provider as string);
     },
 
     finishCheck: () =>
@@ -632,8 +761,10 @@ function toRow(row: Record<string, unknown>): AccountRow {
             startsAt: toDate(window.startsAt),
             resetsAt: toDate(window.resetsAt),
           })),
+    quotaAlerts: row.quota_alerts as QuotaAlert[] | null,
     exhaustedUntil: toDate(row.exhausted_until),
     pausedUntil: toDate(row.paused_until),
+    adminPausedUntil: toDate(row.admin_paused_until),
     loginLostAt: toDate(row.login_lost_at),
     loginVersion: row.login_version as number,
     unreadableAt: toDate(row.unreadable_at),
@@ -645,6 +776,9 @@ function toRow(row: Record<string, unknown>): AccountRow {
     requestsPerMinute: row.requests_per_minute as number | null,
     starts: counterOf(row, 'starts'),
     rejections: counterOf(row, 'rejections'),
+    checkFailedAt: toDate(row.check_failed_at),
+    checkFailure: row.check_failure as CheckFailureKind | null,
+    leases: row.leases as number,
   };
 }
 

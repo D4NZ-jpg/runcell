@@ -1,4 +1,8 @@
-import { AccountNotFoundError, type Accounts } from './accounts.js';
+import {
+  AccountNotFoundError,
+  RemoveRefusedError,
+  type Accounts,
+} from './accounts.js';
 import type { AccountsAction, LoginTarget } from './protocol.js';
 
 export interface AccountsHandlerOptions {
@@ -16,7 +20,17 @@ const MAX_TEXT_LENGTH = 500;
 export function createHandler(
   accounts: Pick<
     Accounts,
-    'list' | 'stats' | 'disable' | 'enable' | 'startLogin' | 'pollLogin'
+    | 'list'
+    | 'stats'
+    | 'disable'
+    | 'enable'
+    | 'rename'
+    | 'refresh'
+    | 'pause'
+    | 'resume'
+    | 'remove'
+    | 'startLogin'
+    | 'pollLogin'
   >,
   { authorize }: AccountsHandlerOptions,
 ) {
@@ -52,6 +66,11 @@ export function createHandler(
         if (error instanceof AccountNotFoundError) {
           return json(404, { error: 'not_found' });
         }
+        if (error instanceof RemoveRefusedError) {
+          return json(error.reason === 'in_use' ? 409 : 400, {
+            error: error.reason,
+          });
+        }
         throw error;
       }
     },
@@ -66,6 +85,22 @@ export function createHandler(
         });
       case 'enable':
         return accounts.enable(action.accountId, { actor });
+      case 'rename':
+        return accounts.rename(action.accountId, { actor, name: action.name });
+      case 'refresh':
+        return accounts.refresh(action.accountId, { actor });
+      case 'pause':
+        return accounts.pause(action.accountId, {
+          actor,
+          until: new Date(action.until),
+        });
+      case 'resume':
+        return accounts.resume(action.accountId, { actor });
+      case 'remove':
+        return accounts.remove(action.accountId, {
+          actor,
+          confirm: action.confirm,
+        });
       case 'start_login':
         return accounts.startLogin(action.target, { actor });
       case 'poll_login':
@@ -83,14 +118,29 @@ function json(status: number, body: unknown): Response {
 
 function parseAction(body: unknown): AccountsAction | undefined {
   if (!isRecord(body)) return undefined;
-  const { action, accountId, reason, loginId, target } = body;
+  const { action, accountId, reason, loginId, target, name, until, confirm } =
+    body;
   switch (action) {
     case 'disable':
       return isText(accountId) && isText(reason)
         ? { action, accountId, reason }
         : undefined;
     case 'enable':
+    case 'refresh':
+    case 'resume':
       return isText(accountId) ? { action, accountId } : undefined;
+    case 'rename':
+      return isText(accountId) && isText(name)
+        ? { action, accountId, name }
+        : undefined;
+    case 'pause':
+      return isText(accountId) && isFutureDate(until)
+        ? { action, accountId, until }
+        : undefined;
+    case 'remove':
+      return isText(accountId) && isText(confirm)
+        ? { action, accountId, confirm }
+        : undefined;
     case 'poll_login':
       return isText(loginId) ? { action, loginId } : undefined;
     case 'start_login': {
@@ -115,6 +165,10 @@ function parseTarget(target: unknown): LoginTarget | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object';
+}
+
+function isFutureDate(value: unknown): value is string {
+  return isText(value) && Date.parse(value) > Date.now();
 }
 
 /** PostgreSQL text cannot hold NUL. */

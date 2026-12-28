@@ -21,8 +21,9 @@ You need React 18 or later and the [admin API route](./accounts.md#set-it-up).
 
 ## Accounts panel
 
-The full accounts page: a summary, the list, and dialogs to add, reconnect, and
-disable accounts.
+The full accounts page: a summary, the list, and dialogs to add, reconnect,
+disable, rename, pause, and remove accounts. The menu of a row also checks the
+account on request.
 
 <AccountsDemo name="panel" />
 
@@ -105,6 +106,67 @@ reason.
 ::: details Source of `DisableAccountDialog`
 
 <<< ../packages/accounts/components/DisableAccountDialog.tsx
+
+:::
+
+## Rename dialog
+
+<AccountsDemo name="rename" />
+
+```tsx
+<RenameAccountDialog
+  account={account}
+  onRename={name => actions.rename(account.id, name)}
+  onClose={close}
+/>
+```
+
+::: details Source of `RenameAccountDialog`
+
+<<< ../packages/accounts/components/RenameAccountDialog.tsx
+
+:::
+
+## Pause dialog
+
+Asks how long the pause lasts. Runs then leave the account alone until the
+pause ends, or until someone resumes it from the menu of the row.
+
+<AccountsDemo name="pause" />
+
+```tsx
+<PauseAccountDialog
+  account={account}
+  onPause={until => actions.pause(account.id, until)}
+  onClose={close}
+/>
+```
+
+::: details Source of `PauseAccountDialog`
+
+<<< ../packages/accounts/components/PauseAccountDialog.tsx
+
+:::
+
+## Remove dialog
+
+Asks for the name of the account before it deletes the account and its login.
+When runs use the account, it says so, and that disabling the account first
+removes it anyway.
+
+<AccountsDemo name="remove" />
+
+```tsx
+<RemoveAccountDialog
+  account={account}
+  onRemove={confirm => actions.remove(account.id, confirm)}
+  onClose={close}
+/>
+```
+
+::: details Source of `RemoveAccountDialog`
+
+<<< ../packages/accounts/components/RemoveAccountDialog.tsx
 
 :::
 

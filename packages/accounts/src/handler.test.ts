@@ -88,6 +88,63 @@ describe('accounts.handler', () => {
     });
   });
 
+  it('renames, checks, pauses, resumes and removes with the actor', async () => {
+    const { add, events, fake, send } = setupHandler('maria');
+    const { id: accountId } = await add('a');
+    events.length = 0;
+    fake.quota.set('a', { usedPercent: 25, resetsAt: null });
+    const until = new Date(Date.now() + 3_600_000).toISOString();
+
+    await expect(
+      send({ action: 'rename', accountId, name: 'prod-1' }),
+    ).resolves.toMatchObject({ status: 200, body: { name: 'prod-1' } });
+    await expect(send({ action: 'refresh', accountId })).resolves.toMatchObject(
+      { body: { quota: { usedPercent: 25 } } },
+    );
+    await expect(
+      send({ action: 'pause', accountId, until }),
+    ).resolves.toMatchObject({
+      body: { status: 'paused', statusUntil: until },
+    });
+    await expect(send({ action: 'resume', accountId })).resolves.toMatchObject({
+      body: { status: 'ready' },
+    });
+    await expect(
+      send({ action: 'remove', accountId, confirm: 'a' }),
+    ).resolves.toEqual({ status: 400, body: { error: 'wrong_name' } });
+    await expect(
+      send({ action: 'remove', accountId, confirm: 'prod-1' }),
+    ).resolves.toMatchObject({ status: 200, body: { id: accountId } });
+    expect(events.map(event => [event.type, 'actor' in event])).toEqual([
+      ['account.renamed', true],
+      ['account.refreshed', true],
+      ['account.paused', true],
+      ['pool.empty', false],
+      ['account.resumed', true],
+      ['pool.recovered', false],
+      ['account.removed', true],
+      ['pool.empty', false],
+    ]);
+    expect(
+      events.every(event => !('actor' in event) || event.actor === 'maria'),
+    ).toBe(true);
+  });
+
+  it('answers 409 while runs use the account to remove', async () => {
+    const { accounts, add, send } = setupHandler();
+    const { id: accountId } = await add('a');
+    const source = accounts.credentials();
+    if (typeof source === 'string' || source.type !== 'pool') throw new Error();
+    await source.pool.acquire({
+      provider: 'fake',
+      runId: 'run',
+      triedKeys: [],
+    });
+    await expect(
+      send({ action: 'remove', accountId, confirm: 'a' }),
+    ).resolves.toEqual({ status: 409, body: { error: 'in_use' } });
+  });
+
   it('runs a device login', async () => {
     const { fake, send } = setupHandler();
     fake.approve('a');
@@ -108,6 +165,12 @@ describe('accounts.handler', () => {
     { action: 'start_login', target: { accountId: 1 } },
     // The database cannot store it. Found out before the device login.
     { action: 'start_login', target: { name: 'bad\0name' } },
+    { action: 'rename', accountId: 'a', name: '' },
+    { action: 'rename', accountId: 'a', name: 'x'.repeat(501) },
+    { action: 'pause', accountId: 'a' },
+    { action: 'pause', accountId: 'a', until: 'tomorrow' },
+    { action: 'pause', accountId: 'a', until: '2000-01-01T00:00:00Z' },
+    { action: 'remove', accountId: 'a' },
   ])('rejects the invalid body %j', async body => {
     const { POST } = setupHandler();
     expect((await POST(post(body))).status).toBe(400);

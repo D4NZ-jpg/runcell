@@ -3,6 +3,7 @@ export {
   createAccounts,
   ExternalIdConflictError,
   NoAccountAvailableError,
+  RemoveRefusedError,
   type AccountImport,
   type Accounts,
   type AccountsOptions,
@@ -10,6 +11,7 @@ export {
   type CheckResult,
   type ImportResult,
 } from './accounts.js';
+export type { QuotaAlerts } from './alerts.js';
 export { codexAccounts } from './codex.js';
 export { accountsSql } from './database.js';
 export type { AccountsEvent } from './events.js';

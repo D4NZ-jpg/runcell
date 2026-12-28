@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Account,
-  AccountOwnLimits,
   AccountPool,
   AccountQuotaWindow,
   AccountsAction,
@@ -44,10 +43,20 @@ export interface UseAccountsResult {
   /** The last refresh failed, so the data may be old. */
   isStale: boolean;
   refresh: () => Promise<void>;
+  /** All reject with {@link AccountsRequestError} when the server refuses. */
   actions: {
-    /** Both reject with {@link AccountsRequestError} when the server refuses. */
     disable: (accountId: string, reason: string) => Promise<void>;
     enable: (accountId: string) => Promise<void>;
+    rename: (accountId: string, name: string) => Promise<void>;
+    /** Check the account now. Rejects when the provider cannot be reached. */
+    refresh: (accountId: string) => Promise<void>;
+    pause: (accountId: string, until: Date) => Promise<void>;
+    resume: (accountId: string) => Promise<void>;
+    /**
+     * `confirm` must be the name of the account. Rejects with status 409
+     * while runs use the account and it is not disabled.
+     */
+    remove: (accountId: string, confirm: string) => Promise<void>;
   };
 }
 
@@ -84,7 +93,7 @@ export function useAccounts({
       if (turn !== latest.current) return;
       setSnapshot({
         ...next,
-        accounts: next.accounts.map(completed),
+        accounts: next.accounts.map(fromServer),
         // A server on 0.1.0 answers with the accounts instead.
         stats: Array.isArray(stats) ? stats : [],
       });
@@ -119,6 +128,14 @@ export function useAccounts({
       disable: (accountId: string, reason: string) =>
         act({ action: 'disable', accountId, reason }),
       enable: (accountId: string) => act({ action: 'enable', accountId }),
+      rename: (accountId: string, name: string) =>
+        act({ action: 'rename', accountId, name }),
+      refresh: (accountId: string) => act({ action: 'refresh', accountId }),
+      pause: (accountId: string, until: Date) =>
+        act({ action: 'pause', accountId, until: until.toISOString() }),
+      resume: (accountId: string) => act({ action: 'resume', accountId }),
+      remove: (accountId: string, confirm: string) =>
+        act({ action: 'remove', accountId, confirm }),
     };
   }, [endpoint, refresh]);
 
@@ -135,26 +152,25 @@ function statsUrl(endpoint: string): string {
   return `${endpoint}${endpoint.includes('?') ? '&' : '?'}view=stats`;
 }
 
-/** A server on 0.1.0 sends `quota` and no `quotas`, and no `limits`. */
-function completed(account: Account): Account {
-  const { quota, quotas, status, limits } = account as Omit<
-    Account,
-    'quotas' | 'limits'
-  > & { quotas?: AccountQuotaWindow[]; limits?: AccountOwnLimits };
-  return {
+/**
+ * A server on 0.1.0 sends `quota` and no `quotas`; one before this version
+ * no `limits`, no `lastCheckFailure` and no `pausedUntil`.
+ */
+function fromServer(account: Account): Account {
+  const { quota, quotas, status, limits, lastCheckFailure, pausedUntil } =
+    account as Omit<Account, 'quotas'> & { quotas?: AccountQuotaWindow[] };
+  const known = {
     ...account,
-    quotas:
-      quotas ??
-      (quota
-        ? [
-            {
-              ...quota,
-              windowSeconds: null,
-              isBlocking: status === 'exhausted',
-            },
-          ]
-        : []),
     limits: limits ?? { maxConcurrent: null, requestsPerMinute: null },
+    lastCheckFailure: lastCheckFailure ?? null,
+    pausedUntil: pausedUntil ?? null,
+  };
+  if (quotas) return known;
+  return {
+    ...known,
+    quotas: quota
+      ? [{ ...quota, windowSeconds: null, isBlocking: status === 'exhausted' }]
+      : [],
   };
 }
 
@@ -225,7 +241,7 @@ export function useConnectAccount({
       if (outcome.status === 'failed') {
         update({ step: 'failed', reason: outcome.reason });
       } else if (!signal.aborted) {
-        const account = completed(outcome.account);
+        const account = fromServer(outcome.account);
         update({ step: 'connected', account });
         // Outside the catch: a failing listener is not a failed login.
         listener.current?.(account);

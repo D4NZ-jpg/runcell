@@ -1,4 +1,4 @@
-import type { Account } from './protocol.js';
+import type { Account, AccountQuotaWindow } from './protocol.js';
 
 /**
  * Something changed. State changes are sent once, across all processes that
@@ -17,6 +17,17 @@ export type AccountsEvent =
         | 'account.recovered';
       account: Account;
     }
+  /**
+   * A window used `threshold` percent of its quota, one of
+   * `quotaAlerts.thresholds`. Sent once for each threshold and period of the
+   * window; when several are crossed at once, only for the highest.
+   */
+  | {
+      type: 'account.quota_threshold';
+      account: Account;
+      window: AccountQuotaWindow;
+      threshold: number;
+    }
   | {
       type:
         | 'account.added'
@@ -24,7 +35,11 @@ export type AccountsEvent =
         | 'account.reconnected'
         | 'account.enabled'
         /** Someone set the limits of the account. They are in `account`. */
-        | 'account.limits_changed';
+        | 'account.limits_changed'
+        | 'account.refreshed'
+        | 'account.resumed'
+        /** `account` is its last state. */
+        | 'account.removed';
       account: Account;
       actor: string;
     }
@@ -33,6 +48,19 @@ export type AccountsEvent =
       account: Account;
       actor: string;
       reason: string;
+    }
+  | {
+      type: 'account.renamed';
+      account: Account;
+      actor: string;
+      previousName: string;
+    }
+  | {
+      type: 'account.paused';
+      account: Account;
+      actor: string;
+      /** ISO 8601. */
+      until: string;
     }
   /** No account of the provider can serve a run. */
   | { type: 'pool.empty'; provider: string; nextResetAt: string | null }

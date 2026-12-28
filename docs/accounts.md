@@ -110,8 +110,9 @@ const accounts = createAccounts({
 | `round-robin`   | The one that waited longest for a run. All processes share the turn.                              | The same number of runs for each account.                      |
 | `fill-first`    | The first one of the list, until it is out of quota. The list is sorted by name.                  | Keeping the last accounts in reserve.                          |
 
-Every strategy skips accounts that are out of quota, disabled, or need a login.
-It uses a paused account only when no other one is left. When a provider has
+Every strategy skips accounts that are out of quota, disabled, paused by a
+person, or in need of a login. It uses an account that the provider paused
+only when no other one is left. When a provider has
 several [quota windows](#quota-windows), `balanced` goes by the fullest one,
 and `soonest-reset` by the reset of the longest one: a short window refills by
 itself.
@@ -377,27 +378,35 @@ import it, and do not copy the login back.
 
 ## Status
 
-| Status       | Meaning                                     | What to do                 |
-| ------------ | ------------------------------------------- | -------------------------- |
-| `ready`      | Runs can use the account.                   |                            |
-| `paused`     | The provider asked to slow down.            | Wait. It lasts minutes.    |
-| `exhausted`  | The quota is used up.                       | Wait for the reset.        |
-| `login_lost` | The provider refuses the login.             | Reconnect the account.     |
-| `unreadable` | The last check could not decrypt the login. | Fix the key, or reconnect. |
-| `disabled`   | Someone took the account out.               | Enable it.                 |
+| Status       | Meaning                                                | What to do                 |
+| ------------ | ------------------------------------------------------ | -------------------------- |
+| `ready`      | Runs can use the account.                              |                            |
+| `paused`     | The provider asked to slow down, or someone paused it. | Wait, or resume it.        |
+| `exhausted`  | The quota is used up.                                  | Wait for the reset.        |
+| `login_lost` | The provider refuses the login.                        | Reconnect the account.     |
+| `unreadable` | The last check could not decrypt the login.            | Fix the key, or reconnect. |
+| `disabled`   | Someone took the account out.                          | Enable it.                 |
 
 An encryption key that is wrong in one process never takes the account from
 the others. That process skips the account for five minutes.
 
+When a check cannot read the quota of an account, the account keeps its
+status and `list()` shows `lastCheckFailure` with the time and a category:
+`unreachable` (no answer from the provider), `refused` (the provider answered
+with an error), or `unreadable` (the wrong encryption key). It never holds
+the provider's words. The next successful check clears it.
+
 ## Events
 
-| Event                                                                                                                       | When                                         |
-| --------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
-| `account.quota_low`                                                                                                         | The account used 90 % of its quota.          |
-| `account.exhausted`, `account.login_lost`, `account.unreadable`                                                             | The account stopped working.                 |
-| `account.recovered`                                                                                                         | It works again.                              |
-| `pool.empty`, `pool.recovered`                                                                                              | No account can serve runs, or one can again. |
-| `account.added`, `account.imported`, `account.reconnected`, `account.enabled`, `account.disabled`, `account.limits_changed` | Someone changed it. Has `actor`.             |
+| Event                                                                                                                       | When                                                                                 |
+| --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `account.quota_low`                                                                                                         | The account used 90 % of its quota.                                                  |
+| `account.exhausted`, `account.login_lost`, `account.unreadable`                                                             | The account stopped working.                                                         |
+| `account.recovered`                                                                                                         | It works again.                                                                      |
+| `pool.empty`, `pool.recovered`                                                                                              | No account can serve runs, or one can again.                                         |
+| `account.quota_threshold`                                                                                                   | A window reached one of `quotaAlerts.thresholds`. See [Quota alerts](#quota-alerts). |
+| `account.added`, `account.imported`, `account.reconnected`, `account.enabled`, `account.disabled`, `account.limits_changed` | Someone changed it. Has `actor`.                                                     |
+| `account.renamed`, `account.refreshed`, `account.paused`, `account.resumed`, `account.removed`                              | Someone [managed it](#manage-accounts). Has `actor`.                                 |
 
 State changes are sent once across all processes. If `onEvent` rejects, the
 next check sends the event again. Keep an audit log by storing the events that
@@ -405,6 +414,70 @@ have an `actor`.
 
 No event can tell you that the check itself stopped. Alert on your scheduler,
 or on `pool.lastCheckedAt` from `accounts.list()`.
+
+## Quota alerts
+
+`account.quota_low` is sent at 90 % of the window that `quota` reports. For
+other thresholds, or for every window, set `quotaAlerts`:
+
+```ts
+const accounts = createAccounts({
+  pool,
+  encryptionKey,
+  quotaAlerts: { thresholds: [50, 80, 95] },
+  onEvent: async event => {
+    if (event.type === 'account.quota_threshold') {
+      const { account, window, threshold } = event;
+      await notifyTeam(`${account.name} used ${threshold} % of a window`);
+    }
+  },
+});
+```
+
+Each threshold is a percentage above 0 and at most 100. The event names the
+`window` as `account.quotas` lists it, with `windowSeconds` and `resetsAt`.
+It is sent once for each threshold and period of the window, across all
+processes: when the window resets, the thresholds start over. When one
+reading crosses several thresholds, only the highest is sent. There are no
+reminders. A threshold that `onEvent` rejected is sent again at the next
+check, like the other state events. A reading that reports no reset, as the
+responses of a run can, counts to the period whose reset is known, or
+that began before the last alert.
+
+## Manage accounts
+
+Besides `disable` and `enable`, these actions change one account. Each takes
+an `actor` and sends an event with it. The HTTP handler and the panel offer
+them too.
+
+```ts
+await accounts.rename(accountId, { actor, name: 'prod-1' });
+await accounts.refresh(accountId, { actor });
+await accounts.pause(accountId, {
+  actor,
+  until: new Date(Date.now() + 3_600_000),
+});
+await accounts.resume(accountId, { actor });
+await accounts.remove(accountId, { actor, confirm: 'prod-1' });
+```
+
+- `refresh` checks the account now, as `check()` does for all of them: it
+  refreshes the login when it is due and reads the quota. It rejects when the
+  provider cannot be reached.
+- `pause` keeps runs off the account until `until`, even when no other
+  account is left. The account's `pausedUntil` says when that pause ends,
+  also while the status shows that the quota is used up or the login is
+  lost. `resume` ends the pause, and a pause that the provider asked for as
+  well.
+- `remove` deletes the account and its login. `confirm` must be the name of
+  the account; otherwise it rejects with `RemoveRefusedError`, whose `reason`
+  is `wrong_name`. It also refuses with `in_use` while a run in any process
+  holds the login, unless the account is disabled: then runs that hold its
+  login fail at their next request and cannot write it back. Runs count
+  from the moment they get the login until they give it back, so a process
+  that stopped without doing so keeps the account in use. Disable such an
+  account to remove it anyway. Processes on earlier versions do not count
+  their runs.
 
 ## Components
 
@@ -443,17 +516,21 @@ For an overview on another page, add the tile:
 <AccountsTile endpoint="/api/accounts" href="/admin/accounts" />
 ```
 
-| Component              | What it shows                                                                      |
-| ---------------------- | ---------------------------------------------------------------------------------- |
-| `AccountsPanel`        | The whole page: summary, list, and dialogs, with loading, empty, and error states. |
-| `AccountsTile`         | A small overview for your dashboard, with a link to the page.                      |
-| `AccountRow`           | One account, a meter for each quota window, its requests when limits are set.      |
-| `AccountSwitch`        | Turns an account on or off.                                                        |
-| `AccountStatusBadge`   | The status as a shape and text.                                                    |
-| `QuotaMeter`           | Quota left of one window, when it resets, and a mark for even use.                 |
-| `PoolSummary`          | Ready accounts, the next reset, and the age of the last check.                     |
-| `ConnectAccountDialog` | The device code and the result of the login.                                       |
-| `DisableAccountDialog` | A confirmation that asks for the reason.                                           |
+| Component              | What it shows                                                                                                  |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `AccountsPanel`        | The whole page: summary, list, and dialogs, with loading, empty, and error states.                             |
+| `AccountsTile`         | A small overview for your dashboard, with a link to the page.                                                  |
+| `AccountRow`           | One account, a meter for each quota window, its requests when limits are set, and a menu of the other actions. |
+| `AccountMenu`          | The menu of a row: refresh, rename, pause or resume, and remove.                                               |
+| `AccountSwitch`        | Turns an account on or off.                                                                                    |
+| `AccountStatusBadge`   | The status as a shape and text.                                                                                |
+| `QuotaMeter`           | Quota left of one window, when it resets, and a mark for even use.                                             |
+| `PoolSummary`          | Ready accounts, the next reset, and the age of the last check.                                                 |
+| `ConnectAccountDialog` | The device code and the result of the login.                                                                   |
+| `DisableAccountDialog` | A confirmation that asks for the reason.                                                                       |
+| `RenameAccountDialog`  | Asks for the new name.                                                                                         |
+| `PauseAccountDialog`   | Asks how long the pause lasts.                                                                                 |
+| `RemoveAccountDialog`  | A confirmation that asks for the name of the account.                                                          |
 
 They use plain HTML elements and one CSS file, `accounts.css`. Set its
 `--rc-*` variables to match your design, or replace the elements with your
@@ -469,6 +546,7 @@ with a class, set `color-scheme` there too. Copied files do not change when you 
 | `onEvent`                |                       | Receives every [event](#events).                                 |
 | `providers`              | `[codexAccounts()]`   | Implement `AccountProvider` to add another provider.             |
 | `strategy`               | `balanced`            | How a run [gets its account](#choose-the-account).               |
+| `quotaAlerts`            | none                  | Thresholds that send [`account.quota_threshold`](#quota-alerts). |
 | `limits`                 | none                  | Caps the requests of [each account](#limits-for-each-account).   |
 | `subagents`              | `select` for both     | What a run that a tool starts [takes over](#subagents).          |
 | `failover`               | moves always          | When a run [moves to another account](#move-to-another-account). |
@@ -478,7 +556,7 @@ with a class, set `color-scheme` there too. Copied files do not change when you 
 | `ensureSchema`           | `true`                | Create the tables on first use. Or run `accountsSql()` yourself. |
 | `lockTimeoutMs`          | `30000`               | Longest wait for another process that refreshes the same login.  |
 
-## Upgrade from 0.1.0
+## Upgrade from an earlier version
 
 The first process on this version adds the new columns to the accounts table,
 under the same lock that creates it. That needs the table's owner. When the
@@ -488,6 +566,10 @@ before. Old and new processes can share the database during a rolling
 deployment. A quota that an old process writes replaces the stored windows
 of that account: new processes show it as one window until one of them reads
 the account's quota again.
+
+With `ensureSchema: false`, run `accountsSql()` before you deploy this version.
+Without the new columns, runs with `limits` fail, and so do adding and removing
+accounts.
 
 ## Before you use it
 
