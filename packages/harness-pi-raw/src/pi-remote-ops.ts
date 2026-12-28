@@ -3,6 +3,9 @@ import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import type { PiPathMapper } from './pi-paths';
 import { shellQuote } from './pi-utils';
 
+/** Pi's `GREP_MAX_LINE_LENGTH`, which the package does not export. */
+const GREP_MAX_LINE_LENGTH = 500;
+
 export type PiRemoteFileChangeKind = 'create' | 'modify';
 
 export interface PiRemoteOpsOptions {
@@ -297,10 +300,22 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       throw new Error(`Text search failed: ${stderr}`);
     }
 
-    return (
-      result.stdout.trim().split('\n').slice(0, limit).join('\n') ||
-      'No matches found'
-    );
+    const output = result.stdout.trim().split('\n').slice(0, limit).join('\n');
+    if (!output) return 'No matches found';
+
+    // A match inside a minified bundle is one multi-megabyte line; cap each
+    // line the way Pi's grep does and point the model at `read` for the rest.
+    // Loaded here, not statically, so that this module does not make
+    // `import('runcell')` load Pi.
+    const { truncateLine } = await import('@earendil-works/pi-coding-agent');
+    let linesTruncated = false;
+    const lines = output.split('\n').map(line => {
+      const { text, wasTruncated } = truncateLine(line, GREP_MAX_LINE_LENGTH);
+      if (wasTruncated) linesTruncated = true;
+      return text;
+    });
+    if (!linesTruncated) return output;
+    return `${lines.join('\n')}\n\n[Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines]`;
   };
 
   return {

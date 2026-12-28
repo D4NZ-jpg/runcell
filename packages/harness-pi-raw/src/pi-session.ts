@@ -1,10 +1,15 @@
 import {
   createAgentSession,
+  DEFAULT_MAX_BYTES,
+  DEFAULT_MAX_LINES,
   DefaultResourceLoader,
   defineTool,
+  formatSize,
   ModelRuntime,
   SessionManager,
   SettingsManager,
+  truncateHead,
+  truncateTail,
   type AgentSession,
   type AgentToolResult,
   type CreateModelRuntimeOptions,
@@ -1880,6 +1885,125 @@ function asPiToolResult(text: string): AgentToolResult<unknown> {
   };
 }
 
+const LINE_FEED = 0x0a;
+
+/** Line count as Pi's truncation helpers count it: a trailing newline ends the last line rather than starting an empty one. */
+function countBufferLines(buffer: Buffer): number {
+  if (buffer.length === 0) return 0;
+  let count = 0;
+  let cursor = 0;
+  while ((cursor = buffer.indexOf(LINE_FEED, cursor)) !== -1) {
+    count += 1;
+    cursor += 1;
+  }
+  return buffer[buffer.length - 1] === LINE_FEED ? count : count + 1;
+}
+
+/*
+ * The model-visible `read` contract is Pi's stock one: at most
+ * DEFAULT_MAX_LINES / DEFAULT_MAX_BYTES of the requested range, then a notice
+ * that says how to continue with `offset`. Lines are located on the raw bytes
+ * so a large file is never decoded as a whole; only the window handed to
+ * `truncateHead` (the selected lines, up to one past each cap) becomes a
+ * string.
+ */
+function formatReadOutput(input: {
+  buffer: Buffer;
+  filePath: string;
+  offset?: number;
+  limit?: number;
+}): string {
+  const { buffer, offset, limit } = input;
+  const totalLines = countBufferLines(buffer);
+  if (totalLines === 0) return '';
+  const startLine = offset ? Math.max(0, offset - 1) : 0;
+  if (startLine >= totalLines) {
+    return `[File has ${totalLines} lines; offset ${offset} is past the end.]`;
+  }
+  const selectedLines =
+    limit === undefined
+      ? totalLines - startLine
+      : Math.max(0, Math.min(limit, totalLines - startLine));
+
+  const oversizedLineNotice = (lineBytes: number): string =>
+    `[Line ${startLine + 1} is ${formatSize(lineBytes)}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${startLine + 1}p' ${input.filePath} | head -c ${DEFAULT_MAX_BYTES}]`;
+
+  let startByte = 0;
+  for (let line = 0; line < startLine; line += 1) {
+    startByte = buffer.indexOf(LINE_FEED, startByte) + 1;
+  }
+  /*
+   * Stop one line past the line cap (two, because `truncateHead` drops a
+   * trailing empty line) or at the first line that crosses the byte cap, so
+   * the window still proves truncation without decoding the rest.
+   */
+  const windowLines = Math.min(selectedLines, DEFAULT_MAX_LINES + 2);
+  let endByte = startByte;
+  let cursor = startByte;
+  let lineCount = 0;
+  while (lineCount < windowLines && endByte - startByte <= DEFAULT_MAX_BYTES) {
+    const newline = buffer.indexOf(LINE_FEED, cursor);
+    endByte = newline === -1 ? buffer.length : newline;
+    cursor = endByte + 1;
+    lineCount += 1;
+    if (lineCount === 1 && endByte - startByte > DEFAULT_MAX_BYTES) {
+      return oversizedLineNotice(endByte - startByte);
+    }
+  }
+
+  const window = buffer.toString('utf8', startByte, endByte);
+  const truncation = truncateHead(window);
+  if (truncation.firstLineExceedsLimit) {
+    // Invalid UTF-8 grows when decoded (one byte becomes a 3-byte U+FFFD), so
+    // a binary line can pass the raw check above and still not fit.
+    const [firstLine = ''] = window.split('\n', 1);
+    return oversizedLineNotice(Buffer.byteLength(firstLine, 'utf8'));
+  }
+  if (truncation.truncated) {
+    const firstShown = startLine + 1;
+    const lastShown = startLine + truncation.outputLines;
+    const limitNote =
+      truncation.truncatedBy === 'bytes'
+        ? ` (${formatSize(DEFAULT_MAX_BYTES)} limit)`
+        : '';
+    return `${truncation.content}\n\n[Showing lines ${firstShown}-${lastShown} of ${totalLines}${limitNote}. Use offset=${lastShown + 1} to continue.]`;
+  }
+  if (offset === undefined && limit === undefined) {
+    // The whole file fits: hand it over byte-for-byte, trailing newline included.
+    return buffer.toString('utf8');
+  }
+  const selectedEnd = startLine + selectedLines;
+  if (limit !== undefined && selectedEnd < totalLines) {
+    return `${truncation.content}\n\n[${totalLines - selectedEnd} more lines in file. Use offset=${selectedEnd + 1} to continue.]`;
+  }
+  return truncation.content;
+}
+
+/*
+ * Pi's stock `bash` contract: keep the tail (errors and final results live
+ * there) and tell the model what was cut. The exit-code suffix stays after the
+ * notice so it is never truncated away.
+ */
+function formatBashOutput(output: string, exitCode: number | null): string {
+  const truncation = truncateTail(output);
+  let text = truncation.content;
+  if (truncation.truncated) {
+    const firstShown = truncation.totalLines - truncation.outputLines + 1;
+    const lastShown = truncation.totalLines;
+    const summary = `Output was ${formatSize(truncation.totalBytes)}; if the command is safe to repeat, rerun with head/tail/grep to see other parts.`;
+    if (truncation.lastLinePartial) {
+      // Blank lines may follow the cut line, so look it up by number.
+      const cutLine = output.split('\n')[firstShown - 1] ?? '';
+      text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${firstShown} (line is ${formatSize(Buffer.byteLength(cutLine, 'utf8'))}). ${summary}]`;
+    } else if (truncation.truncatedBy === 'lines') {
+      text += `\n\n[Showing lines ${firstShown}-${lastShown} of ${truncation.totalLines}. ${summary}]`;
+    } else {
+      text += `\n\n[Showing lines ${firstShown}-${lastShown} of ${truncation.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). ${summary}]`;
+    }
+  }
+  return `${text}${exitCode != null ? `\n\n(exit ${exitCode})` : ''}`.trim();
+}
+
 const PNG_SIGNATURE = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 ]);
@@ -1968,9 +2092,18 @@ function buildBuiltinToolDefinition(input: {
       return defineTool({
         name: 'read',
         label: 'read',
-        description:
-          'Read file contents. PNG, JPEG, GIF and WebP files are returned as images you can see.',
-        parameters: Type.Object({ file_path: Type.String() }),
+        description: `Read file contents. PNG, JPEG, GIF and WebP files are returned as images you can see. Text is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
+        parameters: Type.Object({
+          file_path: Type.String(),
+          offset: Type.Optional(
+            Type.Number({
+              description: 'Line number to start reading from (1-indexed).',
+            }),
+          ),
+          limit: Type.Optional(
+            Type.Number({ description: 'Maximum number of lines to read.' }),
+          ),
+        }),
         async execute(toolCallId, params) {
           const denied = await maybeDenyPiBuiltinTool({
             toolCallId,
@@ -1978,11 +2111,17 @@ function buildBuiltinToolDefinition(input: {
             requestApproval: input.requestApproval,
           });
           if (denied) return denied;
-          const buf = await input.remoteOps.readBuffer(params.file_path);
-          const imageMimeType = detectImageMimeType(buf);
-          return imageMimeType
-            ? readImageToolResult(buf, imageMimeType)
-            : asPiToolResult(buf.toString('utf8'));
+          const buffer = await input.remoteOps.readBuffer(params.file_path);
+          const imageMimeType = detectImageMimeType(buffer);
+          if (imageMimeType) return readImageToolResult(buffer, imageMimeType);
+          return asPiToolResult(
+            formatReadOutput({
+              buffer,
+              filePath: params.file_path,
+              ...(params.offset !== undefined ? { offset: params.offset } : {}),
+              ...(params.limit !== undefined ? { limit: params.limit } : {}),
+            }),
+          );
         },
       });
     case 'write':
@@ -2034,7 +2173,7 @@ function buildBuiltinToolDefinition(input: {
       return defineTool({
         name: 'bash',
         label: 'bash',
-        description: 'Execute a shell command.',
+        description: `Execute a shell command. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If you will need all of a long output, redirect it to a file under /tmp and page through that with head/tail/sed.`,
         parameters: Type.Object({
           command: Type.String(),
           timeout: Type.Optional(
@@ -2059,10 +2198,7 @@ function buildBuiltinToolDefinition(input: {
               : {}),
           });
           const out = Buffer.concat(chunks).toString('utf8');
-          const text = `${out}${
-            result.exitCode != null ? `\n\n(exit ${result.exitCode})` : ''
-          }`.trim();
-          return asPiToolResult(text);
+          return asPiToolResult(formatBashOutput(out, result.exitCode));
         },
       });
     case 'grep':
