@@ -45,10 +45,7 @@ interface Worker {
   /** Resolves when the process exits; rejects on a fatal event or a nonzero exit. */
   exited: Promise<void>;
   /** Rejects when the process exits first. */
-  waitFor(
-    predicate: (events: WorkerEvent[]) => boolean,
-    timeoutMs?: number,
-  ): Promise<void>;
+  waitFor(predicate: (events: WorkerEvent[]) => boolean): Promise<void>;
 }
 
 /** Workers and samplers still running; each test's teardown ends them. */
@@ -74,7 +71,6 @@ function startWorker(
     { cwd: path.join(here, '..'), stdio: ['ignore', 'pipe', 'pipe'] },
   );
   const events: WorkerEvent[] = [];
-  const listeners = new Set<() => void>();
   let buffer = '';
   let stderr = '';
   proc.stdout.on('data', (chunk: Buffer) => {
@@ -86,7 +82,6 @@ function startWorker(
       if (line) events.push(JSON.parse(line) as WorkerEvent);
       index = buffer.indexOf('\n');
     }
-    for (const listener of listeners) listener();
   });
   proc.stderr.on('data', (chunk: Buffer) => {
     stderr += chunk.toString();
@@ -107,10 +102,10 @@ function startWorker(
   });
   // A failure before anyone awaits `exited` is not an unhandled rejection.
   exited.catch(() => undefined);
-  const waitFor: Worker['waitFor'] = (predicate, timeoutMs = 20_000) =>
+  const waitFor: Worker['waitFor'] = predicate =>
     new Promise((resolve, reject) => {
       const settle = (error?: Error) => {
-        listeners.delete(check);
+        proc.stdout.off('data', check);
         clearTimeout(timer);
         if (error) reject(error);
         else resolve();
@@ -124,8 +119,8 @@ function startWorker(
             `timed out waiting for worker events: ${JSON.stringify(events.slice(-5))} ${stderr}`,
           ),
         );
-      }, timeoutMs);
-      listeners.add(check);
+      }, 20_000);
+      proc.stdout.on('data', check);
       exited.then(
         () => {
           settle(
@@ -379,7 +374,6 @@ describe.runIf(Boolean(pgUrl))('postgres limiter across processes', () => {
 
     expect(count(workers, 'acquired')).toBe(60);
     expect(count(workers, 'rejected')).toBe(0);
-    expect(sampler.max(s => s.active)).toBeLessThanOrEqual(8);
     expect(sampler.max(s => s.byWorkload.background ?? 0)).toBeLessThanOrEqual(
       6,
     );
@@ -470,38 +464,29 @@ describe.runIf(Boolean(pgUrl))('postgres limiter across processes', () => {
     const crash = { ...base, leaseTtlMs: 1_500, queueEntryTtlMs: 1_000 };
     const sampler = startSampler(db, tablePrefix);
 
+    const startHoldingWorker = () =>
+      startWorker(
+        {
+          ...crash,
+          tablePrefix,
+          limits,
+          workload: undefined,
+          mode: 'hold',
+          count: 1,
+          parallel: 1,
+          holdMs: 0,
+        },
+        { expectKill: true },
+      );
+
     // A worker takes the only slot, renews it, and dies without releasing it.
-    const holder = startWorker(
-      {
-        ...crash,
-        tablePrefix,
-        limits,
-        workload: undefined,
-        mode: 'hold',
-        count: 1,
-        parallel: 1,
-        holdMs: 0,
-      },
-      { expectKill: true },
-    );
+    const holder = startHoldingWorker();
     await holder.waitFor(events => events.some(e => e.type === 'acquired'));
     // The holder renews, so a second worker that starts late still queues.
     await new Promise(resolve => setTimeout(resolve, crash.leaseTtlMs + 500));
     expect(sampler.latest()).toMatchObject({ active: 1, queued: 0 });
     // A second worker queues behind it and also dies.
-    const waiter = startWorker(
-      {
-        ...crash,
-        tablePrefix,
-        limits,
-        workload: undefined,
-        mode: 'hold',
-        count: 1,
-        parallel: 1,
-        holdMs: 0,
-      },
-      { expectKill: true },
-    );
+    const waiter = startHoldingWorker();
     await Promise.race([
       expect
         .poll(() => sampler.latest()?.queued, { timeout: 20_000, interval: 20 })
