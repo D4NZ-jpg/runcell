@@ -769,14 +769,13 @@ describe('uiChatMessagesToRunInput priorTurns', () => {
         text('assistant', 'a'),
         text('assistant', 'b'),
         text('user', 'three'),
-        text('user', 'four'),
       ]).priorTurns,
     ).toEqual({
       turns: [
         { role: 'user', text: 'one\n\ntwo' },
         { role: 'assistant', text: 'a\n\nb' },
       ],
-      prompt: 'three\n\nfour',
+      prompt: 'three',
     });
   });
 
@@ -835,6 +834,19 @@ describe('uiChatMessagesToRunInput priorTurns', () => {
       [text('user', 'q'), text('tool' as 'user', 'out')],
     ],
     ['has no answer', [text('user', 'q'), text('assistant', '')]],
+    [
+      'ends with an unanswered message',
+      [text('user', 'q'), text('assistant', 'a'), text('user', 'r')],
+    ],
+    [
+      'ends with an answer that only used a tool',
+      [
+        text('user', 'q'),
+        text('assistant', 'a'),
+        text('user', 'r'),
+        { role: 'assistant', parts: [{ type: 'tool-weather' }] },
+      ],
+    ],
   ])('is absent when the history %s', (_name, history) => {
     expect(
       uiChatMessagesToRunInput([...history, text('user', 'go')]),

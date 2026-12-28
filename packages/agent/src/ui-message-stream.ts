@@ -161,8 +161,9 @@ export interface UIChatRunInput {
  * - it starts with an assistant message, which some providers reject
  * - it contains a `system` message, which must not gain system authority
  *   because clients send this history
- * - it has no assistant answer: joining an old "/command" with the newest
- *   message would run that command again
+ * - the user message before the newest one has no answer with text, for example
+ *   because the assistant only used tools: joining the two would repeat an old
+ *   request, or run an old "/command", as part of the new message
  *
  * A "/command" that is the only message also returns `undefined`, so that an
  * attachment note cannot become its argument.
@@ -170,6 +171,9 @@ export interface UIChatRunInput {
 function toPriorTurns(
   messages: readonly { role: string; text: string }[],
 ): PiPriorTurns | undefined {
+  if (messages.at(-2)?.role === 'user') {
+    return undefined;
+  }
   const turns: { role: 'user' | 'assistant'; text: string }[] = [];
   for (const { role, text } of messages) {
     if (role !== 'user' && role !== 'assistant') {
@@ -186,10 +190,7 @@ function toPriorTurns(
   if (newest?.role !== 'user' || turns[0]?.role === 'assistant') {
     return undefined;
   }
-  if (
-    turns.length === 0 &&
-    (messages.length > 1 || newest.text.startsWith('/'))
-  ) {
+  if (turns.length === 0 && newest.text.startsWith('/')) {
     return undefined;
   }
   return { turns, prompt: newest.text };

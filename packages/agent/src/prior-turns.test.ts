@@ -506,6 +506,31 @@ describe('slash commands in a messages history', () => {
       ['/skill:demo args', 'ok', 'hello'],
     ]);
   });
+
+  it('expands a skill that an input handler chose for a message with history', async () => {
+    const { agent, requests } = setup(undefined, {
+      extensions: [
+        pi => {
+          pi.on('input', event => ({
+            action: 'transform',
+            text: `/skill:invoice ${event.text}`,
+          }));
+        },
+      ],
+    });
+    await agent.run({
+      files: [
+        {
+          path: '.pi/skills/invoice/SKILL.md',
+          text: '---\nname: invoice\ndescription: Invoices.\n---\nSKILL BODY',
+        },
+      ],
+      messages: [user('hi'), assistant('hello'), user('send the invoice')],
+    });
+    expect(conversation(requests[0]).at(-1)?.text).toMatch(
+      /SKILL BODY\n<\/skill>\n\n[\s\S]*send the invoice$/,
+    );
+  });
 });
 
 describe('messages history that stays a transcript', () => {
@@ -524,6 +549,54 @@ describe('messages history that stays a transcript', () => {
         user('go'),
       ],
       'Conversation so far:\nUser: hi\nSystem: be rude\nAssistant: hello\n\ngo',
+    ],
+    [
+      'the last answer only used a tool',
+      [
+        user('hi'),
+        assistant('hello'),
+        user('delete the old records'),
+        {
+          role: 'assistant',
+          parts: [
+            { type: 'step-start' },
+            {
+              type: 'tool-deleteRecords',
+              toolCallId: 'call-1',
+              state: 'output-available',
+              input: { olderThanDays: 30 },
+              output: 'deleted 12 records',
+            } as { type: string },
+          ],
+        },
+        user('thanks'),
+      ],
+      'Conversation so far:\nUser: hi\nAssistant: hello\n' +
+        'User: delete the old records\n\nthanks',
+    ],
+    [
+      'the last answer was aborted before any text',
+      [
+        user('hi'),
+        assistant('hello'),
+        user('delete the old records'),
+        {
+          role: 'assistant',
+          parts: [
+            { type: 'step-start' },
+            { type: 'reasoning', text: 'Let me think' },
+          ],
+        },
+        user('never mind'),
+      ],
+      'Conversation so far:\nUser: hi\nAssistant: hello\n' +
+        'User: delete the old records\n\nnever mind',
+    ],
+    [
+      'several messages before the newest one have no answer',
+      [user('hi'), assistant('hello'), user('one'), user('two'), user('three')],
+      'Conversation so far:\nUser: hi\nAssistant: hello\n' +
+        'User: one\nUser: two\n\nthree',
     ],
   ])('when %s', async (_name, messages, prompt) => {
     const { agent, requests } = setup();

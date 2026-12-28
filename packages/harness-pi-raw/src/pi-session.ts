@@ -1415,10 +1415,13 @@ export async function createPiSession(
 
       try {
         // With history, a message that starts with "/" stays plain text, as it
-        // does inside a transcript.
+        // does inside a transcript. For other messages expansion stays on,
+        // because an `input` handler can turn them into a "/skill:name".
         await session.prompt(
           turnOpts.text,
-          priorTurns.length > 0 ? { expandPromptTemplates: false } : undefined,
+          priorTurns.length > 0 && turnOpts.text.startsWith('/')
+            ? { expandPromptTemplates: false }
+            : undefined,
         );
 
         // Pi can surface an abort or a provider error as a resolved prompt
