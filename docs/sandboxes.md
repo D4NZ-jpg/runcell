@@ -110,10 +110,32 @@ as two processes may on a real machine.
 Conversations stay separate in a shared sandbox: a run never continues with the
 turns of another thread or of another copy of its thread. Everything else in the
 sandbox is shared. An agent can read and change every file, process and
-environment variable there, including what a run for another user left behind,
-and runcell writes a thread's history to a file in the workspace for a moment at
-the start and end of each run. Use one sandbox per user or tenant when they must
-not see each other's data.
+environment variable there, including what a run for another user left behind.
+This includes thread histories:
+
+- runcell writes a thread's history to a file in `.pi-sessions` in the workspace
+  for a moment at the start and end of each run.
+- In `host` mode, commands run on the machine that runs runcell. The history of
+  every live run is in a file under `ai-sdk-harness/pi` in that machine's
+  temporary directory for the whole run, and a command of another run can read
+  it unless your isolation prevents that.
+
+Use one sandbox per user or tenant when they must not see each other's data, and
+in `host` mode also one container or VM.
+
+### Old history files in `.pi-sessions`
+
+runcell 1.18.0 and earlier left one history file per thread in the `.pi-sessions`
+directory of a sandbox handle, a `host` `rootDir` or a `custom` sandbox. Newer
+versions remove the files they write, but not the old ones. When every process
+that uses a workspace is upgraded and no run is active in it, delete that
+directory once, for example with `await sandbox.remove('.pi-sessions')`. Stored
+threads keep working: they carry their own history.
+
+A process that is killed during a run, or a sandbox that stops answering, can
+also leave a file there. On any sandbox type, a killed process also leaves its
+directory under `ai-sdk-harness/pi` in the temporary directory of its machine.
+Delete them when no run is active.
 
 If you want mutual exclusion, one opt-in primitive is provided:
 

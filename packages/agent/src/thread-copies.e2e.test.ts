@@ -12,8 +12,12 @@ import { gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAgent } from './create-agent.js';
 import { TurnError } from './errors.js';
-import { createVirtualSandbox, type Sandbox } from './sandbox-handle.js';
-import type { SandboxOption } from './sandbox.js';
+import {
+  createSandbox,
+  createVirtualSandbox,
+  type Sandbox,
+} from './sandbox-handle.js';
+import { createSandboxProvider, type SandboxOption } from './sandbox.js';
 import { localProvider, startChatServer } from './thread-copies.fixture.js';
 import { createThread, threadFromJSON, type Thread } from './thread.js';
 
@@ -38,6 +42,54 @@ async function virtualHandle(): Promise<Sandbox> {
   const sandbox = await createVirtualSandbox();
   cleanups.push(() => sandbox.destroy());
   return sandbox;
+}
+
+/** Awaited before each journal read and each `rm` command of a sandbox. */
+interface JournalDelays {
+  read?: (() => Promise<unknown>) | undefined;
+  remove?: (() => Promise<unknown>) | undefined;
+}
+
+/** A virtual sandbox behind a custom provider that can be slow. */
+async function slowHandle(delays: JournalDelays): Promise<Sandbox> {
+  const virtual = createSandboxProvider({ type: 'virtual' });
+  const slow = <T extends object>(session: T): T =>
+    new Proxy(session, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        if (typeof value !== 'function') return value;
+        const call = (...args: unknown[]) =>
+          Reflect.apply(value, target, args) as unknown;
+        if (key === 'restricted') return () => slow(call() as object);
+        if (key !== 'run' && key !== 'readBinaryFile') return call;
+        return async (input: { command?: string; path?: string }) => {
+          if (input.command?.startsWith('rm ')) await delays.remove?.();
+          if (input.path?.includes('.pi-sessions/')) await delays.read?.();
+          return call(input);
+        };
+      },
+    });
+  const sandbox = await createSandbox({
+    type: 'custom',
+    provider: {
+      specificationVersion: 'harness-sandbox-v1',
+      providerId: 'slow',
+      createSession: async options =>
+        slow(await virtual.createSession(options)),
+    },
+  });
+  cleanups.push(() => sandbox.destroy());
+  return sandbox;
+}
+
+const realSetTimeout = setTimeout;
+
+/** Wait in real time, so that fake timers stand still. */
+async function until(condition: () => boolean): Promise<void> {
+  for (let i = 0; i < 1_000 && !condition(); i += 1) {
+    await new Promise(resolve => realSetTimeout(resolve, 5));
+  }
+  expect(condition()).toBe(true);
 }
 
 async function hostRootDir(): Promise<string> {
@@ -327,6 +379,104 @@ describe('thread journals in a shared workspace', { timeout: 60_000 }, () => {
 
     expect(JSON.stringify(outputs)).toContain('searched');
     expect(JSON.stringify(outputs)).not.toContain('secret');
+  });
+});
+
+describe('a sandbox that does not finish removing a journal', () => {
+  const never = () => new Promise<never>(() => undefined);
+
+  it('keeps the turn of an aborted run', { timeout: 60_000 }, async () => {
+    const { server, agent } = await setup();
+    const delays: JournalDelays = {};
+    const sandbox = await slowHandle(delays);
+    const thread = createThread();
+    await agent.run({ prompt: 'root', thread, sandbox });
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const controller = new AbortController();
+    server.requests.length = 0;
+    server.holdUntil(2);
+    const stopped = agent
+      .run({ prompt: 'a1', thread, sandbox, signal: controller.signal })
+      .catch((error: unknown) => error);
+    await until(() => server.requests.length === 1);
+
+    let removing = false;
+    delays.read = () => vi.advanceTimersByTimeAsync(6_000);
+    delays.remove = () => {
+      removing = true;
+      return never();
+    };
+    controller.abort(new Error('caller stop'));
+    await until(() => removing);
+    // The run stops waiting for the removal after 5 seconds.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await stopped).toBeInstanceOf(TurnError);
+    server.release();
+
+    delays.read = undefined;
+    delays.remove = undefined;
+    server.requests.length = 0;
+    await agent.run({ prompt: 'a2', thread, sandbox });
+    expect(server.requests).toEqual([[...turn('root'), 'a1', 'a2']]);
+  });
+
+  it('does not hold back the turn, and ends the run after 5 seconds per removal', async () => {
+    const { server, agent } = await setup();
+    const delays: JournalDelays = {};
+    const sandbox = await slowHandle(delays);
+    const thread = createThread();
+    await agent.run({ prompt: 'root', thread, sandbox });
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let removals = 0;
+    delays.remove = () => {
+      removals += 1;
+      return never();
+    };
+    server.requests.length = 0;
+    const run = agent.run({ prompt: 'a1', thread, sandbox });
+    await until(() => server.requests.length === 1);
+    expect(removals).toBe(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await until(() => removals === 2);
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect((await run).text).toBe('re:a1');
+    expect(storedTurns(thread)).toEqual([...turn('root'), ...turn('a1')]);
+  }, 60_000);
+});
+
+describe('the session an extension sees', { timeout: 60_000 }, () => {
+  it('keeps its id between the turns of a thread, but not its file', async () => {
+    const server = await startChatServer();
+    cleanups.push(server.close);
+    const seen: { id: string; file: string | undefined }[] = [];
+    const agent = createAgent({
+      model: 'local/model',
+      pi: {
+        extensions: [
+          localProvider(server.port),
+          pi => {
+            pi.on('agent_start', (_event, { sessionManager }) => {
+              seen.push({
+                id: sessionManager.getSessionId(),
+                file: sessionManager.getSessionFile(),
+              });
+            });
+          },
+        ],
+      },
+    });
+    const sandbox = await virtualHandle();
+    const thread = createThread();
+    for (const prompt of ['one', 'two', 'three']) {
+      await agent.run({ prompt, thread, sandbox });
+    }
+
+    expect(seen).toHaveLength(3);
+    expect(new Set(seen.map(({ id }) => id)).size).toBe(1);
+    expect(new Set(seen.map(({ file }) => file)).size).toBe(3);
   });
 });
 

@@ -790,19 +790,16 @@ async function runAttemptInWorkDir({
   });
   // Later runs and the caller can see the files of a sandbox that outlives this
   // run, so the thread's journal is there only while it is handed over.
-  const removeJournal = async (resume: HarnessAgentResumeSessionState) => {
+  const removeJournal = async (
+    resume: Promise<HarnessAgentResumeSessionState>,
+  ) => {
     if (!outlivesRun || !sandboxContext) return;
     const { session: sandbox, workDir } = sandboxContext;
-    const file = journalPath(workDir, resume);
-    if (!file) return;
-    await bestEffort(() =>
-      withTimeout(
-        Promise.resolve(
-          sandbox.run({ command: `rm -f -- ${shellQuote(file)}` }),
-        ),
-        REMOVE_JOURNAL_TIMEOUT_MS,
-      ),
-    );
+    const removal = resume.then(async state => {
+      const file = journalPath(workDir, state);
+      if (file) await sandbox.run({ command: `rm -f -- ${shellQuote(file)}` });
+    });
+    await bestEffort(() => withTimeout(removal, REMOVE_JOURNAL_TIMEOUT_MS));
   };
   // The harness never stops or destroys a sandbox it was handed, so runcell
   // disposes the sandboxes it owns.
@@ -812,6 +809,7 @@ async function runAttemptInWorkDir({
     }
   };
   let session: Awaited<ReturnType<typeof harnessAgent.createSession>>;
+  let resumedJournalRemoval: Promise<void> | undefined;
   try {
     session = await harnessAgent.createSession({
       sessionId,
@@ -819,11 +817,13 @@ async function runAttemptInWorkDir({
       ...(resumeFrom ? { resumeFrom } : {}),
       ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
     });
-    // Pi has read the journal by now.
-    if (resumeFrom) await removeJournal(resumeFrom);
+    // Pi has read the journal by now. The turn does not wait for the removal.
+    if (resumeFrom) {
+      resumedJournalRemoval = removeJournal(Promise.resolve(resumeFrom));
+    }
   } catch (error) {
     await concurrency?.dispose();
-    if (resumeFrom) await removeJournal(resumeFrom);
+    if (resumeFrom) await removeJournal(Promise.resolve(resumeFrom));
     await disposeOwnedSandbox();
     throw error;
   }
@@ -1016,6 +1016,8 @@ async function runAttemptInWorkDir({
     throw failure;
   } finally {
     await concurrency?.dispose();
+    // The capture writes a resumed journal under the same name again.
+    await resumedJournalRemoval;
     // An interrupted turn is kept too, so the next run on the thread picks
     // the conversation up where the caller stopped it.
     if ((outcome.succeeded || interrupted) && threadInternals) {
@@ -1173,7 +1175,7 @@ function appendCredentialGuidance(message: string): string {
 }
 
 const INTERRUPTED_CAPTURE_TIMEOUT_MS = 10_000;
-/** Shorter than the capture timeout, so a slow removal does not lose a capture. */
+/** How long a run waits for each removal of its journal from the sandbox. */
 const REMOVE_JOURNAL_TIMEOUT_MS = 5_000;
 
 /**
@@ -1199,25 +1201,26 @@ async function captureContinuation({
   interrupted: boolean;
   /** The capture this run resumed from; only its new bytes are compressed. */
   previous: PiContinuation | undefined;
-  removeJournal: (resume: HarnessAgentResumeSessionState) => Promise<void>;
+  removeJournal: (
+    resume: Promise<HarnessAgentResumeSessionState>,
+  ) => Promise<void>;
 }): Promise<PiContinuation | undefined> {
   if (interrupted && session.hasUnfinishedTurn()) {
     return undefined;
   }
-  const capture = (async () => {
-    const resume = await session.detach();
-    try {
-      const journal = await readJournal(sandboxContext, resume, previous);
-      return journal
-        ? { engine: 'pi' as const, resume, ...journal }
-        : undefined;
-    } finally {
-      await removeJournal(resume);
-    }
-  })();
-  return interrupted
-    ? withTimeout(capture, INTERRUPTED_CAPTURE_TIMEOUT_MS)
-    : capture;
+  const detached = session.detach();
+  const capture = detached.then(async resume => {
+    const journal = await readJournal(sandboxContext, resume, previous);
+    return journal ? { engine: 'pi' as const, resume, ...journal } : undefined;
+  });
+  try {
+    return await (interrupted
+      ? withTimeout(capture, INTERRUPTED_CAPTURE_TIMEOUT_MS)
+      : capture);
+  } finally {
+    // Outside the capture timeout, so a slow removal does not lose a capture.
+    await removeJournal(detached);
+  }
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {

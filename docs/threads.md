@@ -113,7 +113,9 @@ whatever it did before the stop. The interrupted turn is not added to
 `messages`. If that state cannot be captured, for example because the sandbox
 stops answering (an aborted run waits at most 10 seconds for the capture),
 the thread keeps the continuation it had before the run. Any other failure
-leaves the thread unchanged.
+leaves the thread unchanged. In a sandbox that outlives the run, runcell also
+removes its [history file](./sandboxes.md#old-history-files-in-pi-sessions) at
+the start and end of the run, and waits at most 5 seconds for each removal.
 
 A thread deep-copies every turn it records, so a run's `data` must be
 structured-cloneable (plain values; no functions or proxies). A result that
