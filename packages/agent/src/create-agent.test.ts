@@ -515,27 +515,36 @@ describe('createAgent', () => {
     });
 
     /**
-     * Count the items that `shift` and `splice` can move while `run` runs.
-     * Unlike a time limit, the count is the same on every machine.
+     * Count the array items that `run` makes built-in methods move, taking the
+     * worst case of one move per item for every call. Unlike a time limit, the
+     * count is the same on every machine. The methods are those of
+     * `array-moves.fixture.ts` in the harness package.
      */
     async function countArrayMoves(run: () => Promise<void>): Promise<number> {
-      const { shift, splice } = Array.prototype;
+      const methods = [
+        'shift',
+        'unshift',
+        'splice',
+        'slice',
+        'reverse',
+        'copyWithin',
+      ] as const;
+      const prototype = Array.prototype as unknown as Record<
+        (typeof methods)[number],
+        (...args: unknown[]) => unknown
+      >;
+      const originals = methods.map(name => [name, prototype[name]] as const);
       let moves = 0;
-      Array.prototype.shift = function (this: unknown[]) {
-        moves += this.length;
-        return shift.call(this) as unknown;
-      };
-      Array.prototype.splice = function (this: unknown[], ...args: unknown[]) {
-        moves += this.length;
-        return splice.apply(
-          this,
-          args as Parameters<typeof splice>,
-        ) as unknown[];
-      };
+      for (const [name, original] of originals) {
+        prototype[name] = function (this: unknown[], ...args) {
+          moves += this.length;
+          return original.apply(this, args);
+        };
+      }
       try {
         await run();
       } finally {
-        Object.assign(Array.prototype, { shift, splice });
+        for (const [name, original] of originals) prototype[name] = original;
       }
       return moves;
     }
