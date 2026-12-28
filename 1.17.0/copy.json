@@ -1,0 +1,46 @@
+{
+  "responses": {
+    "title": "Account pools see Codex responses",
+    "subtitle": "Each dot is one Codex response.",
+    "count_word": "seen",
+    "key_good": "Seen by pool",
+    "key_bad": "Not seen",
+    "alt": "We made 10 runs with one Codex request each to a local test server. The account pool saw 0 of 10 responses in 1.16.1 and 10 of 10 in 1.17.0."
+  },
+  "image": {
+    "title": "The read tool sends images to the model",
+    "subtitle": "What the model gets when the read tool opens a 68 KB PNG screenshot.",
+    "caption_old": "64,216 characters of unreadable text",
+    "caption_new": "The screenshot",
+    "alt": "When the read tool opened a 68 KB PNG screenshot, 1.16.1 sent the model 64,216 characters of unreadable text. Version 1.17.0 sent the screenshot and a short note."
+  },
+  "tool": {
+    "title": "Tools get a signal when a run is cancelled",
+    "subtitle": "Each bar shows the time from cancelling a run until its 8-second tool stopped (median of 5 runs).",
+    "note_old": "The tool kept working until it finished.",
+    "alt": "We cancelled a run while its tool was doing 8 seconds of work. Across 5 runs, the median time from cancellation until the work stopped was 7.6 seconds in 1.16.1 and 1 ms in 1.17.0 when the tool passed on the signal."
+  },
+  "release": {
+    "intro": "`runcell` 1.17.0 lets account pools see Codex responses, sends images to the model through the `read` tool and tells custom tools when a run is cancelled. It adds no dependencies.",
+    "responses_heading": "Codex responses and account pools",
+    "responses": "An account pool lends logins to runs. Its `onResponse` hook can read response headers to see how much quota is used and when to retry. Pi, the engine inside `runcell`, didn’t report responses over a WebSocket. With the new default, the pool saw 10 of 10 OpenAI Codex responses in our test, up from 0 of 10.",
+    "image_heading": "Reading images",
+    "image": "The built-in `read` tool used to read images as text. It now sends the picture and a short note for PNG, JPEG, GIF and WebP files up to 5 MB. For larger files, it returns an error that names the limit. Models without image support get a text placeholder.",
+    "tool_heading": "Cancelling work in custom tools",
+    "tool": "Tools you write get a second argument, `{ toolCallId, abortSignal }`. The signal fires when the run is cancelled or runs out of time. In our test, passing the signal on stopped the work 1 ms after cancellation. A tool that ignores the signal still runs to the end. Tools with one argument keep working.",
+    "tool_example": "Here’s a tool that passes `abortSignal` to `fetch`.",
+    "other_heading": "Other changes",
+    "other": [
+      "`pi.httpIdleTimeoutMs` sets how long a provider request can go without receiving data before it fails.",
+      "Account pools get the attempt number, the parent run, whether the run streams or continues a thread, and whether a failed run had already answered. Existing pools work without changes.",
+      "A login can name its account. If it does, the new `onCredentialSelected` event, the run result and run errors tell you which account was used."
+    ],
+    "upgrade_heading": "Before you update",
+    "upgrade": [
+      "If your pool uses `onResponse`, as `@runcell/accounts` does, Codex runs switch from a WebSocket to server-sent events (SSE), a plain HTTP stream, unless you set `pi.transport`. A WebSocket can be a little faster. Set `pi.transport: 'auto'` to bring it back, but the pool won’t see Codex responses.",
+      "Images the model reads stay in the thread, so later turns send them to the model again."
+    ],
+    "changes_heading": "All changes",
+    "footnote": "We ran a script on a Mac with `runcell` 1.16.1 from npm, a local build of 1.17.0 and local test servers. We didn’t send any requests to a real model or to the OpenAI Codex service."
+  }
+}

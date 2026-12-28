@@ -1,12 +1,18 @@
-"""Draw the release charts from the measured data. Usage: CHROME=<headless chrome> python3 charts.py"""
+"""Draw the charts of one release from its measured data.
 
+Usage: CHROME=<headless chrome> python3 charts.py <version>
+"""
+
+import base64
 import json
 import os
 import statistics
 import subprocess
+import sys
 from pathlib import Path
 
-ROOT = Path(__file__).parent / '1.16.1'
+VERSION = sys.argv[1]
+ROOT = Path(__file__).parent / VERSION
 COPY = json.loads((ROOT / 'copy.json').read_text())
 CHROME = os.environ['CHROME']
 OLD, NEW = 'before', 'after'
@@ -61,12 +67,11 @@ class Chart:
         for i in range(total):
             self.dot(DOTS + 7 + i * PITCH, y, i < done)
 
-    def key(self):
-        """What the dots mean, at the right end of the subtitle line."""
-        self.dot(RIGHT - 212, 66, True)
-        self.text(RIGHT - 199, 71, self.copy['key_good'], BODY, self.t['mute'])
-        self.dot(RIGHT - 106, 66, False)
-        self.text(RIGHT - 93, 71, self.copy['key_bad'], BODY, self.t['mute'])
+    def key(self, good=212, bad=106):
+        """What the dots mean, at the right end of the subtitle line. `good` and `bad` are distances from the right."""
+        for word, distance in (('key_good', good), ('key_bad', bad)):
+            self.dot(RIGHT - distance, 66, word == 'key_good')
+            self.text(RIGHT - distance + 13, 71, self.copy[word], BODY, self.t['mute'])
 
     def legend(self, x, y, color, value, is_new):
         self.rect(x, y - 10, 11, 11, color)
@@ -115,22 +120,27 @@ def usage(t):
     return c
 
 
-def cancel(t):
-    c = Chart(t, 'cancel', 190)
-    seconds = {v: statistics.median(run['goneMs'] for run in load(v, 'abort')) / 1000 for v in (OLD, NEW)}
+def durations(t, name, rows):
+    """Two bars for the time until something stopped: `(version, seconds, label)` of the old and the new version."""
+    c = Chart(t, name, 190)
     full = RIGHT - LABEL - 62
-    for i, (version, name) in enumerate(((OLD, '1.16.0'), (NEW, '1.16.1'))):
-        y, is_new = 114 + i * 40, version == NEW
-        w = full * seconds[version] / seconds[OLD]
-        c.version(y, name, is_new)
+    longest = rows[0][1]
+    for i, (version, seconds, label) in enumerate(rows):
+        y, is_new = 114 + i * 40, i == 1
+        w = max(full * seconds / longest, 3)
+        c.version(y, version, is_new)
         if is_new:
-            c.rect(LABEL, y - 14, w, 28, t['ink'])
+            c.rect(LABEL, y - 14, w, 28, t['ink'], min(3, w / 2))
         else:
             c.out.append(f'<rect x="{LABEL + 1}" y="{y - 13}" width="{w - 2:.1f}" height="26" rx="3" fill="{t["bad"]}" fill-opacity=".12" stroke="{t["bad"]}" stroke-width="2"/>')
-        c.text(LABEL + w + 12, y + 5.5, f'{seconds[version]:.1f} s', VALUE, None if is_new else t['bad'], 650)
-        if not is_new:
             c.text(LABEL + 14, y + 5, c.copy['note_old'], SMALL, t['bad'], 500)
+        c.text(LABEL + w + 12, y + 5.5, label, VALUE, None if is_new else t['bad'], 650)
     return c
+
+
+def cancel(t):
+    old, new = (statistics.median(run['goneMs'] for run in load(v, 'abort')) / 1000 for v in (OLD, NEW))
+    return durations(t, 'cancel', (('1.16.0', old, f'{old:.1f} s'), ('1.16.1', new, f'{new:.1f} s')))
 
 
 def limit(t):
@@ -187,8 +197,67 @@ def startup(t):
     return c
 
 
+def measured(version):
+    return json.loads((ROOT / 'data' / f'{version}.json').read_text())
+
+
+def responses(t):
+    c = Chart(t, 'responses', 178)
+    for i, (version, name) in enumerate(((OLD, '1.16.1'), (NEW, '1.17.0'))):
+        found = measured(version)['poolResponses']
+        assert all(run['outcome'] == 'done' and sum(run['used'].values()) == 1 for run in found)
+        c.dots(114 + i * 28, name, version == NEW, len(found), sum(len(run['seen']) for run in found))
+    c.key(good=206, bad=73)
+    return c
+
+
+def tool(t):
+    old, new = (statistics.median(run['ms'] for run in measured(v)['cancelTool']) for v in (OLD, NEW))
+    return durations(t, 'tool', (('1.16.1', old / 1000, f'{old / 1000:.1f} s'), ('1.17.0', new / 1000, f'{new:.0f} ms')))
+
+
+def image(t):
+    """What the model gets for a screenshot: the start of the real text, and the picture."""
+    c = Chart(t, 'image', 378)
+    old, new = measured(OLD)['readImage'], measured(NEW)['readImage']
+    assert old['textCharacters'] == 64216 and old['images'] == 0 and new['images'] == 1
+    gap, top, height = 24, 126, 200
+    width = (RIGHT - PAD - gap) / 2
+    right = PAD + width + gap
+    c.text(PAD, 114, '1.16.1', BODY, t['mute'], 500)
+    c.text(right, 114, '1.17.0', BODY, weight=600)
+
+    text = ''.join(ch if ch.isprintable() else ' ' for ch in old['text'])
+    columns, rows = 34, 10
+    c.out.append(f'<rect x="{PAD + 1}" y="{top + 1}" width="{width - 2}" height="{height - 2}" rx="6" fill="{t["bad"]}" fill-opacity=".07" stroke="{t["bad"]}" stroke-width="2"/>')
+    for row in range(rows):
+        line = text[row * columns:(row + 1) * columns].replace('&', '&amp;').replace('<', '&lt;')
+        c.out.append(f'<text x="{PAD + 14}" y="{top + 25 + row * 18}" font-size="15" font-family="Menlo, monospace" fill="{t["bad"]}" textLength="{width - 28}" lengthAdjust="spacingAndGlyphs" xml:space="preserve">{line}</text>')
+
+    picture = base64.b64encode((ROOT / 'screenshot.png').read_bytes()).decode()
+    # The upper left part of the 2040 px wide screenshot, large enough to read. It ends below the second account.
+    seen = 1096
+    c.out.append(
+        f'<clipPath id="box"><rect x="{right}" y="{top}" width="{width}" height="{height}" rx="7"/></clipPath>'
+        f'<g clip-path="url(#box)"><rect x="{right}" y="{top}" width="{width}" height="{height}" fill="#ffffff"/>'
+        f'<svg x="{right}" y="{top}" width="{width}" height="{height}" viewBox="20 0 {seen} {seen * height / width:.0f}">'
+        f'<image width="2040" height="1156" href="data:image/png;base64,{picture}"/></svg>'
+        f'<linearGradient id="fade"><stop offset="0" stop-color="#ffffff" stop-opacity="0"/><stop offset="1" stop-color="#ffffff"/></linearGradient>'
+        f'<rect x="{right + width - 90}" y="{top}" width="90" height="{height}" fill="url(#fade)"/></g>'
+        f'<rect x="{right + 0.5}" y="{top + 0.5}" width="{width - 1}" height="{height - 1}" rx="6.5" fill="none" stroke="{t["mute"]}"/>'
+    )
+    c.text(PAD, top + height + 25, c.copy['caption_old'], BODY, t['bad'], 600)
+    c.text(right, top + height + 25, c.copy['caption_new'], BODY, weight=600)
+    return c
+
+
+CHARTS = {
+    '1.16.1': (runs, usage, cancel, limit, startup),
+    '1.17.0': (responses, image, tool),
+}
+
 if __name__ == '__main__':
-    for draw in (runs, usage, cancel, limit, startup):
+    for draw in CHARTS[VERSION]:
         for theme, colors in THEMES.items():
             chart = draw(colors)
             page = ROOT / f'.{draw.__name__}-{theme}.html'

@@ -1,0 +1,144 @@
+{
+ "poolResponses": [
+  {
+   "outcome": "done",
+   "used": {
+    "websocket": 0,
+    "http": 1
+   },
+   "seen": [
+    "42"
+   ]
+  },
+  {
+   "outcome": "done",
+   "used": {
+    "websocket": 0,
+    "http": 1
+   },
+   "seen": [
+    "42"
+   ]
+  },
+  {
+   "outcome": "done",
+   "used": {
+    "websocket": 0,
+    "http": 1
+   },
+   "seen": [
+    "42"
+   ]
+  },
+  {
+   "outcome": "done",
+   "used": {
+    "websocket": 0,
+    "http": 1
+   },
+   "seen": [
+    "42"
+   ]
+  },
+  {
+   "outcome": "done",
+   "used": {
+    "websocket": 0,
+    "http": 1
+   },
+   "seen": [
+    "42"
+   ]
+  },
+  {
+   "outcome": "done",
+   "used": {
+    "websocket": 0,
+    "http": 1
+   },
+   "seen": [
+    "42"
+   ]
+  },
+  {
+   "outcome": "done",
+   "used": {
+    "websocket": 0,
+    "http": 1
+   },
+   "seen": [
+    "42"
+   ]
+  },
+  {
+   "outcome": "done",
+   "used": {
+    "websocket": 0,
+    "http": 1
+   },
+   "seen": [
+    "42"
+   ]
+  },
+  {
+   "outcome": "done",
+   "used": {
+    "websocket": 0,
+    "http": 1
+   },
+   "seen": [
+    "42"
+   ]
+  },
+  {
+   "outcome": "done",
+   "used": {
+    "websocket": 0,
+    "http": 1
+   },
+   "seen": [
+    "42"
+   ]
+  }
+ ],
+ "readImage": {
+  "outcome": "done",
+  "fileBytes": 67791,
+  "textCharacters": 184,
+  "text": "Read image file [image/png] (67791 bytes)\n[Image: original 2040x1156, displayed at 2000x1133. Multiply coordinates by 1.02 to map to original image.]\nAttached image(s) from tool result:",
+  "images": 1,
+  "sameImage": false
+ },
+ "cancelTool": [
+  {
+   "hasSignal": true,
+   "how": "stopped",
+   "ms": 1,
+   "run": "rejected"
+  },
+  {
+   "hasSignal": true,
+   "how": "stopped",
+   "ms": 1,
+   "run": "rejected"
+  },
+  {
+   "hasSignal": true,
+   "how": "stopped",
+   "ms": 1,
+   "run": "rejected"
+  },
+  {
+   "hasSignal": true,
+   "how": "stopped",
+   "ms": 1,
+   "run": "rejected"
+  },
+  {
+   "hasSignal": true,
+   "how": "stopped",
+   "ms": 1,
+   "run": "rejected"
+  }
+ ]
+}
