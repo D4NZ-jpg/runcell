@@ -20,11 +20,13 @@ import {
   PI_SILENT_TURN_ABORT_REASON,
   PiExtensionError,
   type PiResourceLoaderOptions,
+  type PiSessionSettings,
   type CreatePiSessionInput,
 } from './pi-session';
+import { clearEmptyResourceLoader } from './pi-shared-resource-loader';
 import { toolContent } from './tool-content';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
-import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
 
 type FakePiTool = Pick<ToolDefinition, 'name' | 'execute' | 'description'>;
 
@@ -52,7 +54,8 @@ const piMock = vi.hoisted(() => {
     session: undefined as AgentSession | undefined,
     extensionErrors: [] as { path: string; error: string }[],
     extensions: [] as { tools: Map<string, unknown> }[],
-    resourceLoaderOptions: undefined as PiResourceLoaderOptions | undefined,
+    resourceLoaderOptions: [] as PiResourceLoaderOptions[],
+    resourceLoaderReloads: 0,
   };
 });
 
@@ -73,9 +76,11 @@ vi.mock('@earendil-works/pi-coding-agent', async () => {
       create: piMock.modelRuntimeCreate,
     },
     createAgentSession: piMock.createAgentSession,
+    createExtensionRuntime: () => ({ pendingProviderRegistrations: [] }),
+    loadProjectContextFiles: () => [],
     DefaultResourceLoader: class {
       constructor(options: PiResourceLoaderOptions) {
-        piMock.resourceLoaderOptions = options;
+        piMock.resourceLoaderOptions.push(options);
       }
       getExtensions() {
         return {
@@ -84,7 +89,12 @@ vi.mock('@earendil-works/pi-coding-agent', async () => {
           extensions: piMock.extensions,
         };
       }
-      async reload() {}
+      getAppendSystemPrompt() {
+        return ['loaded-append'];
+      }
+      async reload() {
+        piMock.resourceLoaderReloads += 1;
+      }
     },
     defineTool: vi.fn(tool => tool),
     SessionManager: {
@@ -122,7 +132,9 @@ describe('createPiSession', () => {
     piMock.session = undefined;
     piMock.extensionErrors = [];
     piMock.extensions = [];
-    piMock.resourceLoaderOptions = undefined;
+    piMock.resourceLoaderOptions = [];
+    piMock.resourceLoaderReloads = 0;
+    clearEmptyResourceLoader();
     piMock.createAgentSession.mockReset();
     piMock.modelRuntimeCreate.mockReset();
     piMock.modelRuntimeCreate.mockImplementation(() =>
@@ -146,7 +158,8 @@ describe('createPiSession', () => {
       sandboxSession: createSandboxSession(),
       sessionWorkDir,
       skills: [],
-      settings: {},
+      // A session that shares the empty loader filters no skills.
+      settings: { enablePromptTemplates: true },
       isResume: false,
     });
     try {
@@ -172,7 +185,7 @@ describe('createPiSession', () => {
         },
         disableModelInvocation: false,
       }));
-      const filtered = piMock.resourceLoaderOptions?.skillsOverride?.({
+      const filtered = piMock.resourceLoaderOptions.at(-1)?.skillsOverride?.({
         skills,
         diagnostics: [],
       });
@@ -507,6 +520,207 @@ describe('createPiSession', () => {
     expect(admit).toHaveBeenCalledOnce();
     expect(innerStream).not.toHaveBeenCalled();
     await session.doDestroy();
+  });
+
+  it('reuses one loaded resource loader across sessions, each with its own model runtime', async () => {
+    piMock.session = createPiAgentSession();
+    const settings = {
+      resourceLoaderOptions: {
+        appendSystemPromptOverride: (sections: string[]) => [
+          ...sections,
+          'run prompt',
+        ],
+      },
+    };
+    const first = await createPiSession({
+      sessionId: 'shared-1',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/pi-shared-1',
+      skills: [],
+      settings,
+      isResume: false,
+    });
+    const firstTurn = await first.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      emit: vi.fn(),
+    });
+    await firstTurn.done;
+    await first.doDestroy();
+    const second = await createPiSession({
+      sessionId: 'shared-2',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/pi-shared-2',
+      skills: [],
+      settings,
+      isResume: false,
+    });
+    const secondTurn = await second.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      emit: vi.fn(),
+    });
+    await secondTurn.done;
+
+    expect(piMock.modelRuntimeCreate).toHaveBeenCalledTimes(2);
+    // No model files in the adapter's own agent dir.
+    expect(piMock.modelRuntimeCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ allowModelNetwork: false, modelsPath: null }),
+    );
+    expect(piMock.resourceLoaderOptions).toHaveLength(1);
+    // One reload for the shared loader; per-turn reloads of a config-free
+    // workspace are no-ops.
+    expect(piMock.resourceLoaderReloads).toBe(1);
+    const loaders = piMock.createAgentSession.mock.calls.map(
+      ([options]) => options.resourceLoader as ResourceLoader,
+    );
+    expect(loaders[0]).not.toBe(loaders[1]);
+    // Each session applies its own append override on the shared sections
+    // and hands Pi its own extension runtime.
+    expect(loaders[1]?.getAppendSystemPrompt()).toEqual([
+      'loaded-append',
+      'run prompt',
+    ]);
+    expect(loaders[0]?.getExtensions().runtime).not.toBe(
+      loaders[1]?.getExtensions().runtime,
+    );
+    await second.doDestroy();
+  });
+
+  it('keeps a private loader for anything that can load Pi resources', async () => {
+    piMock.session = createPiAgentSession();
+    const variants: {
+      settings: PiSessionSettings;
+      sharesLoader: boolean;
+    }[] = [
+      { settings: {}, sharesLoader: true },
+      {
+        settings: { enableThemes: true },
+        sharesLoader: false,
+      },
+      {
+        settings: { enablePromptTemplates: true },
+        sharesLoader: false,
+      },
+      {
+        settings: { piCredentials: {} as never },
+        sharesLoader: true,
+      },
+      {
+        settings: { agentDir: path.join(tmpdir(), 'pi-session-test-agent') },
+        sharesLoader: false,
+      },
+      {
+        settings: { extensionFactories: [() => {}] },
+        sharesLoader: false,
+      },
+      {
+        settings: { enableExtensions: true },
+        sharesLoader: false,
+      },
+      {
+        settings: { settingsManager: SettingsManager.inMemory() },
+        sharesLoader: false,
+      },
+      {
+        settings: { allowGlobalSkills: true },
+        sharesLoader: false,
+      },
+      {
+        settings: { resourceLoaderOptions: { skillsOverride: base => base } },
+        sharesLoader: false,
+      },
+    ];
+    for (const [index, variant] of variants.entries()) {
+      const reloadsBefore = piMock.resourceLoaderReloads;
+      const session = await createPiSession({
+        sessionId: `private-${index}`,
+        sandboxSession: createSandboxSession(),
+        sessionWorkDir: `/sandbox/pi-private-${index}`,
+        skills: [],
+        settings: variant.settings,
+        isResume: false,
+      });
+      await session.doDestroy();
+      // The first (plain) session loads the shared loader; after that a
+      // sharing session reloads nothing of its own.
+      expect({
+        variant: index,
+        reloadedLoader: piMock.resourceLoaderReloads > reloadsBefore,
+      }).toEqual({
+        variant: index,
+        reloadedLoader: index === 0 || !variant.sharesLoader,
+      });
+    }
+    // Only a caller's own agent dir can hold model files.
+    expect(
+      piMock.modelRuntimeCreate.mock.calls
+        .map(([options]) => options.modelsPath)
+        .filter(modelsPath => modelsPath !== null),
+    ).toEqual([path.join(tmpdir(), 'pi-session-test-agent', 'models.json')]);
+  });
+
+  it('switches a session to a private loader once its workspace gains Pi config', async () => {
+    piMock.session = createPiAgentSession();
+    const sandbox = createSandboxSession();
+    const listing = { value: '' };
+    vi.mocked(sandbox.run).mockImplementation(async () => ({
+      stdout: listing.value,
+      stderr: '',
+      exitCode: 0,
+    }));
+    vi.mocked(sandbox.readBinaryFile).mockResolvedValue(
+      Buffer.from('# project\n'),
+    );
+    const session = await createPiSession({
+      sessionId: 'config-appears',
+      sandboxSession: sandbox,
+      sessionWorkDir: '/sandbox/pi-config-appears',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const turn = async () => {
+      const control = await session.doPromptTurn({
+        prompt: 'go',
+        tools: [],
+        emit: vi.fn(),
+      });
+      await control.done;
+    };
+    await turn();
+    const loader = piMock.createAgentSession.mock.calls[0]?.[0]
+      .resourceLoader as ResourceLoader;
+    expect(piMock.resourceLoaderReloads).toBe(1);
+    // A tool wrote AGENTS.md: once it is mirrored, the next reload builds this
+    // session's own loader.
+    listing.value = 'directories\0files\0AGENTS.md\0';
+    await turn();
+    await turn();
+    expect(piMock.resourceLoaderReloads).toBe(2);
+    expect(piMock.resourceLoaderOptions).toHaveLength(2);
+    expect(piMock.resourceLoaderOptions[1]).toMatchObject({
+      cwd: '/sandbox/pi-config-appears',
+    });
+    // Pi keeps the loader object it was built with; the swap is behind it.
+    expect(piMock.createAgentSession).toHaveBeenCalledOnce();
+    expect(piMock.createAgentSession.mock.calls[0]?.[0].resourceLoader).toBe(
+      loader,
+    );
+    await session.doDestroy();
+
+    // A fresh session whose workspace already has config never shares.
+    const reloadsBefore = piMock.resourceLoaderReloads;
+    const unshared = await createPiSession({
+      sessionId: 'config-present',
+      sandboxSession: sandbox,
+      sessionWorkDir: '/sandbox/pi-config-present',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    expect(piMock.resourceLoaderReloads).toBe(reloadsBefore + 1);
+    await unshared.doDestroy();
   });
 
   it('applies the transport and response observer to every runtime request, and the idle timeout and cache warming to the settings, under a gate', async () => {
