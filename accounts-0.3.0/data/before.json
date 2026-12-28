@@ -1,0 +1,23 @@
+{
+ "quotaEvents": [
+  {
+   "type": "account.quota_low",
+   "usedPercent": 90
+  },
+  {
+   "type": "account.exhausted",
+   "usedPercent": 100
+  }
+ ],
+ "chatWait": [
+  8009,
+  8296,
+  8298,
+  8293,
+  8295,
+  8293,
+  8297,
+  8295,
+  8293
+ ]
+}

@@ -294,10 +294,43 @@ def picks(t):
     return c
 
 
+def chat(t):
+    old, new = (statistics.median(measured(v)['chatWait']) for v in (OLD, NEW))
+    c = durations(t, 'chat', (('0.2.0', old / 1000, f'{old / 1000:.1f} s'), ('0.3.0', new / 1000, f'{new:.0f} ms')))
+    c.text(LABEL + 66, 159, c.copy['note_new'], SMALL, t['mute'])
+    return c
+
+
+def alerts(t):
+    """The events that arrive while a quota fills up, on a line from 0 to 100 %."""
+    c = Chart(t, 'alerts', 240)
+    left, right = LABEL, RIGHT - 16
+    for color, key, distance in ((t['mute'], 'key_old', 262), (t['ink'], 'key_new', 137)):
+        c.out.append(f'<circle cx="{RIGHT - distance}" cy="66" r="6.5" fill="{color}"/>')
+        c.text(RIGHT - distance + 13, 71, c.copy[key], BODY, t['mute'])
+
+    def x(percent):
+        return left + (right - left) * percent / 100
+
+    for i, (version, name) in enumerate(((OLD, '0.2.0'), (NEW, '0.3.0'))):
+        y, is_new = 112 + i * 60, i == 1
+        c.version(y, name, is_new)
+        c.line(x(0), y, x(100), y, t['line'], 4)
+        for event in measured(version)['quotaEvents']:
+            at, is_chosen = event['usedPercent'], 'threshold' in event
+            color = t['ink'] if is_chosen else t['mute']
+            c.out.append(f'<circle cx="{x(at):.1f}" cy="{y}" r="6.5" fill="{color}"/>')
+            c.text(x(at), y - 14 if is_chosen else y + 25, f'{at}%', BODY, color, 600 if is_chosen else 500, 'middle')
+    c.text(x(0), 216, '0%', SMALL, t['mute'])
+    c.text(x(50), 216, c.copy['axis'], SMALL, t['mute'], anchor='middle')
+    return c
+
+
 # Distances of the two words of the dot key from the right margin.
 KEY_AT = {'accounts-0.2.0': (326, 255)}
 
 CHARTS = {
+    'accounts-0.3.0': (chat, alerts),
     'accounts-0.2.0': (wait, picks),
     '1.16.1': (runs, usage, cancel, limit, startup),
     '1.17.0': (responses, image, tool),

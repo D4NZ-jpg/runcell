@@ -1,0 +1,38 @@
+{
+ "quotaEvents": [
+  {
+   "type": "account.quota_threshold",
+   "usedPercent": 50,
+   "threshold": 50
+  },
+  {
+   "type": "account.quota_threshold",
+   "usedPercent": 80,
+   "threshold": 80
+  },
+  {
+   "type": "account.quota_low",
+   "usedPercent": 90
+  },
+  {
+   "type": "account.quota_threshold",
+   "usedPercent": 95,
+   "threshold": 95
+  },
+  {
+   "type": "account.exhausted",
+   "usedPercent": 100
+  }
+ ],
+ "chatWait": [
+  1,
+  4,
+  3,
+  4,
+  3,
+  2,
+  3,
+  3,
+  5
+ ]
+}

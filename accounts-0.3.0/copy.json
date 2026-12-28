@@ -1,0 +1,44 @@
+{
+  "chat": {
+    "title": "Chat requests wait less behind background jobs",
+    "subtitle": "Each bar shows the median wait for a chat request to start, based on 9 requests.",
+    "note_old": "Background jobs were ahead in the same queue",
+    "note_new": "Background jobs were limited to a quarter of the rate",
+    "alt": "With a limit of 60 requests per minute and background jobs always waiting, the median wait for 9 chat requests was 8.3 seconds in 0.2.0. In 0.3.0, with rateMultiplier set to 0.25 for background jobs, the median wait was 3 milliseconds."
+  },
+  "alerts": {
+    "title": "You can choose when to get quota alerts",
+    "subtitle": "Each dot is an alert sent as the weekly quota fills up.",
+    "key_old": "Always sent",
+    "key_new": "Thresholds you set",
+    "axis": "Weekly quota used",
+    "alt": "As the weekly quota went from 0% to 100% used, 0.2.0 sent account.quota_low at 90% and account.exhausted at 100%. With thresholds set to 50%, 80% and 95%, 0.3.0 also sent account.quota_threshold at each of those percentages."
+  },
+  "panel": {
+    "alt": "The React panel shows six sample accounts with a menu button in each row. It shows requests for two accounts and a note explaining why the last check of one account failed."
+  },
+  "release": {
+    "intro": "`@runcell/accounts` 0.3.0 lets you set request limits for one account or a kind of run and choose when to get quota alerts. You can also manage accounts from the React panel, the API or the HTTP handler.",
+    "chat_heading": "How long chat waits behind background jobs",
+    "chat": "In our test, the account could start 60 requests per minute. In 0.2.0, chat waited behind background jobs in the same queue. In 0.3.0, `rateMultiplier: 0.25` limited background jobs to a quarter of that rate. The median wait for 9 chat requests went from 8.3 seconds to 3 milliseconds.",
+    "chat_example": "Here’s how to name two kinds of runs, called workloads, and limit one of them.",
+    "alerts_heading": "When you get quota alerts",
+    "alerts": "The pool still sends `account.quota_low` at 90% used and `account.exhausted` at 100%. With `quotaAlerts: { thresholds: [50, 80, 95] }`, it also sends `account.quota_threshold` at 50%, 80% and 95%. You choose the percentages. The pool sends each alert once per quota period, even if you run several processes.",
+    "panel_heading": "An account menu in the React panel",
+    "panel": "Each row has a menu to refresh, rename, pause, resume or remove an account. A paused account gets no new runs until the time you choose. To remove an account, type its name. If runs still use it, disable it first. The panel also shows requests for accounts with limits and why the last check failed.",
+    "limits_heading": "Request limits for one account",
+    "limits": "`accounts.setLimits(accountId, { maxConcurrent, requestsPerMinute }, { actor })` sets limits for one account. Waiting requests use the new limits within about a second, even for runs that already have the account. `limits.burstSeconds` sets how many seconds’ worth of requests may start at once after a quiet spell.",
+    "other_heading": "Other changes",
+    "other": [
+      "`accounts.stats()` gives you the number of active and queued requests, the limits and approximate counts of how many requests started recently and how many got an HTTP 429."
+    ],
+    "upgrade_heading": "Before you update",
+    "upgrade": [
+      "The pool adds new columns to the accounts table on first use. If you set `ensureSchema: false`, run the new output of `accountsSql()` before you deploy.",
+      "Processes still on 0.2.0 don’t know when you pause an account, and `remove` doesn’t see their runs.",
+      "If you copied the React panel components into your project, copy them again to get the menu."
+    ],
+    "changes_heading": "All changes",
+    "footnote": "We ran a script on a Mac with `@runcell/accounts` 0.2.0 from npm, a local build of 0.3.0, a local PostgreSQL 17 database and a stand-in for Codex. We didn’t use any real accounts."
+  }
+}
