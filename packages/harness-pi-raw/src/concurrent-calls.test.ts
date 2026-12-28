@@ -77,6 +77,30 @@ describe('forEachConcurrent', () => {
     expect(started.length).toBeLessThan(6);
   });
 
+  it('starts a call only after the last result is consumed with a limit of 1', async () => {
+    const log: string[] = [];
+    const run = forEachConcurrent(
+      numbers(5),
+      1,
+      async item => {
+        log.push(`call ${item}`);
+        await sleep(1);
+        if (item === 2) throw new Error('failed 2');
+      },
+      (_, item) => {
+        log.push(`consume ${item}`);
+      },
+    );
+    await expect(run).rejects.toThrow('failed 2');
+    expect(log).toEqual([
+      'call 0',
+      'consume 0',
+      'call 1',
+      'consume 1',
+      'call 2',
+    ]);
+  });
+
   it('resolves for an empty list', async () => {
     await forEachConcurrent([], 4, () => Promise.reject(new Error('called')));
   });

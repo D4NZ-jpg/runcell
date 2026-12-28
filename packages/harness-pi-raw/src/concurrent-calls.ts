@@ -70,6 +70,11 @@ export async function forEachConcurrent<Item, Result>(
   call: (item: Item) => Promise<Result>,
   consume: (result: Result, item: Item) => void | Promise<void> = () => {},
 ): Promise<void> {
+  if (limit === 1) {
+    // Local sandboxes: a plain loop costs less CPU than the bookkeeping.
+    for (const item of items) await consume(await call(item), item);
+    return;
+  }
   const calls = createConcurrentCalls({ limit, call, consume });
   for (const item of items) calls.add(item);
   await calls.settled();
