@@ -954,6 +954,28 @@ describe('check', () => {
       ]);
     });
 
+    it('in the same check when all of its accounts are disabled', async () => {
+      const seen: string[] = [];
+      const { accounts, actor, add } = setup({
+        onEvent: ({ type }) => {
+          seen.push(type);
+          const tries = seen.filter(name => name === 'pool.empty').length;
+          if (type === 'pool.empty' && tries <= 2) throw new Error('down');
+        },
+      });
+      const { id } = await add('a');
+      await expect(
+        accounts.disable(id, { actor, reason: 'maintenance' }),
+      ).rejects.toThrow('down');
+      seen.splice(0, seen.length, 'pool.empty');
+
+      // A failure names an enabled account, and this pool has none.
+      await expect(accounts.check()).resolves.toMatchObject({ failures: [] });
+      expect(seen).toEqual(['pool.empty', 'pool.empty', 'pool.empty']);
+      await accounts.check();
+      expect(seen).toHaveLength(3);
+    });
+
     it('again when its listener failed', async () => {
       const seen: string[] = [];
       let isDown = true;
