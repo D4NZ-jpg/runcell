@@ -271,7 +271,7 @@ describe('createPiRemoteOps.grepFiles', () => {
     const cmd = env.runCalls.at(-1)?.command ?? '';
     expect(cmd).toContain('grep');
     expect(cmd).toContain('-r');
-    expect(cmd).toContain('-i');
+    expect(cmd).toContain("'-i'");
     expect(cmd).toContain('-F');
     expect(cmd).toContain('-C');
     expect(cmd).toContain('-e');
@@ -396,7 +396,7 @@ describe('createPiRemoteOps.exec', () => {
     expect(env.runCalls).toEqual([]);
   });
 
-  it('runs through bash -lc and returns exit code', async () => {
+  it('forwards output and returns the exit code', async () => {
     const env = makeOps({ run: () => ({ stdout: 'hello\n', exitCode: 0 }) });
     const chunks: Buffer[] = [];
     const result = await env.ops.exec('echo hello', '.', {
