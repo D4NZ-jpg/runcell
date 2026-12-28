@@ -1,8 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  loadPdfPageRenderer,
-  resetPdfPageRendererForTests,
-} from './pdf-pages.js';
 
 const { getDocument, platform } = vi.hoisted(() => ({
   getDocument: vi.fn(),
@@ -30,7 +26,8 @@ vi.mock('node:path', async importOriginal => {
 });
 
 beforeEach(() => {
-  resetPdfPageRendererForTests();
+  // pdfjs and the last document are kept in the module.
+  vi.resetModules();
   getDocument.mockReset();
   getDocument.mockReturnValue({
     promise: Promise.resolve({ numPages: 0 }),
@@ -38,7 +35,7 @@ beforeEach(() => {
   });
 });
 
-describe('loadPdfPageRenderer assets', () => {
+describe('renderPdfPages assets', () => {
   it.each([
     {
       windows: false,
@@ -61,11 +58,11 @@ describe('loadPdfPageRenderer assets', () => {
     async ({ windows, packagePath, root }) => {
       platform.windows = windows;
       platform.packagePath = packagePath;
-      const renderer = await loadPdfPageRenderer();
-      if (renderer === undefined) {
-        throw new Error('the PDF renderer did not load');
-      }
-      await renderer.render(new Uint8Array(), undefined);
+      const { renderPdfPages } = await import('./pdf-render.js');
+      await renderPdfPages(
+        { bytes: new Uint8Array(), pages: undefined, defaultPageCount: 4 },
+        () => false,
+      );
       expect(getDocument).toHaveBeenCalledWith({
         data: new Uint8Array(),
         isEvalSupported: false,
