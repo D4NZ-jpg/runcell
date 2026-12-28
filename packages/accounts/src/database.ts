@@ -182,12 +182,14 @@ function upgrades(
 
 /** The table definitions, for a migration when `ensureSchema` is `false`. */
 export function accountsSql(options: TableOptions = {}): string {
+  // An empty prefix means the default too, as in `createAccounts`.
+  const prefix = options.concurrencyTablePrefix;
   return [
     ...statements(options),
     ...upgrades(options.table ?? 'runcell_accounts').map(
       ({ statement }) => statement,
     ),
-    ...postgresConcurrencySchemaSql(options.concurrencyTablePrefix),
+    ...postgresConcurrencySchemaSql(prefix === '' ? undefined : prefix),
   ]
     .map(statement => `${statement};\n`)
     .join('\n');

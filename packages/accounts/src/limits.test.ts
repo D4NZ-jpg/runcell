@@ -11,7 +11,7 @@ import {
   createAccounts,
   type Accounts,
 } from './accounts.js';
-import { openDatabase } from './database.js';
+import { accountsSql, openDatabase } from './database.js';
 import { createAccountLimiter } from './limits.js';
 import {
   accountsSql010,
@@ -390,6 +390,12 @@ describe('limits', () => {
       [run.lease.key],
     );
     expect(rows).toEqual([{ state: 'granted' }]);
+  });
+
+  it('writes the default limiter tables into the migration for an empty prefix', () => {
+    const migration = accountsSql({ concurrencyTablePrefix: '' });
+    expect(migration).toBe(accountsSql());
+    expect(migration).toContain('"runcell_concurrency_limiters"');
   });
 
   it('counts the demand on each account as its limiter does', async () => {
