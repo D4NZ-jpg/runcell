@@ -144,13 +144,11 @@ describe('createPiSession', () => {
   it('keeps workspace skills under two-dot names', async () => {
     piMock.session = createPiAgentSession();
     const sessionWorkDir = '/sandbox/two-dot-resources';
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'two-dot-resources',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir,
       // A session that shares the empty loader filters no skills.
       settings: { extensionFactories: [() => {}] },
-      isResume: false,
     });
     try {
       const control = await session.doPromptTurn({
@@ -189,12 +187,9 @@ describe('createPiSession', () => {
 
   it('describes grep globs as basename patterns', async () => {
     piMock.session = createPiAgentSession();
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'grep-description',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/grep-description',
-      settings: {},
-      isResume: false,
     });
     try {
       const control = await session.doPromptTurn({
@@ -219,21 +214,18 @@ describe('createPiSession', () => {
     }
   });
   async function openPiSession(
-    input: CreatePiSessionInput,
+    overrides: Partial<CreatePiSessionInput>,
   ): Promise<HarnessV1Session> {
-    const session = await createPiSession(input);
+    const session = await createTestPiSession(overrides);
     openSessions.push(session);
     return session;
   }
 
   it('uses the explicit provider identity only for fresh journals', async () => {
     piMock.session = createPiAgentSession();
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'sandbox-isolation-id',
-      sandboxSession: createSandboxSession(),
-      sessionWorkDir: '/sandbox/work',
       settings: { providerSessionId: 'cache-identity' },
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -408,12 +400,9 @@ describe('createPiSession', () => {
       agent: { streamFunction },
     });
     const onEngineEvent = vi.fn();
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'observed-journal-id',
-      sandboxSession: createSandboxSession(),
-      sessionWorkDir: '/sandbox/work',
       settings: { onProviderRequest: vi.fn(), onEngineEvent },
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'next',
@@ -440,13 +429,7 @@ describe('createPiSession', () => {
   });
 
   it('disables model network access for adapter-created runtimes', async () => {
-    const session = await createPiSession({
-      sessionId: 'session-1',
-      sandboxSession: createSandboxSession(),
-      sessionWorkDir: '/sandbox/work',
-      settings: {},
-      isResume: false,
-    });
+    const session = await createTestPiSession();
 
     expect(piMock.modelRuntimeCreate).toHaveBeenCalledWith(
       expect.objectContaining({ allowModelNetwork: false }),
@@ -477,12 +460,9 @@ describe('createPiSession', () => {
       return { session: piMock.session };
     });
     const admit = vi.fn(() => Promise.reject(new Error('denied')));
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-gated',
-      sandboxSession: createSandboxSession(),
-      sessionWorkDir: '/sandbox/work',
       settings: { providerRequestGate: { admit } },
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -514,12 +494,10 @@ describe('createPiSession', () => {
         'run prompt',
       ],
     };
-    const first = await createPiSession({
+    const first = await createTestPiSession({
       sessionId: 'shared-1',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/pi-shared-1',
       settings,
-      isResume: false,
     });
     const firstTurn = await first.doPromptTurn({
       prompt: 'go',
@@ -528,12 +506,10 @@ describe('createPiSession', () => {
     });
     await firstTurn.done;
     await first.doDestroy();
-    const second = await createPiSession({
+    const second = await createTestPiSession({
       sessionId: 'shared-2',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/pi-shared-2',
       settings,
-      isResume: false,
     });
     const secondTurn = await second.doPromptTurn({
       prompt: 'go',
@@ -589,12 +565,10 @@ describe('createPiSession', () => {
     ];
     for (const [index, variant] of variants.entries()) {
       const reloadsBefore = piMock.resourceLoaderReloads;
-      const session = await createPiSession({
+      const session = await createTestPiSession({
         sessionId: `private-${index}`,
-        sandboxSession: createSandboxSession(),
         sessionWorkDir: `/sandbox/pi-private-${index}`,
         settings: variant.settings,
-        isResume: false,
       });
       await session.doDestroy();
       // The first (plain) session loads the shared loader; after that a
@@ -627,12 +601,10 @@ describe('createPiSession', () => {
     vi.mocked(sandbox.readBinaryFile).mockResolvedValue(
       Buffer.from('# project\n'),
     );
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'config-appears',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/pi-config-appears',
-      settings: {},
-      isResume: false,
     });
     const turn = async () => {
       const control = await session.doPromptTurn({
@@ -665,12 +637,10 @@ describe('createPiSession', () => {
 
     // A fresh session whose workspace already has config never shares.
     const reloadsBefore = piMock.resourceLoaderReloads;
-    const unshared = await createPiSession({
+    const unshared = await createTestPiSession({
       sessionId: 'config-present',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/pi-config-present',
-      settings: {},
-      isResume: false,
     });
     expect(piMock.resourceLoaderReloads).toBe(reloadsBefore + 1);
     await unshared.doDestroy();
@@ -706,17 +676,14 @@ describe('createPiSession', () => {
       return { session: piMock.session };
     });
     const onProviderResponse = vi.fn();
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-transport',
-      sandboxSession: createSandboxSession(),
-      sessionWorkDir: '/sandbox/work',
       settings: {
         providerRequestGate: { admit: vi.fn(() => Promise.resolve(undefined)) },
         transport: 'sse',
         httpIdleTimeoutMs: 120_000,
         onProviderResponse,
       },
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -761,13 +728,7 @@ describe('createPiSession', () => {
       getSessionStats: () =>
         statsQueue.length > 1 ? statsQueue.shift() : statsQueue[0],
     });
-    const session = await createPiSession({
-      sessionId: 'session-usage',
-      sandboxSession: createSandboxSession(),
-      sessionWorkDir: '/sandbox/work',
-      settings: {},
-      isResume: false,
-    });
+    const session = await createTestPiSession({ sessionId: 'session-usage' });
     const emit = vi.fn();
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -829,19 +790,13 @@ describe('createPiSession', () => {
       .mockResolvedValueOnce({ session: piSessionA })
       .mockResolvedValueOnce({ session: piSessionB });
 
-    const sessionA = await createPiSession({
+    const sessionA = await createTestPiSession({
       sessionId: 'shared-session-id',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-a',
-      settings: {},
-      isResume: false,
     });
-    const sessionB = await createPiSession({
+    const sessionB = await createTestPiSession({
       sessionId: 'shared-session-id',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-b',
-      settings: {},
-      isResume: false,
     });
 
     const emitA = vi.fn();
@@ -912,12 +867,8 @@ describe('createPiSession', () => {
       getSessionStats: () =>
         statsQueue.length > 1 ? statsQueue.shift() : statsQueue[0],
     });
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-silent-usage',
-      sandboxSession: createSandboxSession(),
-      sessionWorkDir: '/sandbox/work',
-      settings: {},
-      isResume: false,
     });
     const controller = new AbortController();
     const emit = vi.fn();
@@ -971,13 +922,7 @@ describe('createPiSession', () => {
       abort,
       prompt: vi.fn(() => prompt.promise),
     });
-    const session = await createPiSession({
-      sessionId: 'session-1',
-      sandboxSession: createSandboxSession(),
-      sessionWorkDir: '/sandbox/work',
-      settings: {},
-      isResume: false,
-    });
+    const session = await createTestPiSession();
     const controller = new AbortController();
     const emit = vi.fn();
     const control = await session.doPromptTurn({
@@ -1279,10 +1224,7 @@ describe('createPiSession', () => {
 
     const session = await openPiSession({
       sessionId: 'session-tool-content',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-tool-content',
-      settings: {},
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -1350,10 +1292,7 @@ describe('createPiSession', () => {
 
     const session = await openPiSession({
       sessionId: 'session-early-result',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-early-result',
-      settings: {},
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -1397,10 +1336,7 @@ describe('createPiSession', () => {
 
     const session = await openPiSession({
       sessionId: 'session-unknown-result',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-unknown-result',
-      settings: {},
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -1471,12 +1407,9 @@ describe('createPiSession', () => {
       }),
     });
 
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-unused-early-result',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-unused-early-result',
-      settings: {},
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -1556,12 +1489,9 @@ describe('createPiSession', () => {
       }),
     });
 
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-duplicate-ids',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-duplicate-ids',
-      settings: {},
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -1602,12 +1532,9 @@ describe('createPiSession', () => {
     });
     piMock.session = createPiAgentSession({ abort, prompt });
 
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-abort-tool',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-abort-tool',
-      settings: {},
-      isResume: false,
     });
     const turnAbort = new AbortController();
     const control = await session.doPromptTurn({
@@ -1656,10 +1583,7 @@ describe('createPiSession', () => {
 
     const session = await openPiSession({
       sessionId: 'session-silent-abort-tool',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-silent-abort-tool',
-      settings: {},
-      isResume: false,
     });
     const turnAbort = new AbortController();
     const control = await session.doPromptTurn({
@@ -1691,12 +1615,10 @@ describe('createPiSession', () => {
     const controller = new AbortController();
     piMock.session = createPiAgentSession();
     const sandbox = createSandboxSession();
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-abort-setup',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/work-abort-setup',
-      settings: {},
-      isResume: false,
     });
     // The caller cancels while the first turn builds its Pi session.
     const reason = new Error('caller cancelled');
@@ -1764,12 +1686,9 @@ describe('createPiSession', () => {
 
   it('starts no prompt when the turn begins already cancelled', async () => {
     piMock.session = createPiAgentSession();
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-abort-before-setup',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-abort-before-setup',
-      settings: {},
-      isResume: false,
     });
     const callCount = piMock.createAgentSession.mock.calls.length;
     const reason = new Error('caller cancelled');
@@ -1820,12 +1739,9 @@ describe('createPiSession', () => {
     });
     const abort = vi.fn(async () => {});
     piMock.session = createPiAgentSession({ abort, prompt });
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-attach-aborted',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-attach-aborted',
-      settings: {},
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -1880,10 +1796,7 @@ describe('createPiSession', () => {
 
     const session = await openPiSession({
       sessionId: 'session-extension-result',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-extension-result',
-      settings: {},
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -1931,10 +1844,7 @@ describe('createPiSession', () => {
 
     const session = await openPiSession({
       sessionId: 'session-tool-error',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-tool-error',
-      settings: {},
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -1977,10 +1887,7 @@ describe('createPiSession', () => {
 
     const session = await openPiSession({
       sessionId: 'session-look-alike',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-look-alike',
-      settings: {},
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -2102,12 +2009,10 @@ describe('createPiSession', () => {
       }),
     });
     const sandbox = createSandboxSession();
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-aborted-first-turn',
       sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/aborted-first-turn',
-      settings: {},
-      isResume: false,
     });
     const emit = vi.fn();
     const abortController = new AbortController();
@@ -2180,8 +2085,6 @@ describe('createPiSession', () => {
       sessionId: 'session-read-image',
       sandboxSession,
       sessionWorkDir: '/sandbox/work-read-image',
-      settings: {},
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -2515,12 +2418,9 @@ describe('createPiSession', () => {
       .mockRejectedValueOnce(new Error('resource loader boom'));
 
     await expect(
-      createPiSession({
+      createTestPiSession({
         sessionId: 'session-init-fail',
-        sandboxSession: createSandboxSession(),
         sessionWorkDir,
-        settings: {},
-        isResume: false,
       }),
     ).rejects.toThrow('resource loader boom');
 
@@ -2546,12 +2446,9 @@ describe('createPiSession', () => {
       },
     });
     const start = (sessionId: string) =>
-      createPiSession({
+      createTestPiSession({
         sessionId,
-        sandboxSession: createSandboxSession(),
         sessionWorkDir: '/sandbox/dispose-fail',
-        settings: {},
-        isResume: false,
       });
 
     const first = await start('dispose-fail-1');
@@ -2573,12 +2470,9 @@ describe('createPiSession', () => {
       { path: '<inline:1>', error: 'keychain unavailable' },
     ];
 
-    const creation = createPiSession({
+    const creation = createTestPiSession({
       sessionId: 'session-ext-fail',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/ext-fail',
-      settings: {},
-      isResume: false,
     });
     await expect(creation).rejects.toThrow(PiExtensionError);
     await expect(creation).rejects.toThrow(
@@ -2594,12 +2488,10 @@ describe('createPiSession', () => {
     ];
 
     await expect(
-      createPiSession({
+      createTestPiSession({
         sessionId: 'session-bad-model',
-        sandboxSession: createSandboxSession(),
         sessionWorkDir: '/sandbox/bad-model',
         settings: { model: 'openai/gpt-5.6-lunna' },
-        isResume: false,
       }),
     ).rejects.toThrow(
       /Unknown model "openai\/gpt-5\.6-lunna".*Did you mean.*openai\/gpt-5\.6-luna/,
@@ -2612,12 +2504,10 @@ describe('createPiSession', () => {
     ];
 
     await expect(
-      createPiSession({
+      createTestPiSession({
         sessionId: 'session-bad-model-2',
-        sandboxSession: createSandboxSession(),
         sessionWorkDir: '/sandbox/bad-model-2',
         settings: { model: 'totally/unrelated' },
-        isResume: false,
       }),
     ).rejects.toThrow(/Unknown model "totally\/unrelated"[^?]*$/);
   });
@@ -2626,12 +2516,9 @@ describe('createPiSession', () => {
     piMock.extensions = [{ tools: new Map([['weather', {}]]) }];
     piMock.session = createPiAgentSession();
 
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-collision',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/collision',
-      settings: {},
-      isResume: false,
     });
 
     await expect(
@@ -2649,12 +2536,9 @@ describe('createPiSession', () => {
     piMock.extensions = [{ tools: new Map([['fileChange', {}]]) }];
     piMock.session = createPiAgentSession();
 
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-file-change-collision',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/file-change-collision',
-      settings: {},
-      isResume: false,
     });
 
     await expect(
@@ -2673,12 +2557,9 @@ describe('createPiSession', () => {
         return () => {};
       }),
     });
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-compaction-between-turns',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/work-compaction-between-turns',
-      settings: {},
-      isResume: false,
     });
     const first = await session.doPromptTurn({
       prompt: 'go',
@@ -2744,12 +2625,9 @@ describe('createPiSession', () => {
       },
     });
 
-    const session = await createPiSession({
+    const session = await createTestPiSession({
       sessionId: 'session-shutdown',
-      sandboxSession: createSandboxSession(),
       sessionWorkDir: '/sandbox/shutdown',
-      settings: {},
-      isResume: false,
     });
     const control = await session.doPromptTurn({
       prompt: 'go',
@@ -2782,12 +2660,9 @@ describe('createPiSession', () => {
         prompt: vi.fn(() => new Promise(() => {})),
       });
 
-      const session = await createPiSession({
+      const session = await createTestPiSession({
         sessionId: `${park}-${i}`,
-        sandboxSession: createSandboxSession(),
         sessionWorkDir: `/sandbox/${park}-${i}`,
-        settings: {},
-        isResume: false,
       });
       sessions.push(session);
       await session.doPromptTurn({ prompt: 'go', tools: [], emit: vi.fn() });
@@ -2856,12 +2731,10 @@ async function executeBuiltinTool(input: {
   params: Record<string, unknown>;
 }): Promise<string> {
   piMock.session = createPiAgentSession();
-  const session = await createPiSession({
+  const session = await createTestPiSession({
     sessionId: `session-builtin-${input.name}`,
     sandboxSession: input.sandbox,
     sessionWorkDir: '/sandbox/work-builtin',
-    settings: {},
-    isResume: false,
   });
   const control = await session.doPromptTurn({
     prompt: 'go',
@@ -2905,12 +2778,9 @@ async function executeUserTool(output: unknown): Promise<string> {
     resolvedToolResult = await toolResultPromise;
   });
   piMock.session = createPiAgentSession({ prompt });
-  const session = await createPiSession({
+  const session = await createTestPiSession({
     sessionId: 'session-user-tool-cap',
-    sandboxSession: createSandboxSession(),
     sessionWorkDir: '/sandbox/work-user-tool-cap',
-    settings: {},
-    isResume: false,
   });
   const control = await session.doPromptTurn({
     prompt: 'go',
@@ -2954,6 +2824,17 @@ describe('loadPiCodingAgent', () => {
     expect(imports).toBe(2);
   });
 });
+
+function createTestPiSession(overrides: Partial<CreatePiSessionInput> = {}) {
+  return createPiSession({
+    sessionId: 'session-1',
+    sandboxSession: overrides.sandboxSession ?? createSandboxSession(),
+    sessionWorkDir: '/sandbox/work',
+    settings: {},
+    isResume: false,
+    ...overrides,
+  });
+}
 
 function createPiAgentSession(
   overrides: Record<string, unknown> = {},
@@ -3000,13 +2881,7 @@ async function runTurnWithPiEvents(
       }
     }),
   });
-  const session = await createPiSession({
-    sessionId: 'session-pi-events',
-    sandboxSession: createSandboxSession(),
-    sessionWorkDir: '/sandbox/work',
-    settings: {},
-    isResume: false,
-  });
+  const session = await createTestPiSession({ sessionId: 'session-pi-events' });
   const emit = vi.fn();
   const control = await session.doPromptTurn({ prompt: 'go', tools: [], emit });
   await control.done;
