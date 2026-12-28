@@ -562,8 +562,16 @@ describe('uiChatMessagesToRunInput priorTurns', () => {
         text('user', 'one'),
         { role: 'assistant', parts: [] },
         text('user', 'two'),
+        text('assistant', 'a'),
+        text('user', 'three'),
       ]).priorTurns,
-    ).toEqual({ turns: [], prompt: 'one\n\ntwo' });
+    ).toEqual({
+      turns: [
+        { role: 'user', text: 'one\n\ntwo' },
+        { role: 'assistant', text: 'a' },
+      ],
+      prompt: 'three',
+    });
   });
 
   it.each<[string, UIChatMessage[]]>([
@@ -576,6 +584,7 @@ describe('uiChatMessagesToRunInput priorTurns', () => {
       'contains an unknown role',
       [text('user', 'q'), text('tool' as 'user', 'out')],
     ],
+    ['has no answer', [text('user', 'q'), text('assistant', '')]],
   ])('is absent when the history %s', (_name, history) => {
     expect(
       uiChatMessagesToRunInput([...history, text('user', 'go')]),

@@ -2,7 +2,10 @@
  * `messages` histories through the real Pi agent loop. A Pi extension registers
  * a scripted in-process provider, so these tests see the request Pi builds.
  */
-import { describe, expect, it } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { z } from 'zod';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
@@ -31,6 +34,7 @@ function contentText(content: unknown): string {
 function fakeProvider(
   requests: Turn[][],
   script: (turns: Turn[], index: number) => Reply,
+  contextWindow: number,
 ): ExtensionFactory {
   return pi => {
     pi.registerProvider('fake', {
@@ -44,7 +48,7 @@ function fakeProvider(
           reasoning: false,
           input: ['text'],
           cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: CONTEXT_WINDOW,
+          contextWindow,
           maxTokens: 1_000,
         },
       ],
@@ -115,6 +119,9 @@ function setup(
   options: {
     extensions?: ExtensionFactory[];
     tools?: Parameters<typeof createAgent>[0]['tools'];
+    sandbox?: Parameters<typeof createAgent>[0]['sandbox'];
+    systemPrompt?: string;
+    contextWindow?: number;
   } = {},
 ) {
   const requests: Turn[][] = [];
@@ -122,9 +129,11 @@ function setup(
     model: 'fake/model',
     credentials: { type: 'apiKeys', keys: { fake: 'fake-key' } },
     ...(options.tools ? { tools: options.tools } : {}),
+    ...(options.sandbox ? { sandbox: options.sandbox } : {}),
+    ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
     pi: {
       extensions: [
-        fakeProvider(requests, script),
+        fakeProvider(requests, script, options.contextWindow ?? CONTEXT_WINDOW),
         ...(options.extensions ?? []),
       ],
     },
@@ -319,11 +328,11 @@ describe('messages history sent as real turns', () => {
         },
       },
     );
-    // About 45,000 tokens of history: under half of the window.
+    // About 40,000 tokens of history: short enough to be sent as real turns.
     const result = await agent.run({
       messages: [
-        user(`OLDEST ${'a'.repeat(90_000)}`),
-        assistant('b'.repeat(90_000)),
+        user(`OLDEST ${'a'.repeat(80_000)}`),
+        assistant('b'.repeat(80_000)),
         user('fetch the pages'),
       ],
     });
@@ -332,6 +341,125 @@ describe('messages history sent as real turns', () => {
     const last = requests.at(-1) ?? [];
     expect(last.some(turn => turn.text.includes('SUMMARY'))).toBe(true);
     expect(last.some(turn => turn.text.includes('OLDEST'))).toBe(false);
+  });
+});
+
+describe('slash commands in a messages history', () => {
+  function setupWipe() {
+    const wiped: string[] = [];
+    const { agent, requests } = setup(undefined, {
+      extensions: [
+        pi => {
+          pi.registerCommand('wipe', {
+            description: 'wipe',
+            handler: args => {
+              wiped.push(args);
+              return Promise.resolve();
+            },
+          });
+        },
+      ],
+    });
+    return { agent, requests, wiped };
+  }
+
+  it.each<[string, UIChatMessage[], string]>([
+    [
+      'has an empty answer',
+      [user('/wipe all'), assistant(''), user('hello')],
+      'Conversation so far:\nUser: /wipe all\n\nhello',
+    ],
+    [
+      'has no answer',
+      [user('/wipe all'), user('one'), user('hello')],
+      'Conversation so far:\nUser: /wipe all\nUser: one\n\nhello',
+    ],
+    [
+      'is followed by a message with only a file',
+      [user('/wipe all'), assistant(''), withFile('', 'a.txt')],
+      'Conversation so far:\nUser: /wipe all\n\n' +
+        'The user attached this file to the message:\n- attachments/a.txt',
+    ],
+  ])('does not run an old command that %s', async (_name, messages, prompt) => {
+    const { agent, requests, wiped } = setupWipe();
+    const result = await agent.run({ messages });
+    expect(wiped).toEqual([]);
+    expect(requests).toHaveLength(1);
+    expect(conversation(requests[0])).toEqual([{ role: 'user', text: prompt }]);
+    expect(result.text).toBe('done');
+  });
+
+  it('answers every message after a command that Pi handled', async () => {
+    const { agent, requests, wiped } = setupWipe();
+    const messages = [user('/wipe all')];
+    for (const text of ['hello', 'still there?']) {
+      const { text: answer } = await agent.run({ messages: [...messages] });
+      messages.push(assistant(answer), user(text));
+    }
+    await agent.run({ messages });
+    expect(wiped).toEqual(['all']);
+    expect(requests).toHaveLength(2);
+    expect(conversation(requests[1])).toEqual([
+      { role: 'user', text: '/wipe all\n\nhello' },
+      { role: 'assistant', text: 'done' },
+      { role: 'user', text: 'still there?' },
+    ]);
+  });
+
+  it('does not run a new command that follows an unanswered message', async () => {
+    const { agent, requests, wiped } = setupWipe();
+    await agent.run({ messages: [user('hi'), user('/wipe now')] });
+    expect(wiped).toEqual([]);
+    expect(conversation(requests[0])[0]?.text).toContain('/wipe now');
+  });
+
+  it('runs a command that is the only message', async () => {
+    const { agent, requests, wiped } = setupWipe();
+    await agent.run({
+      messages: [user(' '), assistant(''), user('/wipe now')],
+    });
+    expect(wiped).toEqual(['now']);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('does not turn an attachment into the argument of a command', async () => {
+    const { agent, requests, wiped } = setupWipe();
+    await agent.run({ messages: [withFile('/wipe', 'a.txt')] });
+    expect(wiped).toEqual([]);
+    expect(requests).toHaveLength(1);
+  });
+
+  it('expands a skill command only when it is the only message', async () => {
+    const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-skill-'));
+    onTestFinished(() => rm(rootDir, { recursive: true, force: true }));
+    // The virtual sandbox does not show workspace skills to Pi.
+    const { agent, requests } = setup(undefined, {
+      sandbox: { type: 'host', isolation: 'external', rootDir },
+    });
+    const files = [
+      {
+        path: '.pi/skills/demo/SKILL.md',
+        text: '---\nname: demo\ndescription: Demo.\n---\nSKILL BODY',
+      },
+    ];
+    const command = user('/skill:demo args');
+    await agent.run({ files, messages: [command] });
+    await agent.run({
+      files,
+      messages: [command, assistant(''), user('hello')],
+    });
+    await agent.run({
+      files,
+      messages: [command, assistant('ok'), user('hello')],
+    });
+    const sent = requests.map(request =>
+      conversation(request).map(turn => turn.text),
+    );
+    expect(sent[0]?.[0]).toMatch(/SKILL BODY\n<\/skill>\n\nargs$/);
+    expect(sent.slice(1)).toEqual([
+      ['Conversation so far:\nUser: /skill:demo args\n\nhello'],
+      ['/skill:demo args', 'ok', 'hello'],
+    ]);
   });
 });
 
@@ -374,6 +502,21 @@ describe('messages history that stays a transcript', () => {
         'The user attached this file to the message:\n- attachments/a.txt',
     );
   });
+
+  it.each([48_000, 64_000])(
+    'when a %i-token window has no room for it next to a long system prompt',
+    async contextWindow => {
+      const { agent, requests } = setup(undefined, {
+        contextWindow,
+        systemPrompt: 's'.repeat(80_000),
+      });
+      const half = 'a'.repeat(contextWindow * 0.98);
+      await agent.run({ messages: [user(half), assistant(half), user('go')] });
+      // A second request would be a summary that is thrown away with the run.
+      expect(requests).toHaveLength(1);
+      expect(conversation(requests[0])).toHaveLength(1);
+    },
+  );
 
   it('when it takes more than half of the context window', async () => {
     const { agent, requests } = setup();

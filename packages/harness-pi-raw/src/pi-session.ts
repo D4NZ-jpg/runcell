@@ -1440,7 +1440,11 @@ export async function createPiSession(
       const priorTurns =
         !instructionsApplied &&
         input.settings.priorTurns &&
-        priorTurnsFit(input.settings.priorTurns, resolvedModel?.contextWindow)
+        priorTurnsFit(
+          input.settings.priorTurns,
+          resolvedModel?.contextWindow ?? 0,
+          settingsManager.getCompactionReserveTokens(resolvedModel),
+        )
           ? input.settings.priorTurns
           : undefined;
       let text = priorTurns?.prompt ?? extractUserText(promptOpts.prompt);

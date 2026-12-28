@@ -7,7 +7,11 @@ type AssistantMessage = Extract<
 
 /** A conversation that did not run in this Pi session. */
 export interface PiPriorTurns {
-  /** Earlier turns, oldest first, alternating and starting with a user turn. */
+  /**
+   * Earlier turns, oldest first, alternating and starting with a user turn.
+   * Pi runs a "/command" in `prompt` only when this is empty, so leave it empty
+   * only when `prompt` is a single message.
+   */
   readonly turns: ReadonlyArray<{
     readonly role: 'user' | 'assistant';
     readonly text: string;
@@ -17,21 +21,23 @@ export interface PiPriorTurns {
 }
 
 /**
- * Whether the conversation takes at most half of the model's context window,
- * estimated as UTF-8 bytes / 4. Near the limit Pi would compact real turns
- * after the answer. That costs one more model request, and the result is lost
- * because the session ends with the run. The other half leaves room for the
- * system prompt, tools, Pi's compaction reserve, and errors in the estimate.
+ * Whether the conversation takes at most half of the context window that is
+ * left after Pi's compaction reserve, estimated as UTF-8 bytes / 4. When a run
+ * ends inside the reserve, Pi compacts real turns after the answer. That costs
+ * more model requests, and the result is lost because the session ends with
+ * the run. The other half leaves room for the system prompt, tools, the answer,
+ * and errors in the estimate.
  */
 export function priorTurnsFit(
   { turns, prompt }: PiPriorTurns,
-  contextWindow = 0,
+  contextWindow: number,
+  reserveTokens: number,
 ): boolean {
   const bytes = turns.reduce(
     (sum, turn) => sum + Buffer.byteLength(turn.text),
     Buffer.byteLength(prompt),
   );
-  return bytes / 4 <= contextWindow / 2;
+  return bytes / 4 <= (contextWindow - reserveTokens) / 2;
 }
 
 /**

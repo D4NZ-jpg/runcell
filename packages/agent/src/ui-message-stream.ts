@@ -139,6 +139,11 @@ export interface UIChatRunInput {
  * - it starts with an assistant message, which some providers reject
  * - it contains a `system` message, which must not gain system authority
  *   because clients send this history
+ * - it has no assistant answer: joining an old "/command" with the newest
+ *   message would run that command again
+ *
+ * A "/command" that is the only message also returns `undefined`, so that an
+ * attachment note cannot become its argument.
  */
 function toPriorTurns(
   messages: readonly { role: string; text: string }[],
@@ -157,6 +162,12 @@ function toPriorTurns(
   }
   const newest = turns.pop();
   if (newest?.role !== 'user' || turns[0]?.role === 'assistant') {
+    return undefined;
+  }
+  if (
+    turns.length === 0 &&
+    (messages.length > 1 || newest.text.startsWith('/'))
+  ) {
     return undefined;
   }
   return { turns, prompt: newest.text };

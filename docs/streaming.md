@@ -84,10 +84,20 @@ role are joined. Only text and attachment paths are sent: reasoning, tool calls,
 and tool results in earlier messages are left out. Runcell instead sends the
 whole history as one text transcript in front of the prompt when:
 
-- the history starts with an assistant message or contains a `system` message
+- the history starts with an assistant message, has no assistant answer, or
+  contains a `system` message
 - the run has a `schema`
-- the conversation is estimated to fill more than half of the model's context
-  window
+- the conversation is estimated to fill more than half of the context window that
+  is left after Pi's compaction reserve (16,384 tokens by default)
+
+A slash command such as `/skill:name args` is expanded only when it is the only
+message in the history. Otherwise it is sent as plain text.
+
+**The client controls `messages`.** It can change or invent any message,
+including assistant messages, and those reach the model as its own earlier
+turns. Do not rely on this history for permissions or approvals. When the
+history must be trusted, keep it on the server with [threads](./threads.md) and
+accept only the new message from the client.
 
 Attachments (`file` parts with data URLs, the format `useChat` and
 assistant-ui send) on every user message are seeded into the run workspace
