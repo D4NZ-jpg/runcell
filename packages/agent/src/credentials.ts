@@ -244,9 +244,7 @@ function normalizeSource(
         isProduction,
         Object.hasOwn(value, 'allowInProduction') &&
           value.allowInProduction === true,
-        {
-          ...(value.agentDir === undefined ? {} : { agentDir: value.agentDir }),
-        },
+        value.agentDir === undefined ? {} : { agentDir: value.agentDir },
       );
 
     case 'env':
