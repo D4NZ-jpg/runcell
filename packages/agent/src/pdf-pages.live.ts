@@ -3,14 +3,12 @@
  * a PDF attachment through `messages`, must call readPdfPages to view the
  * rendered page, and reply with the code printed on it.
  *
- * Opt in with RUNCELL_LIVE=1; see runtime.live.ts for credential options.
+ * Opt in with RUNCELL_LIVE=1; see live.fixture.ts for credential options.
  */
-import { describe, expect, it } from 'vitest';
-import { createAgent, type Credentials, type ToolCallEvent } from './index.js';
+import { describe, expect } from 'vitest';
+import { createAgent, type ToolCallEvent } from './index.js';
+import { credentialsFromEnv, live, model, timeoutMs } from './live.fixture.js';
 import { tinyPdf } from './pdf-pages.fixture.js';
-
-const live = process.env['RUNCELL_LIVE'] === '1' ? it : it.skip;
-const timeoutMs = Number(process.env['RUNCELL_LIVE_TIMEOUT_MS'] ?? 120_000);
 
 describe('live readPdfPages smoke', () => {
   live(
@@ -18,8 +16,7 @@ describe('live readPdfPages smoke', () => {
     async () => {
       const toolCalls: ToolCallEvent[] = [];
       const agent = createAgent({
-        model:
-          process.env['RUNCELL_LIVE_MODEL'] ?? 'anthropic/claude-sonnet-5-6',
+        model,
         credentials: credentialsFromEnv(),
         events: { onToolCall: call => toolCalls.push(call) },
       });
@@ -55,19 +52,3 @@ describe('live readPdfPages smoke', () => {
     timeoutMs,
   );
 });
-
-function credentialsFromEnv(): Credentials {
-  const value = process.env['RUNCELL_LIVE_CREDENTIALS'] ?? 'local';
-  if (value === 'local') {
-    return 'local';
-  }
-  if (value === 'env') {
-    return { type: 'env' };
-  }
-  if (value.startsWith('agentDir:')) {
-    return { type: 'agentDir', path: value.slice('agentDir:'.length) };
-  }
-  throw new Error(
-    'RUNCELL_LIVE_CREDENTIALS must be local, env, or agentDir:/path.',
-  );
-}

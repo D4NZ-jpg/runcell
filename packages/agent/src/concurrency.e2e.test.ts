@@ -9,6 +9,7 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import type { ConcurrencyEvent, ConcurrencyLimiter } from './concurrency.js';
 import { createConcurrencyLimiter } from './concurrency-limiter.js';
+import { trackedLimiter } from './concurrency.fixture.js';
 import { createAgent } from './create-agent.js';
 import type { CredentialLeaseRequest, CredentialPool } from './credentials.js';
 import type { CredentialSelectedEvent } from './types.js';
@@ -156,28 +157,6 @@ function fakeProvider(
   };
 }
 
-/** A limiter that counts held slots, so tests can check the limit directly. */
-function trackedLimiter(capacity: number) {
-  const state = { active: 0, peak: 0 };
-  const inner = createConcurrencyLimiter({ maxConcurrent: capacity });
-  const limiter: ConcurrencyLimiter<'default'> = {
-    name: inner.name,
-    workloads: inner.workloads,
-    async acquire(request) {
-      const lease = await inner.acquire(request);
-      state.active += 1;
-      state.peak = Math.max(state.peak, state.active);
-      return lease;
-    },
-    renew: (lease, options) => inner.renew(lease, options),
-    async release(lease) {
-      state.active -= 1;
-      await inner.release(lease);
-    },
-  };
-  return { limiter, inner, state };
-}
-
 const requirePermit = (state: { active: number }) => () => {
   if (state.active < 1) {
     throw new Error('provider called without a permit');
@@ -239,8 +218,8 @@ describe('concurrency limits (end to end)', { timeout: 30_000 }, () => {
 
     expect(results.map(({ text }) => text)).toEqual(['done', 'done', 'done']);
     expect(probe.calls).toBe(9);
-    expect(loginLimit.state).toEqual({ active: 0, peak: 1 });
-    expect(agentLimit.state).toEqual({ active: 0, peak: 1 });
+    expect(loginLimit.state).toEqual({ active: 0, peak: 1, grants: 9 });
+    expect(agentLimit.state).toEqual({ active: 0, peak: 1, grants: 9 });
   });
 
   it('runs a capacity-one parent/child without deadlock; tools hold no permit', async () => {
@@ -317,7 +296,6 @@ describe('concurrency limits (end to end)', { timeout: 30_000 }, () => {
     expect(
       events.flatMap(e => (e.type === 'released' ? [e.outcome] : [])),
     ).toEqual(['completed', 'completed', 'completed']);
-    // Lineage and metadata reach the limiter, never prompt text.
     expect(JSON.stringify(events)).not.toContain('task');
   });
 
@@ -356,7 +334,7 @@ describe('concurrency limits (end to end)', { timeout: 30_000 }, () => {
     expect(state.active).toBe(0);
   });
 
-  it('holds the permit for the whole streamed response', async () => {
+  it('streams text under a limiter and returns its slot', async () => {
     const { limiter, state } = trackedLimiter(1);
     const agent = createAgent({
       model: 'fake/model',
@@ -366,14 +344,12 @@ describe('concurrency limits (end to end)', { timeout: 30_000 }, () => {
       },
     });
     const run = agent.stream({ prompt: 'go' });
-    const activeDuringDeltas: number[] = [];
-    for await (const _delta of run.textStream) {
-      activeDuringDeltas.push(state.active);
-    }
+    let streamed = '';
+    for await (const delta of run.textStream) streamed += delta;
     const result = await run.result;
     expect(result.text).toBe('streamed');
-    expect(activeDuringDeltas.length).toBeGreaterThan(0);
-    expect(state.active).toBe(0);
+    expect(streamed).toBe(result.text);
+    expect(state).toEqual({ active: 0, peak: 1, grants: 1 });
   });
 
   it('keeps the permit while the provider stream is paused before done', async () => {
@@ -532,9 +508,6 @@ describe('concurrency limits (end to end)', { timeout: 30_000 }, () => {
       release: () => Promise.resolve(),
     };
     const probe: ProviderProbe = { calls: 0 };
-    const slowProvider: ExtensionFactory = pi => {
-      void fakeProvider(() => ({ text: 'too slow' }), probe, 2_000)(pi);
-    };
     const agent = createAgent({
       model: 'fake/model',
       concurrency: { limiter: losing },
@@ -543,7 +516,9 @@ describe('concurrency limits (end to end)', { timeout: 30_000 }, () => {
           if (e.type === 'lease-lost') aborted = true;
         },
       },
-      pi: { extensions: [slowProvider] },
+      pi: {
+        extensions: [fakeProvider(() => ({ text: 'too slow' }), probe, 2_000)],
+      },
     });
     const startedAt = Date.now();
     const error = await agent.run({ prompt: 'go' }).catch((e: unknown) => e);
