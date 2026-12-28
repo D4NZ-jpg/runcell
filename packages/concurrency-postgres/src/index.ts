@@ -98,12 +98,6 @@ export interface PostgresConcurrencyLimiter<
   stats(): Promise<ConcurrencyStats<W>>;
 }
 
-interface Tables {
-  limiters: string;
-  entries: string;
-  entriesIndex: string;
-}
-
 // PostgreSQL truncates longer identifiers. The table names must fit: with
 // one more character the index name would also be cut down to the entries
 // table's name. The index name itself may be truncated, as it is in
@@ -111,7 +105,7 @@ interface Tables {
 const MAX_IDENTIFIER_LENGTH = 63;
 const MAX_PREFIX_LENGTH = MAX_IDENTIFIER_LENGTH - '_limiters'.length;
 
-function tables(prefix: string): Tables {
+function tables(prefix: string) {
   const parts = prefix.split('.');
   if (
     parts.length > 2 ||
@@ -238,55 +232,14 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   const fingerprint = concurrencyLimitsFingerprint(limits);
   const { db } = options;
 
-  let schemaReady: Promise<void> | undefined;
-  const ready = (): Promise<void> => {
-    if (options.ensureSchema === false) {
-      return Promise.resolve();
-    }
-    schemaReady ??= (async () => {
-      const client = await db.connect();
-      let discard: Error | undefined;
-      try {
-        // `CREATE ... IF NOT EXISTS` is not safe when several workers run it
-        // at the same time on a fresh database. A transaction-scoped
-        // advisory lock serializes the workers and ends at commit, so it
-        // also works behind transaction-mode poolers.
-        await client.query('BEGIN');
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
-          `runcell-concurrency-schema:${prefix}`,
-        ]);
-        for (const statement of postgresConcurrencySchemaSql(prefix)) {
-          await client.query(statement);
-        }
-        await client.query('COMMIT');
-      } catch (error) {
-        try {
-          await client.query('ROLLBACK');
-        } catch (rollbackError) {
-          discard = asError(rollbackError);
-        }
-        throw error;
-      } finally {
-        client.release(discard);
-      }
-    })().catch((error: unknown) => {
-      schemaReady = undefined;
-      throw error;
-    });
-    return schemaReady;
-  };
-
-  const transaction = async <T>(
+  const runTransaction = async <T>(
+    begin: string,
     fn: (client: PostgresClient) => Promise<T>,
   ): Promise<T> => {
-    await ready();
     const client = await db.connect();
     let discard: Error | undefined;
     try {
-      // Allocation must see the grants that other workers committed while
-      // this transaction waited for the row lock, whatever the database's
-      // default isolation level.
-      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      await client.query(begin);
       const result = await fn(client);
       await client.query('COMMIT');
       return result;
@@ -300,6 +253,39 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     } finally {
       client.release(discard);
     }
+  };
+
+  let schemaReady: Promise<void> | undefined;
+  const ready = (): Promise<void> => {
+    if (options.ensureSchema === false) {
+      return Promise.resolve();
+    }
+    schemaReady ??= runTransaction('BEGIN', async client => {
+      // `CREATE ... IF NOT EXISTS` is not safe when several workers run it
+      // at the same time on a fresh database. A transaction-scoped
+      // advisory lock serializes the workers and ends at commit, so it
+      // also works behind transaction-mode poolers.
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+        `runcell-concurrency-schema:${prefix}`,
+      ]);
+      for (const statement of postgresConcurrencySchemaSql(prefix)) {
+        await client.query(statement);
+      }
+    }).catch((error: unknown) => {
+      schemaReady = undefined;
+      throw error;
+    });
+    return schemaReady;
+  };
+
+  const transaction = async <T>(
+    fn: (client: PostgresClient) => Promise<T>,
+  ): Promise<T> => {
+    await ready();
+    // Allocation must see the grants that other workers committed while
+    // this transaction waited for the row lock, whatever the database's
+    // default isolation level.
+    return runTransaction('BEGIN ISOLATION LEVEL READ COMMITTED', fn);
   };
 
   /**
