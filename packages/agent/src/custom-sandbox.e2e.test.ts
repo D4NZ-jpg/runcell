@@ -535,6 +535,47 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
       },
     );
 
+    it.each([
+      [undefined, 16],
+      [1, 1],
+    ])(
+      'syncs skills with maxConcurrentFileCalls %s, %i at once',
+      async (maxConcurrentFileCalls, expectedPeak) => {
+        let inFlight = 0;
+        let peak = 0;
+        const sandbox = await createSandbox({
+          type: 'custom',
+          ...(maxConcurrentFileCalls !== undefined
+            ? { maxConcurrentFileCalls }
+            : {}),
+          provider: customProvider(session =>
+            overrideMethod(session, 'readBinaryFile', async (input, read) => {
+              inFlight += 1;
+              peak = Math.max(peak, inFlight);
+              await sleep(2);
+              inFlight -= 1;
+              return read(input);
+            }),
+          ),
+        });
+        try {
+          for (let index = 0; index < 40; index += 1) {
+            await sandbox.writeFile(
+              `.agents/skills/s${index}/SKILL.md`,
+              `---\nname: s${index}\ndescription: skill ${index}\n---\n`,
+            );
+          }
+          await createAgent({
+            model: 'fake/model',
+            pi: { extensions: [toolCallingProvider([], [])] },
+          }).run({ prompt: 'go', sandbox });
+          expect(peak).toBe(expectedPeak);
+        } finally {
+          await sandbox.destroy();
+        }
+      },
+    );
+
     it.each(['a dropped connection', 'an abort'])(
       'writes nothing after a run rejects because of %s while it seeds files',
       async cause => {

@@ -757,9 +757,9 @@ async function runAttemptInWorkDir({
 
   const harnessAgent = new HarnessAgent({
     id: 'runcell',
-    harness: createPi({
-      ...(await createPiSettings(
-        { ...config, credentials },
+    harness: createPi(
+      await createPiSettings(
+        { ...config, credentials, maxConcurrentReads: fileCallLimits.reads },
         providerEnv,
         runOptions.pi?.thinkingLevel,
         concurrency?.gate,
@@ -771,9 +771,8 @@ async function runAttemptInWorkDir({
           adapterSession = session;
           onAdapterSession?.(session);
         },
-      )),
-      maxConcurrentReads: fileCallLimits.reads,
-    }),
+      ),
+    ),
     permissionMode: 'allow-all',
     instructions: schema
       ? 'When the task is complete, call submitResult with the structured result.'
@@ -2281,6 +2280,7 @@ function isFileChangePayload(value: unknown): value is FileChangePayload {
 async function createPiSettings(
   config: Omit<ResolvedAgentConfig, 'credentials'> & {
     credentials: SessionCredentials;
+    maxConcurrentReads: number;
   },
   providerEnv: Record<string, string>,
   runThinkingLevel?: PiThinkingLevel,
@@ -2299,6 +2299,7 @@ async function createPiSettings(
     config.transport ?? (onProviderResponse ? 'sse' : undefined);
   const base = {
     model,
+    maxConcurrentReads: config.maxConcurrentReads,
     ...(conversationId !== undefined
       ? {
           // Keep application identifiers out of provider keys and journal paths.
