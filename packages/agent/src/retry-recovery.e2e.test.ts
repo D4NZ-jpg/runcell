@@ -101,21 +101,32 @@ async function startProvider(attempts: Attempt[]) {
 /** Run one prompt and collect everything a caller can observe. */
 async function observeRun(
   attempts: Attempt[],
-  tools?: Record<string, ToolDefinition>,
+  options: {
+    tools?: Record<string, ToolDefinition>;
+    schema?: z.ZodType;
+  } = {},
 ) {
   const provider = await startProvider(attempts);
   const thread = createThread();
   const agent = createAgent({
     model: 'local/model',
-    ...(tools ? { tools } : {}),
+    ...(options.tools ? { tools: options.tools } : {}),
     pi: { extensions: [provider.extension] },
   });
-  const run = agent.stream({ prompt: 'What is the answer?', thread });
+  const run = agent.stream({
+    prompt: 'What is the answer?',
+    thread,
+    ...(options.schema ? { schema: options.schema } : {}),
+  });
   let streamed = '';
   const [settled] = await Promise.all([
     run.result.then(
-      result => ({ text: result.text, error: undefined }),
-      (error: unknown) => ({ text: undefined, error }),
+      result => ({
+        text: result.text,
+        data: result.data as unknown,
+        error: undefined,
+      }),
+      (error: unknown) => ({ text: undefined, data: undefined, error }),
     ),
     (async () => {
       try {
@@ -222,12 +233,14 @@ describe('auto-retry recovery (end to end)', { timeout: 60_000 }, () => {
     const run = await observeRun(
       [lookUp('drop'), lookUp('tool_calls'), { status: 500 }, answer],
       {
-        lookUp: {
-          description: 'Look up a value.',
-          schema: z.object({ key: z.string() }),
-          execute: input => {
-            executed.push(input);
-            return Promise.resolve('42');
+        tools: {
+          lookUp: {
+            description: 'Look up a value.',
+            schema: z.object({ key: z.string() }),
+            execute: input => {
+              executed.push(input);
+              return Promise.resolve('42');
+            },
           },
         },
       },
@@ -238,5 +251,45 @@ describe('auto-retry recovery (end to end)', { timeout: 60_000 }, () => {
     expect(executed).toEqual([{ key: 'answer' }]);
     expect(run.text).toBe('The answer is 42');
     expect(run.saved).toEqual(savedAnswer);
+  });
+
+  // Known limit, unchanged by the retry handling: an accepted submission wins
+  // over the turn's error, and the text still includes the dropped attempt.
+  it('keeps a structured result, with the dropped text in front of the answer', async () => {
+    const submit: Attempt = {
+      deltas: [
+        { role: 'assistant', content: 'The answer is 42' },
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call-1',
+              type: 'function',
+              function: { name: 'submitResult', arguments: '{"answer":42}' },
+            },
+          ],
+        },
+      ],
+      end: 'tool_calls',
+    };
+    const run = await observeRun(
+      [
+        {
+          deltas: [{ role: 'assistant', content: 'The answer is 4' }],
+          end: 'drop',
+        },
+        submit,
+      ],
+      { schema: z.object({ answer: z.number() }) },
+    );
+
+    expect(run.error).toBeUndefined();
+    expect(run.requests).toBe(2);
+    expect(run.data).toEqual({ answer: 42 });
+    expect(run.text).toBe('The answer is 4The answer is 42');
+    expect(run.saved).toEqual([
+      ['user', 'What is the answer?'],
+      ['agent', 'The answer is 4The answer is 42'],
+    ]);
   });
 });
