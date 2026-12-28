@@ -64,17 +64,27 @@ takes these options:
   while a provider request runs.
 - Only one worker at a time allocates. The other workers use `SKIP LOCKED`
   and examine only their own queue entries.
-- One check covers all requests that wait on the same limiter object. A
-  slot that a worker releases goes to its own next waiting request
-  without a check.
+- One check covers all requests that wait on the same limiter object.
+- A released slot goes to the next request in the shared queue, in any
+  worker. If that request waits on the limiter object that released the
+  slot, it gets the slot without a check.
+- A check that grants no slot commits without a wait for the disk
+  (`synchronous_commit = off` for that transaction). A database crash can
+  lose such a check, but never a granted slot.
 - Slot expiry and wait deadlines use database time.
 - After a worker crashes, its slots come back after `leaseTtlMs`. The
-  limiter removes its queue entries after `queueEntryTtlMs`.
+  limiter removes its queue entries after at most 1.1 times
+  `queueEntryTtlMs`.
 - The limiter uses no session state. Thus, transaction-mode poolers such
   as PgBouncer work.
 - A database error rejects the operation. A waiting request rejects when
   two checks in a row fail. RunCell then fails the run closed with
   `ConcurrencyLimiterError`.
+- If the database does not answer, a waiting request still ends when it is
+  cancelled or when its wait limit passes. It can end late by up to
+  `pollIntervalMs` plus the lesser of `leaseTtlMs` and `queueEntryTtlMs`.
+  Checks without an answer use at most one connection for each request that
+  waited.
 
 ## Migrations
 

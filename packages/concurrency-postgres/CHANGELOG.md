@@ -11,10 +11,22 @@ the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - One check now covers all requests that wait on a limiter object. Before,
   each waiting request ran its own transaction every `pollIntervalMs`, so the
   database load increased with the queue.
-- A slot that a worker releases goes to its own next waiting request
-  immediately, not at the next check.
+- If the next request in the shared queue waits on the limiter object that
+  released the slot, it gets the slot immediately, not at the next check. The
+  order of the queue does not change.
 - A waiting request rejects after two failed checks in a row, not after one.
   Thus, one lost connection does not fail the requests that share a check.
+- The queue entries of a crashed worker can stay up to a tenth longer than
+  `queueEntryTtlMs`.
+- A check that grants no slot does not wait for the database's disk. Thus, a
+  slow disk does not extend its locks.
+
+### Fixed
+
+- A waiting request ends when it is cancelled or when its wait limit passes,
+  also if the database does not answer.
+- A new request is not lost when it waits for the limiter's row lock longer
+  than `queueEntryTtlMs`.
 
 ## 0.1.1 - 2026-12-27
 

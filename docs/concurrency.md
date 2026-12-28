@@ -277,17 +277,18 @@ All workers that create a limiter with the same `name` share its slots.
   waiting requests every `pollIntervalMs` (default 100 ms).
 - Slot expiry and wait deadlines use database time.
 - After a worker crashes, its slots come back after `leaseTtlMs` (default
-  30 s). The limiter removes its queue entries after `queueEntryTtlMs`
-  (default 15 s).
+  30 s). The limiter removes its queue entries after at most 1.1 times
+  `queueEntryTtlMs` (default 15 s).
 - The limiter uses no session state. Thus, transaction-mode poolers such
   as PgBouncer work.
 
-Each worker with waiting requests runs one short transaction at each poll.
-Thus, the database load is approximately the number of these workers divided
-by `pollIntervalMs`. It does not increase with the number of requests that
-wait in a worker. If you have many workers, increase `pollIntervalMs`. A
-longer interval adds up to that much delay
-before a waiting request gets a free slot.
+Each limiter object with waiting requests runs one short transaction at
+each poll. Thus, the database load is approximately the number of these
+limiter objects divided by `pollIntervalMs`. It does not increase with the
+number of requests that wait on one object. `createAccounts({ limits })`
+creates one limiter object for each account in each worker. If you have many
+limiter objects, increase `pollIntervalMs`. A longer interval adds up to that
+much delay before a waiting request gets a free slot.
 
 The limiter creates its tables on first use. Workers that start at the same
 time on a new database do not conflict. If the database role cannot

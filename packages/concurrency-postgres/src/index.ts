@@ -75,9 +75,9 @@ export interface PostgresConcurrencyLimiterOptions<
   pollIntervalMs?: number;
   /**
    * How long a waiting request stays in the queue without a check, in
-   * milliseconds. After this time, the limiter removes the queue entries of
-   * a crashed worker. Defaults to 15000. Must be more than twice
-   * `pollIntervalMs`.
+   * milliseconds. The limiter removes the queue entries of a crashed worker
+   * after at most 1.1 times this value. Defaults to 15000. Must be more
+   * than twice `pollIntervalMs`.
    */
   queueEntryTtlMs?: number;
   /**
@@ -190,6 +190,9 @@ interface QueueCheck {
 }
 
 interface Waiter {
+  waitMs: number;
+  /** When to stop without an answer from the database. */
+  giveUpAt: number;
   resolve(check: QueueCheck): void;
   reject(error: Error): void;
 }
@@ -451,6 +454,13 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   // checks all of them, so the load does not grow with their number.
   const waiting = new Map<string, Waiter>();
   let hasPoller = false;
+  // The checks that may be in flight at the same time: one for each request
+  // that waited since the last time that no check was in flight. A check that
+  // hangs keeps its connection, also after the requests it checked left.
+  let maxChecks = 0;
+  // How long to wait for the database before the poller goes on without an
+  // answer. A slot must not expire before the next check can find it.
+  const hangMs = Math.min(queueEntryTtlMs, leaseTtlMs) / 3;
   let endPause: (() => void) | undefined;
 
   const takeWaiter = (id: string): Waiter | undefined => {
@@ -467,13 +477,17 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     const started = performance.now();
     const rows = await transaction(async client => {
       // One worker allocates at a time; the rest only check their entries.
-      if (await lockForAllocation(client, true)) {
-        await allocate(client);
-      }
+      const granted = (await lockForAllocation(client, true))
+        ? await allocate(client)
+        : [];
       // An allocator can wait for these rows, so never wait for a row here:
       // `SKIP LOCKED` rules out a deadlock. A heartbeat is written when less
       // than the TTL is left and adds a tenth, so most checks write nothing
       // and no entry expires sooner than the TTL after a check.
+      //
+      // Only a grant must survive a database crash. All other checks commit
+      // without a wait for the disk (`synchronous_commit`), so a slow disk
+      // does not extend their locks, which other workers wait for.
       const checked = await client.query(
         `WITH heartbeat AS (
            UPDATE ${t.entries} SET heartbeat_expires_at = now() + ${ms('$2')} * 1.1
@@ -483,10 +497,13 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
                AND state = 'waiting' AND heartbeat_expires_at < now() + ${ms('$2')}
              FOR UPDATE SKIP LOCKED
            )
+         ), commit_mode AS MATERIALIZED (
+           SELECT set_config('synchronous_commit',
+             CASE WHEN $3::boolean THEN current_setting('synchronous_commit') ELSE 'off' END, true)
          )
          SELECT id, state, (extract(epoch from (lease_expires_at - now())) * 1000)::float8 AS ttl_ms, ${WAIT_MS} AS wait_ms
-         FROM ${t.entries} WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb))`,
-        [JSON.stringify(ids), queueEntryTtlMs],
+         FROM commit_mode, ${t.entries} WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb))`,
+        [JSON.stringify(ids), queueEntryTtlMs, granted.length > 0],
       );
       const expired = checked.rows
         .filter(row => row.state === 'expired')
@@ -512,6 +529,21 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     }
   };
 
+  /** Settle the requests whose wait limit passed without a check. */
+  const expireLocally = (): void => {
+    const now = performance.now();
+    for (const [id, { giveUpAt, waitMs }] of waiting) {
+      if (now >= giveUpAt) {
+        takeWaiter(id)?.resolve({
+          started: now,
+          row: { state: 'expired', wait_ms: waitMs },
+        });
+        // Not awaited: the database may not answer.
+        void cancelEntry(id).catch(() => undefined);
+      }
+    }
+  };
+
   /** Ends after `delay` ms, when `work` ends, or when no request waits. */
   const pause = (delay: number, work?: Promise<void>): Promise<void> =>
     new Promise(resolve => {
@@ -527,14 +559,20 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   /** Check the waiting requests at each interval until none is left. */
   const runPoller = async (): Promise<void> => {
     let inFlight = 0;
+    let checks = 0;
+    let lastWorked = 0;
     let hasFailed = false;
     const poll = async () => {
       const ids = [...waiting.keys()];
+      const check = (checks += 1);
       inFlight += 1;
       try {
         await checkEntries(ids);
+        lastWorked = Math.max(lastWorked, check);
         hasFailed = false;
       } catch (error) {
+        // A later check worked, so this failure says nothing new.
+        if (check < lastWorked) return;
         // All requests share the check, so one lost connection must not fail
         // them: only the second failure in a row does.
         if (hasFailed || error instanceof ConcurrencyConfigError) {
@@ -549,11 +587,14 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     };
     while (waiting.size > 0) {
       await pause(jitter(pollIntervalMs));
-      // Do not wait forever for a check on a connection that hangs. There
-      // are never more checks in flight than waiting requests.
-      if (waiting.size > inFlight) {
-        await pause(queueEntryTtlMs / 3, poll());
+      if (inFlight === 0) {
+        maxChecks = waiting.size;
       }
+      // Do not wait forever for a check on a connection that hangs.
+      if (waiting.size > 0 && inFlight < maxChecks) {
+        await pause(hangMs, poll());
+      }
+      expireLocally();
     }
     hasPoller = false;
   };
@@ -562,6 +603,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   const waitForChange = (
     id: string,
     signal: AbortSignal,
+    waitMs = Infinity,
   ): Promise<QueueCheck> =>
     new Promise((resolve, reject) => {
       if (signal.aborted) {
@@ -572,7 +614,10 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
         takeWaiter(id)?.reject(signal.reason as Error);
       };
       signal.addEventListener('abort', onAbort, { once: true });
+      maxChecks += 1;
       waiting.set(id, {
+        waitMs,
+        giveUpAt: performance.now() + waitMs + hangMs,
         resolve(check) {
           signal.removeEventListener('abort', onAbort);
           resolve(check);
@@ -602,6 +647,18 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
         await allocate(client);
       }
     });
+
+  /** Cancel, but do not wait long for a database that does not answer. */
+  const leaveQueue = async (id: string): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      cancelEntry(id).catch(() => undefined),
+      new Promise(resolve => {
+        timer = setTimeout(resolve, hangMs);
+      }),
+    ]);
+    clearTimeout(timer);
+  };
 
   const expiredError = () =>
     new Error(
@@ -636,12 +693,13 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     let started = performance.now();
     const first = await transaction(async client => {
       await lockForAllocation(client);
+      // The entry's TTL starts now, after the wait for the row lock.
       await client.query(
         `INSERT INTO ${t.entries}
            (id, limiter, workload, state, wait_deadline, heartbeat_expires_at, request_id, run_id, root_run_id)
          VALUES ($1, $2, $3, 'waiting',
            CASE WHEN $4::float8 IS NULL THEN NULL ELSE now() + ${ms('$4')} END,
-           now() + ${ms('$5')}, $6, $7, $8)`,
+           clock_timestamp() + ${ms('$5')}, $6, $7, $8)`,
         [
           id,
           name,
@@ -695,7 +753,11 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     }
 
     try {
-      const { started: checkStarted, row } = await waitForChange(id, signal);
+      const { started: checkStarted, row } = await waitForChange(
+        id,
+        signal,
+        waitMs,
+      );
       if (row?.state === 'granted') {
         const result = lease(
           id,
@@ -724,7 +786,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       );
     } catch (error) {
       if (isAborted(signal)) {
-        await cancelEntry(id).catch(() => undefined);
+        await leaveQueue(id);
         throw signal.reason;
       }
       if (
@@ -733,7 +795,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       ) {
         // Best effort: do not leave a queue entry behind on a database
         // error or when another worker replaced the limits.
-        await cancelEntry(id).catch(() => undefined);
+        await leaveQueue(id);
       }
       throw error;
     }
