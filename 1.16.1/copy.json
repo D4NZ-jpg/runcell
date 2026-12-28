@@ -1,0 +1,68 @@
+{
+  "runs": {
+    "title": "Runs finish after a retry or a tool call",
+    "subtitle": "Each dot is one run.",
+    "key_good": "Finished",
+    "key_bad": "Didn’t finish",
+    "label_retry": "Retry succeeds after an error before any text",
+    "label_hook": "Tool returns while its tool_call hook is still running",
+    "count_word": "finished",
+    "alt": "After a successful retry, 0 of 30 runs finished in 1.16.0 and 30 of 30 in 1.16.1, with 10 runs each for HTTP 500, HTTP 503 and a dropped connection before any text. When a tool returned during a 20 ms tool_call hook, 0 of 10 runs finished within 10 seconds in 1.16.0 and 10 of 10 finished in 1.16.1."
+  },
+  "usage": {
+    "title": "Failed runs report the tokens they used",
+    "subtitle": "The numbers show the token counts in error.usage. Each tool round used 1,100 tokens.",
+    "legend_old": "1.16.0: always reported 0 tokens",
+    "legend_new": "1.16.1: reported the tokens used",
+    "alt": "After 1 to 6 tool rounds of 1,100 tokens each, the provider rejected the next request. In 1.16.0, error.usage reported 0 tokens in every case; in 1.16.1, it reported 1,100, 2,200, 3,300, 4,400, 5,500 and 6,600 tokens, respectively."
+  },
+  "cancel": {
+    "title": "Cancelling a command stops its processes",
+    "subtitle": "Time from cancelling an 8-second command until all processes stopped. Each bar: median of 5 runs.",
+    "note_old": "The command kept running until it finished.",
+    "alt": "We cancelled an 8-second command in the host sandbox after 0.4 seconds. Across 5 runs, the median time from cancellation until all processes stopped was 7.7 seconds in 1.16.0 and 0.2 seconds in 1.16.1."
+  },
+  "limit": {
+    "title": "Workers obey the limit under REPEATABLE READ",
+    "subtitle": "8 workers shared a limit of 4. Each bar shows the most requests at once in a 20 ms interval.",
+    "axis": "Requests at once",
+    "note_old_1": "0.1.0 ran up to 12 requests at once.",
+    "stall_note": "Stalled here. 28 of 192 done after 20 seconds.",
+    "note_new": "0.1.1 ran up to 4 requests at once. All 192 done in 1.9 s.",
+    "limit_line": "Limit: 4",
+    "alt": "With 8 workers sharing a limit of 4 under REPEATABLE READ, 0.1.0 peaked at 7 to 13 requests at once across 5 tests; the 2-second chart shows the middle test, which peaked at 12 and stalled with 28 of 192 requests done after 20 seconds. Version 0.1.1 stayed at or below 4 and finished all 192 requests in 1.9 seconds."
+  },
+  "startup": {
+    "title": "Credential stores can open at the same time",
+    "subtitle": "Each dot is one store. All 12 tried to open at once before the table existed.",
+    "key_good": "Opened",
+    "key_bad": "Failed",
+    "count_word": "opened",
+    "alt": "When 12 stores opened at once on separate connections, 1 opened in 0.3.0 and 11 failed while creating the table. All 12 opened in 0.3.1, with the same results in 20 of 20 rounds."
+  },
+  "release_runcell": {
+    "intro": "`runcell` 1.16.1 fixes bugs in retries, tool calls, token reporting and cancellation. It adds no features or dependencies.",
+    "runs_heading": "Runs that failed or stalled",
+    "runs": "If the provider failed before sending any text, `runcell` reported the run as failed even when the retry worked. Those runs now finish. An error after the first text still fails the run. Runs also no longer stall when a tool returns while an extension’s `tool_call` hook is still running for that call.",
+    "usage_heading": "Token counts on failed runs",
+    "usage": "When the provider rejected a request after one or more tool rounds, `error.usage` reported zero tokens. It now includes the tokens used in those rounds.",
+    "cancel_heading": "Cancelling commands in the host sandbox",
+    "cancel": "The host sandbox runs commands on your machine. In 1.16.0, a cancelled call waited for the command and its background processes to finish, then returned normally. In our test, that took 7.7 seconds. In 1.16.1, the call was rejected within a few milliseconds and all processes stopped after 0.2 seconds.",
+    "upgrade_heading": "Before you update",
+    "upgrade": [
+      "The default virtual sandbox now loads project skills, prompts and context files such as `AGENTS.md`. It used to ignore them.",
+      "`snapshot()` and `remove()` now reject on errors that used to pass silently. Unknown credential sources also cause a rejection.",
+      "If you have a custom tool named `find`, rename it. `runcell` now rejects that name when you create the agent."
+    ],
+    "changes_heading": "All changes",
+    "footnote": "We tested the built packages on a Mac with a local test server and a local PostgreSQL 17 database. We didn’t send any requests to a real model."
+  },
+  "release_concurrency": {
+    "intro": "Update to `@runcell/postgres-concurrency` 0.1.1 if your PostgreSQL connections default to `REPEATABLE READ`. With that setting, workers could exceed their shared limit and then stop processing requests. The fix keeps requests within the limit. PostgreSQL’s own default is `READ COMMITTED`, so most setups aren’t affected.",
+    "footnote": "We tested the built package on a Mac with a local PostgreSQL 17 database. Across five tests, 0.1.0 peaked at 7 to 13 requests at once. The chart shows the first two seconds of the test with the median peak."
+  },
+  "release_credentials": {
+    "intro": "When several credential stores opened at the same time before the credentials table existed, some could fail while trying to create it. `@runcell/postgres-credentials` 0.3.1 fixes that startup error.",
+    "footnote": "We tested the built package on a Mac with a local PostgreSQL 17 database. In each of 20 rounds, we opened 12 stores at once on separate connections, starting without a credentials table. The results were the same in every round."
+  }
+}

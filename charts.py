@@ -1,0 +1,201 @@
+"""Draw the release charts from the measured data. Usage: CHROME=<headless chrome> python3 charts.py"""
+
+import json
+import os
+import statistics
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).parent / '1.16.1'
+COPY = json.loads((ROOT / 'copy.json').read_text())
+CHROME = os.environ['CHROME']
+OLD, NEW = 'before', 'after'
+W, PAD, LABEL, DOTS, PITCH = 880, 32, 104, 266, 19
+BIN_MS = 20
+RIGHT = W - PAD
+THEMES = {
+    'light': dict(bg='#ffffff', ink='#0a0a0a', mute='#5c5c5c', line='#dedede', bad='#cf2318'),
+    'dark': dict(bg='#0d1117', ink='#fafafa', mute='#a3a9b1', line='#30363d', bad='#ff7b6e'),
+}
+FONT = "system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
+TITLE, BODY, VALUE, SMALL = 22, 14.5, 16, 13
+
+
+def load(version, scenario):
+    return json.loads((ROOT / 'data' / f'{version}-{scenario}.json').read_text())
+
+
+class Chart:
+    def __init__(self, theme, name, height):
+        self.t, self.h, self.out, self.copy = theme, height, [], COPY[name]
+        self.text(PAD, 46, self.copy['title'], TITLE, weight=650)
+        self.text(PAD, 71, self.copy['subtitle'], BODY, theme['mute'])
+
+    def text(self, x, y, value, size=BODY, fill=None, weight=400, anchor='start'):
+        value = str(value).replace('&', '&amp;').replace('<', '&lt;')
+        self.out.append(
+            f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" font-weight="{weight}" '
+            f'fill="{fill or self.t["ink"]}" text-anchor="{anchor}">{value}</text>'
+        )
+
+    def rect(self, x, y, w, h, fill, r=3):
+        self.out.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="{r}" fill="{fill}"/>')
+
+    def line(self, x1, y1, x2, y2, color, width=1.0, dash=''):
+        dash = f' stroke-dasharray="{dash}"' if dash else ''
+        self.out.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{color}" stroke-width="{width}"{dash}/>')
+
+    def version(self, y, name, is_new):
+        self.text(PAD, y + 5, name, BODY, None if is_new else self.t['mute'], 600 if is_new else 500)
+
+    def dot(self, x, y, is_good):
+        if is_good:
+            self.out.append(f'<circle cx="{x}" cy="{y}" r="6.5" fill="{self.t["ink"]}"/>')
+        else:
+            self.out.append(f'<circle cx="{x}" cy="{y}" r="5.5" fill="none" stroke="{self.t["bad"]}" stroke-width="2"/>')
+
+    def dots(self, y, name, is_new, total, done):
+        """One row: the version, the count, and a dot for each try."""
+        self.version(y, name, is_new)
+        self.text(LABEL, y + 5.5, f"{done} of {total} {self.copy['count_word']}", VALUE, None if is_new else self.t['bad'], 650)
+        for i in range(total):
+            self.dot(DOTS + 7 + i * PITCH, y, i < done)
+
+    def key(self):
+        """What the dots mean, at the right end of the subtitle line."""
+        self.dot(RIGHT - 212, 66, True)
+        self.text(RIGHT - 199, 71, self.copy['key_good'], BODY, self.t['mute'])
+        self.dot(RIGHT - 106, 66, False)
+        self.text(RIGHT - 93, 71, self.copy['key_bad'], BODY, self.t['mute'])
+
+    def legend(self, x, y, color, value, is_new):
+        self.rect(x, y - 10, 11, 11, color)
+        self.text(x + 18, y, value, SMALL, None if is_new else self.t['mute'])
+
+    def svg(self):
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{self.h}" viewBox="0 0 {W} {self.h}" font-family="{FONT}">'
+            f'<rect width="{W}" height="{self.h}" fill="{self.t["bg"]}"/>'
+            f'<rect x=".5" y=".5" width="{W - 1}" height="{self.h - 1}" rx="10" fill="none" stroke="{self.t["line"]}"/>'
+            + ''.join(self.out)
+            + '</svg>'
+        )
+
+
+def runs(t):
+    c = Chart(t, 'runs', 314)
+    retry = {v: [r for case in load(v, 'retry').values() for r in case] for v in (OLD, NEW)}
+    hook = {v: load(v, 'earlyTool') for v in (OLD, NEW)}
+    for y, label, data in ((114, 'label_retry', retry), (222, 'label_hook', hook)):
+        c.text(PAD, y, c.copy[label], BODY, weight=600)
+        for i, (version, name) in enumerate(((OLD, '1.16.0'), (NEW, '1.16.1'))):
+            done = sum(run['ok'] is True for run in data[version])
+            c.dots(y + 27 + i * 28, name, version == NEW, len(data[version]), done)
+    c.key()
+    return c
+
+
+def usage(t):
+    c = Chart(t, 'usage', 350)
+    before, after = load(OLD, 'usage'), load(NEW, 'usage')
+    base, height, top = 264, 138, 6600
+    step = (RIGHT - PAD) / 6
+    c.line(PAD, base, RIGHT, base, t['line'])
+    for i, (old, new) in enumerate(zip(before, after)):
+        assert new['reported'] == new['used'] and old['reported'] == 0
+        x = PAD + (i + 0.5) * step
+        h = height * new['reported'] / top
+        c.line(x - 42, base, x - 4, base, t['bad'], 2)
+        c.text(x - 23, base - 11, old['reported'], BODY, t['bad'], 600, 'middle')
+        c.rect(x + 4, base - h, 38, h, t['ink'])
+        c.text(x + 23, base - h - 8, f"{new['reported']:,}", BODY, weight=650, anchor='middle')
+        c.text(x, base + 22, f"{old['rounds']} round" + ('s' if old['rounds'] > 1 else ''), SMALL, t['mute'], anchor='middle')
+    c.legend(PAD, 324, t['bad'], c.copy['legend_old'], False)
+    c.legend(PAD + 260, 324, t['ink'], c.copy['legend_new'], True)
+    return c
+
+
+def cancel(t):
+    c = Chart(t, 'cancel', 190)
+    seconds = {v: statistics.median(run['goneMs'] for run in load(v, 'abort')) / 1000 for v in (OLD, NEW)}
+    full = RIGHT - LABEL - 62
+    for i, (version, name) in enumerate(((OLD, '1.16.0'), (NEW, '1.16.1'))):
+        y, is_new = 114 + i * 40, version == NEW
+        w = full * seconds[version] / seconds[OLD]
+        c.version(y, name, is_new)
+        if is_new:
+            c.rect(LABEL, y - 14, w, 28, t['ink'])
+        else:
+            c.out.append(f'<rect x="{LABEL + 1}" y="{y - 13}" width="{w - 2:.1f}" height="26" rx="3" fill="{t["bad"]}" fill-opacity=".12" stroke="{t["bad"]}" stroke-width="2"/>')
+        c.text(LABEL + w + 12, y + 5.5, f'{seconds[version]:.1f} s', VALUE, None if is_new else t['bad'], 650)
+        if not is_new:
+            c.text(LABEL + 14, y + 5, c.copy['note_old'], SMALL, t['bad'], 500)
+    return c
+
+
+def limit(t):
+    c = Chart(t, 'limit', 400)
+    old, new = load(OLD, 'limit')[0], load(NEW, 'limit')[0]
+    assert sorted(run['peak'] for run in load(OLD, 'limit'))[2] == old['peak'] == 12
+    unit = 9.5
+
+    def x(ms):
+        return LABEL + (RIGHT - LABEL) * ms / 2000
+
+    def peaks(timeline):
+        """The most slots in use at once in each bin of 20 ms."""
+        now, events = 0, list(timeline)
+        for start in range(0, 2000, BIN_MS):
+            peak = now
+            while events and events[0][0] < start + BIN_MS:
+                now = events.pop(0)[1]
+                peak = max(peak, now)
+            yield start, peak
+
+    def lane(base, name, data, is_new, note):
+        """The slots in use over time, on the same scale for both versions."""
+        color = t['ink'] if is_new else t['bad']
+        c.version(base - unit * 2 - 1, name, is_new)
+        for start, peak in peaks(data['timeline']):
+            if peak:
+                c.rect(x(start), base - unit * peak, x(BIN_MS) - x(0) - 1.2, unit * peak, color, 0.8)
+        for n in (0, 4, 12) if not is_new else (0, 4):
+            c.text(LABEL - 10, base - unit * n + 4.5, n, SMALL, t['mute'], anchor='end')
+        c.text(RIGHT, base - unit * 4 - 8, c.copy['limit_line'], SMALL, t['mute'], 400, 'end')
+        c.line(LABEL, base + 0.5, RIGHT, base + 0.5, t['line'])
+        c.line(LABEL, base - unit * 4, RIGHT, base - unit * 4, t['mute'], 1.4, '5 4')
+        c.text(*((LABEL, base - unit * 4 - 12) if is_new else (x(120), base - unit * 12 + 12)), note, BODY, color, 600)
+
+    c.text(PAD, 252 - unit * 12 - 16, c.copy['axis'], SMALL, t['mute'])
+    lane(252, '0.1.0', old, False, c.copy['note_old_1'])
+    end = x(old['timeline'][-1][0]) + 6
+    c.line(end, 252 - unit * 3.2, end, 252, t['bad'], 1.5)
+    c.text(end + 10, 252 - 12, c.copy['stall_note'], BODY, t['bad'])
+    lane(350, '0.1.1', new, True, c.copy['note_new'])
+    for sec in (0, 0.5, 1, 1.5, 2):
+        c.text(x(sec * 1000), 374, f'{sec:g} s', SMALL, t['mute'], anchor={0: 'start', 2: 'end'}.get(sec, 'middle'))
+    return c
+
+
+def startup(t):
+    c = Chart(t, 'startup', 178)
+    before, after = load(OLD, 'startup'), load(NEW, 'startup')
+    assert {r['failed'] for r in before} == {11} and {r['failed'] for r in after} == {0}
+    c.dots(114, '0.3.0', False, 12, 1)
+    c.dots(142, '0.3.1', True, 12, 12)
+    c.key()
+    return c
+
+
+if __name__ == '__main__':
+    for draw in (runs, usage, cancel, limit, startup):
+        for theme, colors in THEMES.items():
+            chart = draw(colors)
+            page = ROOT / f'.{draw.__name__}-{theme}.html'
+            page.write_text('<meta charset="utf-8"><style>body{margin:0}svg{display:block}</style>' + chart.svg())
+            image = ROOT / f'{draw.__name__}-{theme}.png'
+            subprocess.run(
+                [CHROME, '--disable-gpu', '--hide-scrollbars', '--force-device-scale-factor=2', f'--window-size={W},{chart.h}', f'--screenshot={image}', page.as_uri()],
+                capture_output=True, timeout=60, check=True,
+            )
+            page.unlink()
