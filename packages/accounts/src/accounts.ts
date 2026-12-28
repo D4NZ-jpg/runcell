@@ -619,10 +619,7 @@ export function createAccounts<W extends string = string>(
       row =>
         !triedKeys.includes(keyOf(row.id)) &&
         (excludedUntil.get(row.id) ?? 0) <= now &&
-        !isFuture(row.adminPausedUntil) &&
-        ['ready', 'paused'].includes(
-          statusOf({ ...row, unreadableAt: null }).status,
-        ),
+        isUsable({ ...row, unreadableAt: null }),
     );
     // Waiting for a slot of the parent's account is the purpose, so it
     // serves the child even when it is full.

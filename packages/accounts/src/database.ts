@@ -218,18 +218,6 @@ export function openDatabase({
     : [];
   let ensured: Promise<void> | undefined;
 
-  const run = async (
-    sql: string,
-    params: readonly (string | number | null)[] = [],
-  ) => {
-    const client = await pool.connect();
-    try {
-      return (await client.query(sql, params)).rows;
-    } finally {
-      client.release();
-    }
-  };
-
   /** Run a transaction that no other process runs at the same time. */
   const oneAtATime = async <T>(
     name: string,
@@ -309,9 +297,17 @@ export function openDatabase({
       throw error;
     }));
 
-  const query: typeof run = async (sql, params) => {
+  const query = async (
+    sql: string,
+    params: readonly (string | number | null)[] = [],
+  ) => {
     await ensure();
-    return run(sql, params);
+    const client = await pool.connect();
+    try {
+      return (await client.query(sql, params)).rows;
+    } finally {
+      client.release();
+    }
   };
 
   /** Update one account. Returns whether a row changed. */
