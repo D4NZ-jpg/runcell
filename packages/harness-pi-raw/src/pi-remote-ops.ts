@@ -127,7 +127,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
 
   const readBuffer = async (inputPath: string): Promise<Buffer> => {
     const bytes = await options.sandbox.readBinaryFile({
-      path: options.paths.toReadableSandboxPath(inputPath),
+      path: options.paths.toSandboxPath(inputPath),
     });
     if (!bytes) {
       throw new Error(`Path not found: ${inputPath}`);
@@ -171,7 +171,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     inputPath: string = '.',
     limit: number = 500,
   ): Promise<string[]> => {
-    const remotePath = options.paths.toReadableSandboxPath(inputPath);
+    const remotePath = options.paths.toSandboxPath(inputPath);
     const info = await options.sandbox.stat({ path: remotePath });
     if (!info) {
       throw new Error(`Path not found: ${inputPath}`);
@@ -198,7 +198,7 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     inputPath: string = '.',
     limit: number = 1_000,
   ): Promise<string[]> => {
-    const remotePath = options.paths.toReadableSandboxPath(inputPath);
+    const remotePath = options.paths.toSandboxPath(inputPath);
     const result = await runShell(
       [
         `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_FIND_NOT_FOUND__"; exit 2; fi`,
@@ -246,14 +246,11 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       limit?: number;
     },
   ): Promise<string> => {
-    const remotePath = options.paths.toReadableSandboxPath(input.path ?? '.');
+    const remotePath = options.paths.toSandboxPath(input.path ?? '.');
     const relativeTarget = options.paths.toRelativePath(remotePath);
-    const targetPath =
-      relativeTarget.startsWith('../') || path.posix.isAbsolute(relativeTarget)
-        ? remotePath
-        : relativeTarget.startsWith('-')
-          ? `./${relativeTarget}`
-          : relativeTarget;
+    const targetPath = relativeTarget.startsWith('-')
+      ? `./${relativeTarget}`
+      : relativeTarget;
     if (input.glob?.includes('/')) {
       throw new Error(
         'grep glob must be a basename pattern; use path to select a directory and a basename glob such as *.ts.',

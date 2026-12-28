@@ -357,7 +357,6 @@ function startSession(
     sessionId: `extension-runtime-${name}`,
     sandboxSession: createSandboxSession(files, options.unreadable),
     sessionWorkDir: `/sandbox/extension-runtime-${name}`,
-    skills: [],
     settings: { model: 'fake/model', ...settings },
     isResume,
     ...(options.resumeSessionFileName

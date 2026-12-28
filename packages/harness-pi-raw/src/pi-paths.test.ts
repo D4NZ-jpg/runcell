@@ -36,11 +36,7 @@ describe('createPiPathMapper', () => {
   });
 
   it('allows names beginning with two dots without allowing parent escapes', () => {
-    const mapper = createPiPathMapper({
-      hostWorkDir,
-      sandboxWorkDir,
-      readableRoots: [{ sandboxDir: '/skills' }],
-    });
+    const mapper = createPiPathMapper({ hostWorkDir, sandboxWorkDir });
     for (const name of ['..data/config.json', '...notes']) {
       expect(mapper.toSandboxPath(name)).toBe(`${sandboxWorkDir}/${name}`);
       expect(mapper.toSandboxPath(path.join(hostWorkDir, name))).toBe(
@@ -49,20 +45,9 @@ describe('createPiPathMapper', () => {
       expect(mapper.toSandboxPath(`${sandboxWorkDir}/${name}`)).toBe(
         `${sandboxWorkDir}/${name}`,
       );
-      expect(mapper.toReadableSandboxPath(`/skills/${name}`)).toBe(
-        `/skills/${name}`,
-      );
     }
-    for (const name of [
-      '..',
-      '../data/file',
-      `${sandboxWorkDir}/../escape`,
-      '/skills/../escape',
-    ]) {
+    for (const name of ['..', '../data/file', `${sandboxWorkDir}/../escape`]) {
       expect(() => mapper.toSandboxPath(name)).toThrow(/escapes the workspace/);
-      expect(() => mapper.toReadableSandboxPath(name)).toThrow(
-        /escapes the workspace/,
-      );
     }
   });
 
@@ -71,24 +56,6 @@ describe('createPiPathMapper', () => {
     expect(() => mapper.toSandboxPath('../escape.ts')).toThrow(
       /escapes the workspace/,
     );
-  });
-
-  it('allows configured read-only sandbox roots for readable paths', () => {
-    const mapper = createPiPathMapper({
-      hostWorkDir,
-      sandboxWorkDir,
-      readableRoots: [{ sandboxDir: '/home/vercel-sandbox/.agents/skills' }],
-    });
-    expect(
-      mapper.toReadableSandboxPath(
-        '/home/vercel-sandbox/.agents/skills/weather-codes/SKILL.md',
-      ),
-    ).toBe('/home/vercel-sandbox/.agents/skills/weather-codes/SKILL.md');
-    expect(() =>
-      mapper.toSandboxPath(
-        '/home/vercel-sandbox/.agents/skills/weather-codes/SKILL.md',
-      ),
-    ).toThrow(/escapes the workspace/);
   });
 
   it('toRelativePath returns "." for the sandbox root', () => {
