@@ -1396,17 +1396,24 @@ interface DecodedPiContinuation {
   journal: Uint8Array;
 }
 
+/**
+ * Decode a stored journal, or `undefined` when its bytes are damaged. gunzip
+ * accepts a stream cut between two members and ignores a later member whose
+ * first bytes are damaged, so the length must match `journalBytes` too. A
+ * thread written before that field existed has one member and no length.
+ */
 function decodePiContinuation(
   continuation: PiContinuation | undefined,
 ): DecodedPiContinuation | undefined {
   if (!continuation) {
     return undefined;
   }
+  const { resume, journalGz, journalBytes } = continuation;
   try {
-    return {
-      resume: continuation.resume,
-      journal: gunzipFromBase64(continuation.journalGz),
-    };
+    const journal = gunzipFromBase64(journalGz);
+    return journalBytes === undefined || journal.length === journalBytes
+      ? { resume, journal }
+      : undefined;
   } catch {
     return undefined;
   }
