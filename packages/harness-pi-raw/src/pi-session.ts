@@ -704,8 +704,6 @@ export async function createPiSession(
     SessionManager,
     SettingsManager,
   } = pi;
-  // The first load takes seconds and cannot be interrupted.
-  input.abortSignal?.throwIfAborted();
   if (input.isResume) {
     const key = parkKey(input.sessionId, input.resumeSessionFileName);
     const parkedSession = parkedPiSessions.get(key);

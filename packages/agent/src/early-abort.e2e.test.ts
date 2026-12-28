@@ -12,6 +12,7 @@ import { z } from 'zod';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createAgent } from './create-agent.js';
 import { TurnError } from './errors.js';
+import { createVirtualSandbox } from './sandbox-handle.js';
 import { createThread } from './thread.js';
 
 const ENGINE_LOAD_DELAY_MS = 1_000;
@@ -143,8 +144,10 @@ describe('early cancellation (end to end)', { timeout: 30_000 }, () => {
     await import('@ai-sdk/harness/agent');
     await import('@ai-sdk/sandbox-just-bash');
     const provider = await startProvider();
+    const onError = vi.fn();
     const agent = createAgent({
       model: 'local/model',
+      events: { onError },
       pi: { extensions: [provider.extension] },
     });
     expect(engine.loaded).toBe(false);
@@ -155,8 +158,50 @@ describe('early cancellation (end to end)', { timeout: 30_000 }, () => {
 
     expect(engine.loaded).toBe(true);
     expect(provider.requests()).toBe(0);
-    // Session startup failures reject with the original reason, unwrapped.
-    expect(error).toMatchObject({ name: 'TimeoutError' });
+    expect(error).toBeInstanceOf(TurnError);
+    expect((error as TurnError).cause).toMatchObject({ name: 'TimeoutError' });
+    expect(onError.mock.calls).toEqual([[error]]);
+  });
+
+  it("stops a run in the caller's sandbox whose signal is already aborted", async () => {
+    const provider = await startProvider();
+    const onError = vi.fn();
+    const agent = createAgent({
+      model: 'local/model',
+      events: { onError },
+      pi: { extensions: [provider.extension] },
+    });
+    const sandbox = await createVirtualSandbox();
+    cleanups.push(() => sandbox.destroy());
+    const reason = new Error('caller cancelled');
+
+    const error: unknown = await agent
+      .run({ prompt: 'go', signal: AbortSignal.abort(reason), sandbox })
+      .catch((cause: unknown) => cause);
+
+    expect(provider.requests()).toBe(0);
+    expect(error).toBeInstanceOf(TurnError);
+    expect((error as TurnError).cause).toBe(reason);
+    expect(onError.mock.calls).toEqual([[error]]);
+  });
+
+  it('rejects with the abort reason when the signal is aborted before runcell creates the sandbox', async () => {
+    const provider = await startProvider();
+    const onError = vi.fn();
+    const agent = createAgent({
+      model: 'local/model',
+      events: { onError },
+      pi: { extensions: [provider.extension] },
+    });
+    const reason = new Error('caller cancelled');
+
+    const error: unknown = await agent
+      .run({ prompt: 'go', signal: AbortSignal.abort(reason) })
+      .catch((cause: unknown) => cause);
+
+    expect(provider.requests()).toBe(0);
+    expect(error).toBe(reason);
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it('stops a run aborted during session setup', async () => {
