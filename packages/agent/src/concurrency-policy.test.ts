@@ -112,14 +112,8 @@ describe('selectConcurrencyGrants', () => {
         (_, i) => [`b${i}`, 'background'] as [string, string],
       ),
     );
-    expect(selectConcurrencyGrants(limits, new Map(), backlog)).toEqual([
-      'b0',
-      'b1',
-      'b2',
-      'b3',
-      'b4',
-      'b5',
-    ]);
+    const grants = selectConcurrencyGrants(limits, new Map(), backlog);
+    expect(grants).toEqual(['b0', 'b1', 'b2', 'b3', 'b4', 'b5']);
   });
 
   it('gives interactive work its reserved slots while background is saturated', () => {
@@ -137,13 +131,13 @@ describe('selectConcurrencyGrants', () => {
   });
 
   it('does not lend reserved slots when their owner is idle', () => {
-    expect(
-      selectConcurrencyGrants(
-        limits,
-        new Map([['background', 5]]),
-        waiters(['b5', 'background'], ['b6', 'background']),
-      ),
-    ).toEqual(['b5']);
+    const model = resolveConcurrencyLimits({
+      maxConcurrent: 8,
+      workloads: { interactive: { reserved: 2 }, background: {} },
+    });
+    const active = new Map([['background', 5]]);
+    const queue = waiters(['b5', 'background'], ['b6', 'background']);
+    expect(selectConcurrencyGrants(model, active, queue)).toEqual(['b5']);
   });
 
   it('prefers higher priority, then the oldest head of queue', () => {
@@ -172,16 +166,16 @@ describe('selectConcurrencyGrants', () => {
   });
 
   it('does not let a workload at its ceiling block another workload', () => {
-    expect(
-      selectConcurrencyGrants(
-        limits,
-        new Map([
-          ['background', 6],
-          ['interactive', 1],
-        ]),
-        waiters(['b6', 'background'], ['i1', 'interactive']),
-      ),
-    ).toEqual(['i1']);
+    const capped = resolveConcurrencyLimits({
+      maxConcurrent: 3,
+      workloads: { a: { maxConcurrent: 1 }, b: {} },
+    });
+    const active = new Map([
+      ['a', 1],
+      ['b', 1],
+    ]);
+    const queue = waiters(['a1', 'a'], ['b1', 'b']);
+    expect(selectConcurrencyGrants(capped, active, queue)).toEqual(['b1']);
   });
 
   it('never exceeds maxConcurrent', () => {
