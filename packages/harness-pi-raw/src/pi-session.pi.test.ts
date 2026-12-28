@@ -3,14 +3,19 @@
  * registers a scripted in-process provider, so the turn runs Pi's own tool
  * execution order (`tool_execution_start`, extension hooks, `execute`).
  */
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type {
   HarnessV1NetworkSandboxSession,
   HarnessV1StreamPart,
 } from '@ai-sdk/harness';
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
-import { createPiSession } from './pi-session';
+import { createPiSession, loadPiCodingAgent } from './pi-session';
+
+// The first session loads Pi's engine; keep that out of the first test's budget.
+beforeAll(async () => {
+  await loadPiCodingAgent();
+}, 60_000);
 
 function assistantMessage(content: unknown[], stopReason: string) {
   return {

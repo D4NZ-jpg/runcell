@@ -1,7 +1,4 @@
-import {
-  HarnessAgent,
-  type HarnessAgentResumeSessionState,
-} from '@ai-sdk/harness/agent';
+import type { HarnessAgentResumeSessionState } from '@ai-sdk/harness/agent';
 import type { HarnessV1NetworkSandboxSession } from '@ai-sdk/harness';
 import { shellQuote } from './shell.js';
 import { gzipSync, gunzipSync } from 'node:zlib';
@@ -17,10 +14,10 @@ import type {
   StandardJSONSchemaV1,
   StandardSchemaV1,
 } from '@standard-schema/spec';
-import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import {
   createPi,
   getPiSessionUsageTotals,
+  loadPiCodingAgent,
   PI_SILENT_TURN_ABORT_REASON,
   type PiCredentialStore,
   type PiEngineEvent,
@@ -556,6 +553,25 @@ async function runWithHarness(
   }
 }
 
+type HarnessAgentModule = typeof import('@ai-sdk/harness/agent');
+
+let harnessAgentModule: Promise<HarnessAgentModule> | undefined;
+
+/**
+ * `@ai-sdk/harness/agent` pulls in the `ai` SDK and workflow packages; only
+ * runs need it, so it is imported on the first run instead of at import time.
+ * A rejected load is not cached: the next run retries the import.
+ */
+function loadHarnessAgent(): Promise<HarnessAgentModule> {
+  harnessAgentModule ??= import('@ai-sdk/harness/agent').catch(
+    (error: unknown) => {
+      harnessAgentModule = undefined;
+      throw error;
+    },
+  );
+  return harnessAgentModule;
+}
+
 function directCredentials(plan: CredentialPlan): SessionCredentials {
   const [source] = credentialPlanSources(plan);
   if (source?.mode === 'pool') {
@@ -671,7 +687,7 @@ async function runAttemptWithHarness({
     },
   });
 
-  assertFileCredentialsPresent(credentials, runAttempt?.priorUsage);
+  await assertFileCredentialsPresent(credentials, runAttempt?.priorUsage);
 
   const {
     provider: sandboxProvider,
@@ -690,6 +706,8 @@ async function runAttemptWithHarness({
       ? renderThreadContext(threadInternals.messages)
       : undefined;
 
+  const { HarnessAgent } = await loadHarnessAgent();
+
   // The framework wraps the adapter session it hands back from
   // createSession, so Pi's per-session usage totals are read from the
   // adapter session the harness reports at start.
@@ -700,7 +718,7 @@ async function runAttemptWithHarness({
   const harnessAgent = new HarnessAgent({
     id: 'runcell',
     harness: createPi(
-      createPiSettings(
+      await createPiSettings(
         { ...config, credentials },
         runOptions.pi?.thinkingLevel,
         concurrency?.gate,
@@ -1076,16 +1094,18 @@ function failureMessage(error: unknown): string {
  * because this is the failure AI coding agents hit when they configure
  * `credentials: 'local'` without the one-time interactive human login.
  */
-function assertFileCredentialsPresent(
+async function assertFileCredentialsPresent(
   plan: ConcreteCredentialPlan,
   retriedUsage: RunUsage | undefined,
   env: NodeJS.ProcessEnv = process.env,
-): void {
+): Promise<void> {
   if (plan.mode !== 'local' && plan.mode !== 'agentDir') {
     return;
   }
   const dir =
-    plan.mode === 'local' ? (plan.agentDir ?? getAgentDir()) : plan.path;
+    plan.mode === 'local'
+      ? (plan.agentDir ?? (await loadPiCodingAgent()).getAgentDir())
+      : plan.path;
   const authFile = path.join(dir, 'auth.json');
   if (existsSync(authFile)) {
     return;
@@ -2180,7 +2200,7 @@ function isFileChangePayload(
   );
 }
 
-function createPiSettings(
+async function createPiSettings(
   config: Omit<ResolvedAgentConfig, 'credentials'> & {
     credentials: SessionCredentials;
   },
@@ -2191,7 +2211,7 @@ function createPiSettings(
   onProviderResponse?: CredentialLease['onResponse'],
   onAnswered?: () => void,
   onSessionStart?: PiHarnessSettings['onSessionStart'],
-): PiHarnessSettings {
+): Promise<PiHarnessSettings> {
   const { credentials, model, systemPrompt, extensions } = config;
   const thinkingLevel = runThinkingLevel ?? config.thinkingLevel;
   // A WebSocket reports no responses, so a pool that observes them gets SSE
@@ -2296,7 +2316,11 @@ function createPiSettings(
       return { ...base, auth: { apiKeys: credentials.keys } };
 
     case 'local':
-      return { ...base, agentDir: credentials.agentDir ?? getAgentDir() };
+      return {
+        ...base,
+        agentDir:
+          credentials.agentDir ?? (await loadPiCodingAgent()).getAgentDir(),
+      };
 
     case 'agentDir':
       return { ...base, agentDir: credentials.path };

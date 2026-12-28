@@ -1315,6 +1315,33 @@ describe('defaultRuntime', () => {
     ]);
   });
 
+  it('loads the engine packages on the first run, not at import', async () => {
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [];
+      },
+    ]);
+    vi.stubEnv('ANTHROPIC_API_KEY', 'env-key');
+
+    await import('./index.js');
+    expect(state.loads).toEqual([]);
+
+    const runtime = await loadRuntime();
+    const result = await runtime.run(
+      createRuntimeInput(z.object({ ok: z.boolean() }), {
+        config: { credentials: { mode: 'local' } },
+      }),
+    );
+
+    expect(result.data).toEqual({ ok: true });
+    expect([...state.loads].sort()).toEqual([
+      '@ai-sdk/harness/agent',
+      '@ai-sdk/sandbox-just-bash',
+      '@earendil-works/pi-coding-agent',
+    ]);
+  });
+
   it('fails fast with guidance when file credentials are absent', async () => {
     // Clear every provider variable the env passthrough would accept.
     for (const key of Object.keys(process.env)) {
@@ -4424,87 +4451,94 @@ function installRuntimeMocks(scripts: StreamScript[] = []): TestState {
     scripts: [...scripts],
     sessionUsageTotals: new Map(),
     createSessionError: undefined,
+    loads: [],
   };
 
-  vi.doMock('@ai-sdk/harness/agent', () => ({
-    HarnessAgent: class MockHarnessAgent implements TestHarnessAgent {
-      readonly settings: HarnessSettings;
-      readonly streamCalls: StreamInput[] = [];
-      session: TestHarnessSession | undefined;
+  vi.doMock('@ai-sdk/harness/agent', () => {
+    state.loads.push('@ai-sdk/harness/agent');
+    return {
+      HarnessAgent: class MockHarnessAgent implements TestHarnessAgent {
+        readonly settings: HarnessSettings;
+        readonly streamCalls: StreamInput[] = [];
+        session: TestHarnessSession | undefined;
 
-      constructor(settings: HarnessSettings) {
-        this.settings = settings;
-        state.instances.push(this);
-      }
+        constructor(settings: HarnessSettings) {
+          this.settings = settings;
+          state.instances.push(this);
+        }
 
-      async createSession(
-        options: CreateSessionOptions,
-      ): Promise<TestHarnessSession> {
-        if (state.createSessionError !== undefined) {
-          // Deliberately support arbitrary harness initialization rejections.
-          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-          return Promise.reject(state.createSessionError);
-        }
-        const session = new TestHarnessSession(
-          options.sessionId ?? 'test-session',
-        );
-        const seededTotals = state.sessionUsageTotals.get(session.sessionId);
-        if (seededTotals) {
-          state.sessionUsageTotals.delete(session.sessionId);
-          state.sessionUsageTotals.set(session, seededTotals);
-        }
-        this.session = session;
-        // The real framework wraps the adapter session; here the test session
-        // stands in for both, so the adapter hook reports it directly.
-        this.settings.harness.settings.onSessionStart?.(session);
-        if (this.settings.sandboxConfig?.onSession) {
-          const request: SandboxSessionRequest = {
-            session: state.sandboxSession,
-            sessionWorkDir: '/work',
-          };
-          if (options.abortSignal) {
-            request.abortSignal = options.abortSignal;
+        async createSession(
+          options: CreateSessionOptions,
+        ): Promise<TestHarnessSession> {
+          if (state.createSessionError !== undefined) {
+            // Deliberately support arbitrary harness initialization rejections.
+            // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+            return Promise.reject(state.createSessionError);
           }
-          await this.settings.sandboxConfig.onSession(request);
+          const session = new TestHarnessSession(
+            options.sessionId ?? 'test-session',
+          );
+          const seededTotals = state.sessionUsageTotals.get(session.sessionId);
+          if (seededTotals) {
+            state.sessionUsageTotals.delete(session.sessionId);
+            state.sessionUsageTotals.set(session, seededTotals);
+          }
+          this.session = session;
+          // The real framework wraps the adapter session; here the test session
+          // stands in for both, so the adapter hook reports it directly.
+          this.settings.harness.settings.onSessionStart?.(session);
+          if (this.settings.sandboxConfig?.onSession) {
+            const request: SandboxSessionRequest = {
+              session: state.sandboxSession,
+              sessionWorkDir: '/work',
+            };
+            if (options.abortSignal) {
+              request.abortSignal = options.abortSignal;
+            }
+            await this.settings.sandboxConfig.onSession(request);
+          }
+          return session;
         }
-        return session;
-      }
 
-      stream(
-        input: StreamInput,
-      ): Promise<{ stream: AsyncIterable<StreamPart> }> {
-        this.streamCalls.push(input);
-        const script = state.scripts.shift();
-        const output = script?.(this, input) ?? [];
-        const stream = isAsyncIterable(output)
-          ? output
-          : toAsyncIterable(output);
-        return Promise.resolve({ stream });
-      }
-
-      submit(input: unknown): void {
-        void this.submitAsync(input);
-      }
-
-      async submitAsync(input: unknown): Promise<void> {
-        const submitResult = this.settings.tools['submitResult'];
-        expect(submitResult).toBeDefined();
-        try {
-          await submitResult?.execute(input, { toolCallId: 'submit' });
-        } catch {
-          // Harness turns tool execution failures into tool-error results so
-          // the model can correct the call in the same turn.
+        stream(
+          input: StreamInput,
+        ): Promise<{ stream: AsyncIterable<StreamPart> }> {
+          this.streamCalls.push(input);
+          const script = state.scripts.shift();
+          const output = script?.(this, input) ?? [];
+          const stream = isAsyncIterable(output)
+            ? output
+            : toAsyncIterable(output);
+          return Promise.resolve({ stream });
         }
-      }
-    },
-  }));
 
-  vi.doMock('@ai-sdk/sandbox-just-bash', () => ({
-    createJustBashNetworkSandboxSession(settings?: SandboxSettings) {
-      state.sandboxSettings.push(settings);
-      return Promise.resolve(state.sandboxSession);
-    },
-  }));
+        submit(input: unknown): void {
+          void this.submitAsync(input);
+        }
+
+        async submitAsync(input: unknown): Promise<void> {
+          const submitResult = this.settings.tools['submitResult'];
+          expect(submitResult).toBeDefined();
+          try {
+            await submitResult?.execute(input, { toolCallId: 'submit' });
+          } catch {
+            // Harness turns tool execution failures into tool-error results so
+            // the model can correct the call in the same turn.
+          }
+        }
+      },
+    };
+  });
+
+  vi.doMock('@ai-sdk/sandbox-just-bash', () => {
+    state.loads.push('@ai-sdk/sandbox-just-bash');
+    return {
+      createJustBashNetworkSandboxSession(settings?: SandboxSettings) {
+        state.sandboxSettings.push(settings);
+        return Promise.resolve(state.sandboxSession);
+      },
+    };
+  });
 
   vi.doMock('@local/harness-pi-raw', () => ({
     PI_SILENT_TURN_ABORT_REASON: Symbol.for('runcell.pi.silent-turn-abort'),
@@ -4515,13 +4549,17 @@ function installRuntimeMocks(scripts: StreamScript[] = []): TestState {
     getPiSessionUsageTotals(session: TestHarnessSession) {
       return state.sessionUsageTotals.get(session);
     },
+    loadPiCodingAgent: () => import('@earendil-works/pi-coding-agent'),
   }));
 
-  vi.doMock('@earendil-works/pi-coding-agent', () => ({
-    getAgentDir() {
-      return '/agent-dir';
-    },
-  }));
+  vi.doMock('@earendil-works/pi-coding-agent', () => {
+    state.loads.push('@earendil-works/pi-coding-agent');
+    return {
+      getAgentDir() {
+        return '/agent-dir';
+      },
+    };
+  });
 
   return state;
 }
@@ -4578,6 +4616,8 @@ interface TestState {
   /** Mocked adapter usage totals, keyed by exact session object after init. */
   sessionUsageTotals: Map<TestHarnessSession | string, SessionUsageTotals>;
   createSessionError: unknown;
+  /** Mocked engine packages, in the order their mock factories ran. */
+  loads: string[];
 }
 
 interface SessionUsageTotals {
