@@ -28,6 +28,7 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import {
   DefaultResourceLoader,
   SessionManager,
+  SettingsManager,
 } from '@earendil-works/pi-coding-agent';
 
 type DefaultResourceLoaderOptions = ConstructorParameters<
@@ -110,22 +111,7 @@ vi.mock('@earendil-works/pi-coding-agent', async () => {
         getSessionFile: () => undefined,
       })),
     },
-    SettingsManager: {
-      inMemory: vi.fn(() => {
-        let cacheWarming = 'streaming';
-        let httpIdleTimeoutMs = 300_000;
-        return {
-          getCacheWarmingMode: () => cacheWarming,
-          setCacheWarmingMode: (mode: string) => {
-            cacheWarming = mode;
-          },
-          getHttpIdleTimeoutMs: () => httpIdleTimeoutMs,
-          setHttpIdleTimeoutMs: (next: number) => {
-            httpIdleTimeoutMs = next;
-          },
-        };
-      }),
-    },
+    SettingsManager: actual.SettingsManager,
   };
 });
 
@@ -444,9 +430,11 @@ describe('createPiSession', () => {
       phase: 'start',
       reason: 'threshold',
     });
+    const defaultCacheWarming = SettingsManager.inMemory().getCacheWarmingMode();
+    expect(defaultCacheWarming).not.toBe('off');
     expect(
       piMock.createAgentSession.mock.calls[0]?.[0].settingsManager.getCacheWarmingMode(),
-    ).toBe('streaming');
+    ).toBe(defaultCacheWarming);
     expect(piMock.session.agent.streamFunction).toBe(streamFunction);
     await session.doDestroy();
   });

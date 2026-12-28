@@ -23,10 +23,6 @@ export type {
   PiThinkingLevel,
   PiTransport,
 } from './pi-session';
-export {
-  PI_PROVIDER_REQUEST_DENIED_MESSAGE,
-  PiProviderRequestDeniedError,
-} from './pi-provider-gate';
 export type {
   PiProviderRequestGate,
   PiProviderRequestEvent,
