@@ -17,7 +17,6 @@ import type {
   HarnessV1PromptControl,
   HarnessV1PromptTurnOptions,
   HarnessV1NetworkSandboxSession,
-  HarnessV1PermissionMode,
   HarnessV1ResumeSessionState,
   HarnessV1Session,
   HarnessV1StreamPart,
@@ -336,18 +335,6 @@ const NATIVE_TO_COMMON: Readonly<Record<string, string>> = {
   find: 'glob',
 };
 
-const PI_NATIVE_TOOL_KINDS: Readonly<
-  Record<(typeof PI_NATIVE_BUILTIN_NAMES)[number], 'readonly' | 'edit' | 'bash'>
-> = {
-  read: 'readonly',
-  write: 'edit',
-  edit: 'edit',
-  bash: 'bash',
-  grep: 'readonly',
-  find: 'readonly',
-  ls: 'readonly',
-};
-
 /**
  * pi-ai's `CredentialStore` contract, extracted from `ModelRuntime.create`
  * options so downstream packages type against Pi's SDK surface without a
@@ -426,7 +413,6 @@ export interface CreatePiSessionInput {
   readonly sessionWorkDir: string;
   readonly settings: PiSessionSettings;
   readonly isResume: boolean;
-  readonly permissionMode?: HarnessV1PermissionMode;
   readonly resumeSessionFileName?: string;
   readonly abortSignal?: AbortSignal;
 }
@@ -447,10 +433,6 @@ const DUPLICATE_TOOL_CALL_RESULT: HostToolResult = {
 
 interface PendingToolResult {
   resolve: (value: HostToolResult) => void;
-}
-
-interface PendingToolApproval {
-  resolve: (value: { approved: boolean; reason?: string }) => void;
 }
 
 interface ActivePiTurn {
@@ -653,7 +635,6 @@ export async function createPiSession(
     'restricted' in input.sandboxSession
       ? input.sandboxSession.restricted()
       : input.sandboxSession;
-  const permissionMode = input.permissionMode ?? 'allow-all';
 
   // Constructed up front (the mount happens mid-acquisition below) so a
   // failed init can always unwind the process-global fs patches a partial
@@ -934,7 +915,6 @@ export async function createPiSession(
    * without running.
    */
   const earlyToolResults = new Map<string, HostToolResult>();
-  const pendingToolApprovals = new Map<string, PendingToolApproval>();
 
   // Emit channel set at the start of every doPromptTurn and cleared on end.
   let currentEmit: ((part: HarnessV1StreamPart) => void) | undefined;
@@ -964,13 +944,6 @@ export async function createPiSession(
     }
     pendingToolResults.clear();
     earlyToolResults.clear();
-  }
-
-  function settlePendingToolApprovals(reason: string): void {
-    for (const pending of pendingToolApprovals.values()) {
-      pending.resolve({ approved: false, reason });
-    }
-    pendingToolApprovals.clear();
   }
 
   function isDuplicateToolCall(toolCallId: string): boolean {
@@ -1083,42 +1056,11 @@ export async function createPiSession(
         }
         pending.resolve(result);
       },
-      async submitToolApproval(args) {
-        const pending = pendingToolApprovals.get(args.approvalId);
-        if (!pending) return;
-        pendingToolApprovals.delete(args.approvalId);
-        pending.resolve({
-          approved: args.approved,
-          reason: args.reason,
-        });
-      },
       async submitUserMessage(text) {
         await piSession?.steer(text);
       },
       done: input.done,
     };
-  }
-
-  async function requestBuiltinToolApproval(args: {
-    toolCallId: string;
-    nativeName: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
-  }): Promise<{ approved: boolean; reason?: string }> {
-    if (
-      !piBuiltinToolRequiresApproval({
-        permissionMode,
-        kind: PI_NATIVE_TOOL_KINDS[args.nativeName],
-      })
-    ) {
-      return { approved: true };
-    }
-    currentEmit?.({
-      type: 'tool-approval-request',
-      approvalId: args.toolCallId,
-      toolCallId: args.toolCallId,
-    });
-    return new Promise(resolve => {
-      pendingToolApprovals.set(args.toolCallId, { resolve });
-    });
   }
 
   function buildToolDefinitions(userTools: ReadonlyArray<HarnessV1ToolSpec>): {
@@ -1130,7 +1072,6 @@ export async function createPiSession(
         buildBuiltinToolDefinition({
           native,
           remoteOps,
-          requestApproval: requestBuiltinToolApproval,
           pi,
         }),
       ),
@@ -1564,7 +1505,6 @@ export async function createPiSession(
     stopped = true;
     parkedPiSessions.delete(parkKey(input.sessionId, sessionFileName));
     settlePendingToolResults('Pi session stopped');
-    settlePendingToolApprovals('Pi session stopped');
 
     // Persist the Pi session file into the sandbox so a future process
     // can pick it up after `provider.resumeSession({ sessionId })` reattaches.
@@ -1691,7 +1631,6 @@ export async function createPiSession(
         stopped = true;
         parkedPiSessions.delete(parkKey(input.sessionId, sessionFileName));
         settlePendingToolResults('Pi session stopped');
-        settlePendingToolApprovals('Pi session stopped');
       }
       // Stop sets `stopped` before it persists the journal; a sandbox write
       // that never resolves must not keep the host resources until exit.
@@ -1728,10 +1667,7 @@ export async function createPiSession(
       if (stopped) {
         throw new Error('Pi session has been stopped.');
       }
-      if (
-        activeTurn != null &&
-        (pendingToolResults.size > 0 || pendingToolApprovals.size > 0)
-      ) {
+      if (activeTurn != null && pendingToolResults.size > 0) {
         parkPiSession(parkKey(input.sessionId, sessionFileName), sessionImpl);
         if (sessionFileName) {
           try {
@@ -1777,7 +1713,6 @@ export async function createPiSession(
       stopped = true;
       parkedPiSessions.delete(parkKey(input.sessionId, sessionFileName));
       settlePendingToolResults('Pi session suspended');
-      settlePendingToolApprovals('Pi session suspended');
       await releaseLocalResources();
 
       return {
@@ -2003,43 +1938,9 @@ function readImageToolResult(
   };
 }
 
-async function maybeDenyPiBuiltinTool(input: {
-  toolCallId: string;
-  nativeName: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
-  requestApproval: (args: {
-    toolCallId: string;
-    nativeName: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
-  }) => Promise<{ approved: boolean; reason?: string }>;
-}): Promise<AgentToolResult<unknown> | undefined> {
-  const decision = await input.requestApproval({
-    toolCallId: input.toolCallId,
-    nativeName: input.nativeName,
-  });
-  if (decision.approved) return undefined;
-  return asPiToolResult(
-    serializeToolOutput({
-      type: 'execution-denied',
-      reason: decision.reason,
-    }),
-  );
-}
-
-function piBuiltinToolRequiresApproval(input: {
-  permissionMode: HarnessV1PermissionMode;
-  kind: 'readonly' | 'edit' | 'bash';
-}): boolean {
-  if (input.permissionMode === 'allow-all') return false;
-  if (input.permissionMode === 'allow-edits') return input.kind === 'bash';
-  return input.kind === 'edit' || input.kind === 'bash';
-}
-
 function buildBuiltinToolDefinition(input: {
   native: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
   remoteOps: PiRemoteOps;
-  requestApproval: (args: {
-    toolCallId: string;
-    nativeName: (typeof PI_NATIVE_BUILTIN_NAMES)[number];
-  }) => Promise<{ approved: boolean; reason?: string }>;
   pi: PiCodingAgentModule;
 }): ToolDefinition {
   const { defineTool, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } = input.pi;
@@ -2060,13 +1961,7 @@ function buildBuiltinToolDefinition(input: {
             Type.Number({ description: 'Maximum number of lines to read.' }),
           ),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'read',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           const buffer = await input.remoteOps.readBuffer(params.file_path);
           const imageMimeType = detectImageMimeType(buffer);
           if (imageMimeType) return readImageToolResult(buffer, imageMimeType);
@@ -2090,13 +1985,7 @@ function buildBuiltinToolDefinition(input: {
           file_path: Type.String(),
           content: Type.String(),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'write',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           await input.remoteOps.writeFile(params.file_path, params.content);
           return asPiToolResult(`Wrote ${params.file_path}`);
         },
@@ -2111,13 +2000,7 @@ function buildBuiltinToolDefinition(input: {
           old_string: Type.String(),
           new_string: Type.String(),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'edit',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           await input.remoteOps.editFile(
             params.file_path,
             params.old_string,
@@ -2137,13 +2020,7 @@ function buildBuiltinToolDefinition(input: {
             Type.Number({ description: 'Timeout in seconds.' }),
           ),
         }),
-        async execute(toolCallId, params, signal) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'bash',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params, signal) {
           const chunks: Buffer[] = [];
           const result = await input.remoteOps.exec(params.command, '.', {
             onData(data) {
@@ -2173,13 +2050,7 @@ function buildBuiltinToolDefinition(input: {
           context: Type.Optional(Type.Number()),
           limit: Type.Optional(Type.Number()),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'grep',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           const out = await input.remoteOps.grepFiles(params.pattern, params);
           return asPiToolResult(out);
         },
@@ -2194,13 +2065,7 @@ function buildBuiltinToolDefinition(input: {
           path: Type.Optional(Type.String()),
           limit: Type.Optional(Type.Number()),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'find',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           const matches = await input.remoteOps.findFiles(
             params.pattern,
             params.path ?? '.',
@@ -2218,13 +2083,7 @@ function buildBuiltinToolDefinition(input: {
           path: Type.Optional(Type.String()),
           limit: Type.Optional(Type.Number()),
         }),
-        async execute(toolCallId, params) {
-          const denied = await maybeDenyPiBuiltinTool({
-            toolCallId,
-            nativeName: 'ls',
-            requestApproval: input.requestApproval,
-          });
-          if (denied) return denied;
+        async execute(_toolCallId, params) {
           const entries = await input.remoteOps.listDirectory(
             params.path ?? '.',
             params.limit ?? 500,
