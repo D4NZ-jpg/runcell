@@ -421,12 +421,19 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     const abort = new AbortController();
     const sandboxSession = createSandboxSession();
     const onProviderRequest = vi.fn();
-    const session = await startSession(
-      'pi-abort-setup',
-      [fakeProvider([{ id: 'call-0', name: 'ping' }])],
-      { sandboxSession, onProviderRequest },
-    );
-    // The turn's workspace sync is a sandbox command; cancel while it runs.
+    const session = await startSession('pi-abort-setup', [fakeProvider([], 0)], {
+      sandboxSession,
+      onProviderRequest,
+    });
+    const first = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      skills: [],
+      emit: () => undefined,
+    });
+    await first.done;
+    onProviderRequest.mockClear();
+    // A later turn syncs the workspace with a sandbox command; cancel then.
     vi.mocked(sandboxSession.run).mockImplementationOnce(async () => {
       abort.abort(new Error('caller cancelled'));
       return { stdout: '', stderr: '', exitCode: 0 };

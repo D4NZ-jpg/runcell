@@ -84,6 +84,14 @@ import { syncHostWorkspaceFromSandbox } from './pi-workspace-mirror';
 const parkedPiSessions = new Map<string, PiHarnessSession>();
 
 /*
+ * Extension runtimes already handed to a Pi session. Disposing that session
+ * invalidates its runtime for good, and only `resourceLoader.reload()` makes a
+ * new one, so a loader still holding one of these must reload before the next
+ * build. Module-level because a caller-supplied loader can serve many sessions.
+ */
+const boundExtensionRuntimes = new WeakSet<object>();
+
+/*
  * Parked sessions hold live resources (VFS mount, host tmpdir, live Pi
  * session), so a session that is never resumed would otherwise leak for the
  * process lifetime. Cap the park and evict + destroy the oldest entry on
@@ -263,27 +271,35 @@ async function emitPiSessionShutdown(
  * from under the others; the last release removes it from disk. A lease taken
  * while that removal is still running must wait for it before it populates
  * the tree again, or the removal deletes the new run's mirror.
+ *
+ * `mirrorVersion` counts changes to the shared workspace mirror. A session
+ * whose own sync finds nothing to copy may still have to reload, because
+ * another session copied the change first.
  */
-const hostRootLeases = new Map<string, number>();
+interface HostRootState {
+  leases: number;
+  mirrorVersion: number;
+}
+const hostRootStates = new Map<string, HostRootState>();
 const hostRootRemovals = new Map<string, Promise<void>>();
 
 function acquireHostRootLease(hostRoot: string): {
+  state: HostRootState;
   ready: Promise<void>;
   release: () => Promise<void>;
 } {
-  hostRootLeases.set(hostRoot, (hostRootLeases.get(hostRoot) ?? 0) + 1);
+  const state = hostRootStates.get(hostRoot) ?? { leases: 0, mirrorVersion: 0 };
+  hostRootStates.set(hostRoot, state);
+  state.leases += 1;
   const ready =
     hostRootRemovals.get(hostRoot)?.catch(() => {}) ?? Promise.resolve();
   let released = false;
   const release = async () => {
     if (released) return;
     released = true;
-    const refs = hostRootLeases.get(hostRoot)! - 1;
-    if (refs > 0) {
-      hostRootLeases.set(hostRoot, refs);
-      return;
-    }
-    hostRootLeases.delete(hostRoot);
+    state.leases -= 1;
+    if (state.leases > 0) return;
+    hostRootStates.delete(hostRoot);
     const removal = rm(hostRoot, { recursive: true, force: true });
     hostRootRemovals.set(hostRoot, removal);
     try {
@@ -294,7 +310,7 @@ function acquireHostRootLease(hostRoot: string): {
       }
     }
   };
-  return { ready, release };
+  return { state, ready, release };
 }
 
 /**
@@ -717,7 +733,11 @@ export async function createPiSession(
     ? path.resolve(input.settings.agentDir)
     : path.join(hostRoot, 'agent');
   const hostSessionDir = path.join(hostRoot, 'sessions');
-  const { ready: hostRootReady, release: releaseHostRoot } =
+  const {
+    state: hostRootState,
+    ready: hostRootReady,
+    release: releaseHostRoot,
+  } =
     acquireHostRootLease(hostRoot);
   // Read per request: a parked session can be handed a new run's gate.
   const gateHolder = {
@@ -748,6 +768,19 @@ export async function createPiSession(
   // failed init can always unwind the process-global fs patches a partial
   // acquisition may have installed.
   const workspaceVfs = new PiWorkspaceVfs();
+
+  const syncHostWorkspace = () =>
+    syncHostWorkspaceFromSandbox({
+      sandbox,
+      sandboxWorkDir: input.sessionWorkDir,
+      hostWorkDir,
+      onChange: () => {
+        hostRootState.mirrorVersion += 1;
+      },
+    });
+  // The mirror version Pi's resources were last loaded from. Recorded only
+  // after a reload succeeds, so a failed one is retried on the next turn.
+  let loadedMirrorVersion = hostRootState.mirrorVersion;
 
   const acquireSessionResources = async () => {
     await hostRootReady;
@@ -796,11 +829,8 @@ export async function createPiSession(
 
     // Snapshot sandbox state into the host mirror BEFORE the VFS goes live so
     // Pi sees the workspace as soon as it boots.
-    await syncHostWorkspaceFromSandbox({
-      sandbox,
-      sandboxWorkDir: input.sessionWorkDir,
-      hostWorkDir,
-    });
+    await syncHostWorkspace();
+    loadedMirrorVersion = hostRootState.mirrorVersion;
 
     // Mount only the workspace: the model's view of the workspace lives at
     // `sessionWorkDir` and is backed by `hostWorkDir`. The agent and session
@@ -1014,6 +1044,13 @@ export async function createPiSession(
   let lastToolsSignature: string | undefined;
   let sessionFileName: string | undefined;
   let stopped = false;
+  /*
+   * `acquireSessionResources` just mirrored the sandbox workspace and loaded
+   * Pi's resources, and nothing runs in the sandbox before the first turn, so
+   * that turn skips the sync. Cleared once a turn starts: from then on a tool
+   * may have written `.pi/`, `.agents/`, or `AGENTS.md`.
+   */
+  let mirrorFresh = true;
   /*
    * Set by `doSuspendTurn` before it aborts the in-flight host turn at a slice
    * boundary. The turn's catch settles silently when this is set, so the stream
@@ -1319,6 +1356,7 @@ export async function createPiSession(
               : undefined,
           );
 
+    boundExtensionRuntimes.add(resourceLoader.getExtensions().runtime);
     const { session } = await createAgentSession({
       cwd: sessionWorkDir,
       agentDir: hostAgentDir,
@@ -1419,17 +1457,27 @@ export async function createPiSession(
     const userTools = turnOpts.tools;
     const signature = JSON.stringify(userTools.map(t => t.name).sort());
     const needsRebuild = piSession == null || signature !== lastToolsSignature;
+
+    if (mirrorFresh) {
+      mirrorFresh = false;
+    } else {
+      await syncHostWorkspace();
+    }
+    const { mirrorVersion } = hostRootState;
+    if (
+      mirrorVersion !== loadedMirrorVersion ||
+      (needsRebuild &&
+        boundExtensionRuntimes.has(resourceLoader.getExtensions().runtime))
+    ) {
+      await resourceLoader.reload();
+      loadedMirrorVersion = mirrorVersion;
+    }
+
     if (needsRebuild) {
       await rebuildPiSession(userTools, piSession == null);
       lastToolsSignature = signature;
     }
 
-    await resourceLoader.reload();
-    await syncHostWorkspaceFromSandbox({
-      sandbox,
-      sandboxWorkDir: input.sessionWorkDir,
-      hostWorkDir,
-    });
     /*
      * The abort listener is installed on the prompt control, after setup. A
      * signal aborted during the remote calls above would otherwise never

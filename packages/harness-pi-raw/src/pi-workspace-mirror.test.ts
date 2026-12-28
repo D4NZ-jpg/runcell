@@ -401,6 +401,60 @@ describe('syncHostWorkspaceFromSandbox', () => {
     );
   });
 
+  it('reports whether the host mirror changed', async () => {
+    const sync = async (remoteListing: {
+      directories: string[];
+      files: Record<string, string>;
+    }) => {
+      const onChange = vi.fn();
+      await syncHostWorkspaceFromSandbox({
+        sandbox: makeSandbox(remoteListing).sandbox,
+        sandboxWorkDir,
+        hostWorkDir,
+        onChange,
+      });
+      return onChange.mock.calls.length > 0;
+    };
+
+    // Empty on both sides.
+    await expect(sync({ directories: [], files: {} })).resolves.toBe(false);
+
+    // New file.
+    await expect(
+      sync({ directories: [], files: { 'AGENTS.md': '# v1' } }),
+    ).resolves.toBe(true);
+    // Same content again.
+    await expect(
+      sync({ directories: [], files: { 'AGENTS.md': '# v1' } }),
+    ).resolves.toBe(false);
+    // Rewritten content.
+    await expect(
+      sync({ directories: [], files: { 'AGENTS.md': '# v2' } }),
+    ).resolves.toBe(true);
+
+    // New (empty) config directory.
+    await expect(
+      sync({
+        directories: ['.pi', '.pi/skills'],
+        files: { 'AGENTS.md': '# v2' },
+      }),
+    ).resolves.toBe(true);
+    await expect(
+      sync({
+        directories: ['.pi', '.pi/skills'],
+        files: { 'AGENTS.md': '# v2' },
+      }),
+    ).resolves.toBe(false);
+
+    // Directory removed remotely.
+    await expect(
+      sync({ directories: [], files: { 'AGENTS.md': '# v2' } }),
+    ).resolves.toBe(true);
+    // File removed remotely.
+    await expect(sync({ directories: [], files: {} })).resolves.toBe(true);
+    expect(existsSync(path.join(hostWorkDir, 'AGENTS.md'))).toBe(false);
+  });
+
   describe('with the virtual sandbox', () => {
     it('mirrors .pi and .agents skills and the context file', async () => {
       const sandbox = await createJustBashNetworkSandboxSession();

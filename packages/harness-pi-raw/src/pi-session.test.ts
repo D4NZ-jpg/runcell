@@ -1613,29 +1613,24 @@ describe('createPiSession', () => {
 
   it('starts no prompt when the turn is cancelled during setup', async () => {
     const controller = new AbortController();
-    const reload = vi.fn(async () => {});
-    const resourceLoader = {
-      reload,
-      getExtensions: () => ({
-        runtime: { pendingProviderRegistrations: [] },
-        errors: [],
-        extensions: [],
-      }),
-    } as unknown as ResourceLoader;
+    const resourceLoader = createResourceLoader(async () => {});
+    const getExtensions = vi.spyOn(resourceLoader, 'getExtensions');
     piMock.session = createPiAgentSession();
+    const sandbox = createSandboxSession();
     const session = await createPiSession({
       sessionId: 'session-abort-setup',
-      sandboxSession: createSandboxSession(),
+      sandboxSession: sandbox,
       sessionWorkDir: '/sandbox/work-abort-setup',
       skills: [],
       settings: { resourceLoader },
       isResume: false,
     });
-    // The per-turn reload is a remote call on a hosted sandbox; the caller
-    // cancels while it is in flight.
+    // The caller cancels while the first turn builds its Pi session.
     const reason = new Error('caller cancelled');
-    reload.mockImplementationOnce(async () => {
+    const extensions = resourceLoader.getExtensions();
+    getExtensions.mockImplementationOnce(() => {
       controller.abort(reason);
+      return extensions;
     });
     const emit = vi.fn();
 
@@ -1676,6 +1671,22 @@ describe('createPiSession', () => {
     });
     await next.done;
     expect(vi.mocked(piMock.session.prompt).mock.calls[1]?.[0]).toBe('again');
+
+    // Later turns sync the workspace first, a remote call on a hosted sandbox.
+    const later = new AbortController();
+    vi.mocked(sandbox.run).mockImplementationOnce(async () => {
+      later.abort(reason);
+      return { stdout: 'directories\0files\0', stderr: '', exitCode: 0 };
+    });
+    const interrupted = await session.doPromptTurn({
+      prompt: 'too late',
+      tools: [],
+      emit: vi.fn(),
+      abortSignal: later.signal,
+    });
+    await interrupted.done;
+    expect(later.signal.aborted).toBe(true);
+    expect(piMock.session.prompt).toHaveBeenCalledTimes(2);
     await session.doDestroy();
   });
 
@@ -1921,6 +1932,144 @@ describe('createPiSession', () => {
       content: [{ type: 'text', text: JSON.stringify(lookAlike) }],
       details: undefined,
     });
+  });
+
+  it('skips the duplicate resource reload and workspace sync on the first turn', async () => {
+    piMock.session = createPiAgentSession();
+    const sandbox = createSandboxSession();
+    const reload = vi.fn(async () => {});
+    const session = await createPiSession({
+      sessionId: 'session-fresh-resources',
+      sandboxSession: sandbox,
+      sessionWorkDir: '/sandbox/fresh-resources',
+      skills: [],
+      settings: { resourceLoader: createResourceLoader(reload) },
+      isResume: false,
+    });
+    // Acquisition mirrored the workspace (one sandbox `find` round trip) and
+    // loaded Pi's resources once.
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(sandbox.run).toHaveBeenCalledTimes(1);
+
+    const control = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      emit: vi.fn(),
+    });
+    await control.done;
+
+    // Nothing ran in the sandbox in between: neither is repeated.
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(sandbox.run).toHaveBeenCalledTimes(1);
+    await session.doDestroy();
+  });
+
+  it('re-syncs later turns and reloads only when a tool changed the Pi config', async () => {
+    piMock.session = createPiAgentSession();
+    const sandbox = createSandboxSession();
+    const reload = vi.fn(async () => {});
+    const sessionId = 'session-mid-session-config';
+    const hostWorkDir = path.join(
+      tmpdir(),
+      'ai-sdk-harness',
+      'pi',
+      sessionId,
+      'workspace',
+    );
+    const session = await createPiSession({
+      sessionId,
+      sandboxSession: sandbox,
+      sessionWorkDir: '/sandbox/mid-session-config',
+      skills: [],
+      settings: { resourceLoader: createResourceLoader(reload) },
+      isResume: false,
+    });
+    const turn = async () => {
+      const control = await session.doPromptTurn({
+        prompt: 'go',
+        tools: [],
+        emit: vi.fn(),
+      });
+      await control.done;
+    };
+
+    await turn();
+    expect(sandbox.run).toHaveBeenCalledTimes(1);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // A tool wrote AGENTS.md during the first turn.
+    vi.mocked(sandbox.run).mockResolvedValue({
+      stdout: 'directories\0files\0AGENTS.md\0',
+      stderr: '',
+      exitCode: 0,
+    });
+    vi.mocked(sandbox.readBinaryFile).mockResolvedValue(
+      Buffer.from('# Written mid-session'),
+    );
+    await turn();
+    expect(sandbox.run).toHaveBeenCalledTimes(2);
+    expect(fs.readFileSync(path.join(hostWorkDir, 'AGENTS.md'), 'utf8')).toBe(
+      '# Written mid-session',
+    );
+    expect(reload).toHaveBeenCalledTimes(2);
+
+    // Unchanged since: the mirror is re-checked but Pi is not reloaded.
+    await turn();
+    expect(sandbox.run).toHaveBeenCalledTimes(3);
+    expect(reload).toHaveBeenCalledTimes(2);
+    await session.doDestroy();
+  });
+
+  it('re-syncs the turn after an aborted first turn', async () => {
+    let rejectPrompt: (reason: unknown) => void = () => {};
+    piMock.session = createPiAgentSession({
+      prompt: vi
+        .fn()
+        .mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              rejectPrompt = reject;
+            }),
+        )
+        .mockResolvedValue(undefined),
+      abort: vi.fn(async () => {
+        rejectPrompt(
+          new DOMException('The operation was aborted', 'AbortError'),
+        );
+      }),
+    });
+    const sandbox = createSandboxSession();
+    const session = await createPiSession({
+      sessionId: 'session-aborted-first-turn',
+      sandboxSession: sandbox,
+      sessionWorkDir: '/sandbox/aborted-first-turn',
+      skills: [],
+      settings: {},
+      isResume: false,
+    });
+    const emit = vi.fn();
+    const abortController = new AbortController();
+    const aborted = await session.doPromptTurn({
+      prompt: 'go',
+      tools: [],
+      emit,
+      abortSignal: abortController.signal,
+    });
+    abortController.abort();
+    await aborted.done;
+    expect(emit).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'error' }),
+    );
+    expect(sandbox.run).toHaveBeenCalledTimes(1);
+
+    const retried = await session.doPromptTurn({
+      prompt: 'again',
+      tools: [],
+      emit: vi.fn(),
+    });
+    await retried.done;
+    expect(sandbox.run).toHaveBeenCalledTimes(2);
+    await session.doDestroy();
   });
 
   it('returns images from the built-in read tool as image parts the bytes identify', async () => {
@@ -2732,6 +2881,17 @@ describe('loadPiCodingAgent', () => {
     expect(imports).toBe(2);
   });
 });
+
+function createResourceLoader(reload: () => Promise<void>): ResourceLoader {
+  return {
+    reload,
+    getExtensions: () => ({
+      runtime: { pendingProviderRegistrations: [] },
+      errors: [],
+      extensions: [],
+    }),
+  } as unknown as ResourceLoader;
+}
 
 function createPiAgentSession(
   overrides: Record<string, unknown> = {},

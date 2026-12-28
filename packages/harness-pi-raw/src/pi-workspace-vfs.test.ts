@@ -11,7 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { PiWorkspaceVfs } from './pi-workspace-vfs';
+import { PiWorkspaceVfs, mapToBackingPath } from './pi-workspace-vfs';
 
 let backingRoot: string;
 let vfs: PiWorkspaceVfs;
@@ -200,4 +200,142 @@ describe('PiWorkspaceVfs', () => {
       rmSync(otherBacking, { recursive: true, force: true });
     }
   });
+
+  it('resolves every path shape exactly like the path.relative lookup', () => {
+    // Sibling-prefix (`/mnt/a` vs `/mnt/ab`), nested, and unrelated mounts.
+    const mounts = [
+      { mountPoint: '/mnt/a', backingRoot: '/backing/a' },
+      { mountPoint: '/mnt/ab', backingRoot: '/backing/ab' },
+      { mountPoint: '/mnt/a/nested', backingRoot: '/backing/nested' },
+      { mountPoint: mountPoint, backingRoot: backingRoot },
+    ];
+    const instances = mounts.map(mount => {
+      const instance = new PiWorkspaceVfs();
+      instance.mount(mount.backingRoot, mount.mountPoint);
+      return instance;
+    });
+    const relativeToCwd = (target: string) =>
+      path.relative(process.cwd(), target);
+    const shapes = [
+      '/',
+      '//',
+      '/mnt',
+      '/mnt/',
+      '/mnt/a',
+      '/mnt/a/',
+      '/mnt/a//',
+      '/mnt/a/.',
+      '/mnt/a/./',
+      '/mnt/a/..',
+      '/mnt/a/../a/x',
+      '/mnt/a/../ab/x',
+      '/mnt/a/x',
+      '/mnt/a/x/',
+      '/mnt/a//x',
+      '/mnt/a/./x',
+      '/mnt/a/x/..',
+      '/mnt/a/x/.',
+      '/mnt/a/x/../y',
+      '/mnt/a/x/./y/../z',
+      '/mnt/a/..x',
+      '/mnt/a/..x/y',
+      '/mnt/a/.x',
+      '/mnt/a/x/..y',
+      '/mnt/a-b',
+      '/mnt/a-b/x',
+      '/mnt/ab',
+      '/mnt/ab/',
+      '/mnt/ab/x',
+      '/mnt/abc',
+      '/mnt/abc/x',
+      '/mnt/a/nested',
+      '/mnt/a/nested/',
+      '/mnt/a/nested/x',
+      '/mnt/a/nested/../x',
+      '/mnt/a/nested/..',
+      '/mnt/a/nestedx',
+      '/mnt/a/nested/..x',
+      '//mnt/a/x',
+      '/other',
+      '/other/mnt/a/x',
+      '/vfs',
+      '/vfs/pi',
+      '/vfs/pi/test-session-2',
+      '/vfs/pi/test-session-2/x',
+      `${mountPoint}`,
+      `${mountPoint}/`,
+      `${mountPoint}/.pi/skills/demo/SKILL.md`,
+      `${mountPoint}/AGENTS.md`,
+      `${mountPoint}/../test-session/AGENTS.md`,
+      '',
+      '.',
+      '..',
+      'x',
+      './x',
+      '../x',
+      'x/../y',
+      'mnt/a/x',
+      relativeToCwd('/mnt/a'),
+      `${relativeToCwd('/mnt/a')}/`,
+      `${relativeToCwd('/mnt/a')}/x`,
+      `${relativeToCwd('/mnt/a')}/./x/../y`,
+      `${relativeToCwd('/mnt/a/nested')}/x`,
+      `${relativeToCwd('/mnt/ab')}/x`,
+      `${relativeToCwd(mountPoint)}/AGENTS.md`,
+    ];
+
+    try {
+      for (const shape of shapes) {
+        expect(mapToBackingPath(shape), shape).toBe(
+          referenceMapToBackingPath(mounts, shape),
+        );
+      }
+    } finally {
+      for (const instance of instances) {
+        instance.unmount();
+      }
+    }
+  });
 });
+
+/*
+ * The lookup the VFS used before mount points were compared as string
+ * prefixes: `path.resolve`/`path.normalize` the input, then `path.relative`
+ * against every mount. Kept verbatim as the reference for the differential
+ * test above.
+ */
+function referenceMapToBackingPath(
+  mounts: ReadonlyArray<{ mountPoint: string; backingRoot: string }>,
+  inputPath: string,
+): string | null {
+  const resolvedPath = path.isAbsolute(inputPath)
+    ? path.normalize(inputPath)
+    : path.resolve(inputPath);
+  const isInsidePath = (parent: string, candidate: string) => {
+    const relative = path.relative(parent, candidate);
+    return (
+      relative === '' ||
+      (relative !== '..' &&
+        !relative.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relative))
+    );
+  };
+
+  let bestMatch: { mountPoint: string; backingRoot: string } | undefined;
+  for (const mount of mounts) {
+    if (!isInsidePath(mount.mountPoint, resolvedPath)) {
+      continue;
+    }
+    if (!bestMatch || mount.mountPoint.length > bestMatch.mountPoint.length) {
+      bestMatch = mount;
+    }
+  }
+  if (!bestMatch) {
+    return null;
+  }
+
+  const relativePath = path.relative(bestMatch.mountPoint, resolvedPath);
+  return relativePath
+    ? path.join(bestMatch.backingRoot, relativePath)
+    : bestMatch.backingRoot;
+}

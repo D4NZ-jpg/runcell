@@ -42,7 +42,15 @@ import path from 'node:path';
 type MountedRoot = {
   backingRoot: string;
   mountPoint: string;
+  /** `mountPoint` with a trailing separator: the prefix of every path under it. */
+  mountPrefix: string;
   refs: number;
+};
+
+type MountedPath = {
+  mountedRoot: MountedRoot;
+  /** Path relative to the mount point; empty for the mount point itself. */
+  relativePath: string;
 };
 
 type WrappedRealpathSync = typeof fs.realpathSync & {
@@ -58,6 +66,14 @@ type Mutable<T> = {
 };
 
 const mountedRoots = new Map<string, MountedRoot>();
+/*
+ * Longest common prefix of every live mount point. Every path under any mount
+ * starts with it, so a path that does not can skip the per-mount scan. Pi's
+ * resource scan makes thousands of `fs` calls per session, almost all of them
+ * against the real host filesystem (`~/.pi`, `~/.agents`, `node_modules`), and
+ * the patched `fs` sees every one of them for every live session.
+ */
+let mountPointsCommonPrefix = '';
 const mutableFs = fs as Mutable<typeof fs>;
 const mutableFsPromises = fs.promises as Mutable<typeof fs.promises>;
 
@@ -90,6 +106,26 @@ const originalFsPromises = {
   writeFile: fs.promises.writeFile,
 };
 
+function updateMountPointsCommonPrefix(): void {
+  let prefix: string | undefined;
+  for (const { mountPoint } of mountedRoots.values()) {
+    if (prefix === undefined) {
+      prefix = mountPoint;
+      continue;
+    }
+    let length = 0;
+    while (
+      length < prefix.length &&
+      length < mountPoint.length &&
+      prefix.charCodeAt(length) === mountPoint.charCodeAt(length)
+    ) {
+      length += 1;
+    }
+    prefix = prefix.slice(0, length);
+  }
+  mountPointsCommonPrefix = prefix ?? '';
+}
+
 function isInsidePath(parent: string, candidate: string): boolean {
   const relative = path.relative(parent, candidate);
   return (
@@ -100,39 +136,90 @@ function isInsidePath(parent: string, candidate: string): boolean {
   );
 }
 
+/*
+ * Matches a separator followed by an empty, `.`, or `..` segment (including a
+ * trailing separator), i.e. anything `path.normalize` would rewrite. A POSIX
+ * absolute path without such a segment is already normalised and can be
+ * compared against the mount points as a plain string.
+ */
+const UNNORMALIZED_POSIX_SEGMENT = /\/(?:\.{1,2})?(?:\/|$)/;
+const POSIX_SEPARATORS = path.sep === '/';
+
 function resolveAbsolutePath(inputPath: string): string {
-  return path.isAbsolute(inputPath)
+  if (
+    POSIX_SEPARATORS &&
+    inputPath.startsWith('/') &&
+    !UNNORMALIZED_POSIX_SEGMENT.test(inputPath)
+  ) {
+    return inputPath;
+  }
+  const resolved = path.isAbsolute(inputPath)
     ? path.normalize(inputPath)
     : path.resolve(inputPath);
+  // `path.relative` ignores a trailing separator; drop it so the string
+  // comparison below does too.
+  return resolved.length > 1 && resolved.endsWith(path.sep)
+    ? resolved.slice(0, -1)
+    : resolved;
 }
 
-function findMountedRoot(inputPath: string): MountedRoot | undefined {
-  const resolvedPath = resolveAbsolutePath(inputPath);
-  let bestMatch: MountedRoot | undefined;
+/*
+ * String-prefix equivalent of `isInsidePath(mountPoint, resolvedPath)` for a
+ * normalised absolute path: the mount point itself, or anything under its
+ * trailing-separator prefix. A normalised path has no `..` segment left, so a
+ * name such as `..data` is an ordinary entry.
+ */
+function relativeToMount(
+  mountedRoot: MountedRoot,
+  resolvedPath: string,
+): string | undefined {
+  if (resolvedPath === mountedRoot.mountPoint) {
+    return '';
+  }
+  if (!resolvedPath.startsWith(mountedRoot.mountPrefix)) {
+    return undefined;
+  }
+  return resolvedPath.slice(mountedRoot.mountPrefix.length);
+}
 
+function findMountedPath(inputPath: string): MountedPath | undefined {
+  if (mountedRoots.size === 0) {
+    return undefined;
+  }
+  const resolvedPath = resolveAbsolutePath(inputPath);
+  if (!resolvedPath.startsWith(mountPointsCommonPrefix)) {
+    return undefined;
+  }
+
+  let bestMatch: MountedPath | undefined;
   for (const mountedRoot of mountedRoots.values()) {
-    if (!isInsidePath(mountedRoot.mountPoint, resolvedPath)) {
+    const relativePath = relativeToMount(mountedRoot, resolvedPath);
+    if (relativePath === undefined) {
       continue;
     }
     if (
       !bestMatch ||
-      mountedRoot.mountPoint.length > bestMatch.mountPoint.length
+      mountedRoot.mountPoint.length > bestMatch.mountedRoot.mountPoint.length
     ) {
-      bestMatch = mountedRoot;
+      bestMatch = { mountedRoot, relativePath };
     }
   }
 
   return bestMatch;
 }
 
-function mapToBackingPath(inputPath: string): string | null {
-  const mountedRoot = findMountedRoot(inputPath);
-  if (!mountedRoot) {
+function findMountedRoot(inputPath: string): MountedRoot | undefined {
+  return findMountedPath(inputPath)?.mountedRoot;
+}
+
+/** Exported for testing. */
+export function mapToBackingPath(inputPath: string): string | null {
+  const mountedPath = findMountedPath(inputPath);
+  if (!mountedPath) {
     return null;
   }
 
-  const resolvedPath = resolveAbsolutePath(inputPath);
-  const relativePath = path.relative(mountedRoot.mountPoint, resolvedPath);
+  const { mountedRoot, relativePath } = mountedPath;
   return relativePath
     ? path.join(mountedRoot.backingRoot, relativePath)
     : mountedRoot.backingRoot;
@@ -430,6 +517,7 @@ export class PiWorkspaceVfs {
       const entry = mountedRoots.get(this.mountPoint);
       if (entry && --entry.refs === 0) {
         mountedRoots.delete(this.mountPoint);
+        updateMountPointsCommonPrefix();
       }
     }
     this.backingRoot = null;
@@ -459,8 +547,12 @@ export class PiWorkspaceVfs {
       mountedRoots.set(resolvedMountPoint, {
         backingRoot: resolvedBackingRoot,
         mountPoint: resolvedMountPoint,
+        mountPrefix: resolvedMountPoint.endsWith(path.sep)
+          ? resolvedMountPoint
+          : resolvedMountPoint + path.sep,
         refs: 1,
       });
+      updateMountPointsCommonPrefix();
     }
     installExtraFsPatches();
 
