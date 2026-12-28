@@ -20,6 +20,9 @@ the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   `queueEntryTtlMs`.
 - A check that grants no slot does not wait for the database's disk. Thus, a
   slow disk does not extend its locks.
+- During a rolling deploy from 0.1.1 or earlier, keep `leaseTtlMs` at 5000 or
+  more. With 1500, more waiting requests failed while old and new workers ran
+  together. If you need a shorter value, stop the old workers first.
 
 ### Fixed
 
