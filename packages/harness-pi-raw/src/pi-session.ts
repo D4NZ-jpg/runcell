@@ -39,6 +39,7 @@ import {
 import { getPiTerminalError, parseNativeEvent } from './pi-events';
 import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
+import type { PiFileMutations } from './pi-file-mutations';
 import { createPiPathMapper, isInsidePath } from './pi-paths';
 import { createPiRemoteOps, type PiRemoteOps } from './pi-remote-ops';
 import {
@@ -255,10 +256,14 @@ async function emitPiSessionShutdown(
  * `mirrorVersion` counts changes to the shared workspace mirror. A session
  * whose own sync finds nothing to copy may still have to reload, because
  * another session copied the change first.
+ *
+ * `fileMutations` orders the file edits of all these runs: they work in one
+ * sandbox directory.
  */
 interface HostRootState {
   leases: number;
   mirrorVersion: number;
+  readonly fileMutations: PiFileMutations;
 }
 const hostRootStates = new Map<string, HostRootState>();
 const hostRootRemovals = new Map<string, Promise<void>>();
@@ -268,7 +273,11 @@ function acquireHostRootLease(hostRoot: string): {
   ready: Promise<void>;
   release: () => Promise<void>;
 } {
-  const state = hostRootStates.get(hostRoot) ?? { leases: 0, mirrorVersion: 0 };
+  const state = hostRootStates.get(hostRoot) ?? {
+    leases: 0,
+    mirrorVersion: 0,
+    fileMutations: new Map(),
+  };
   hostRootStates.set(hostRoot, state);
   state.leases += 1;
   const ready =
@@ -918,6 +927,8 @@ export async function createPiSession(
   const remoteOps = createPiRemoteOps({
     sandbox,
     paths,
+    fileMutations: hostRootState.fileMutations,
+    settleOnAbort: () => !silentAbort,
     onFileChange: (event, relPath) => {
       currentEmit?.({ type: 'file-change', event, path: relPath });
     },
@@ -1917,8 +1928,12 @@ function buildBuiltinToolDefinition(input: {
           file_path: Type.String(),
           content: Type.String(),
         }),
-        async execute(_toolCallId, params) {
-          await input.remoteOps.writeFile(params.file_path, params.content);
+        async execute(_toolCallId, params, signal) {
+          await input.remoteOps.writeFile(
+            params.file_path,
+            params.content,
+            signal,
+          );
           return asPiToolResult(`Wrote ${params.file_path}`);
         },
       });
@@ -1932,11 +1947,12 @@ function buildBuiltinToolDefinition(input: {
           old_string: Type.String(),
           new_string: Type.String(),
         }),
-        async execute(_toolCallId, params) {
+        async execute(_toolCallId, params, signal) {
           await input.remoteOps.editFile(
             params.file_path,
             params.old_string,
             params.new_string,
+            signal,
           );
           return asPiToolResult(`Edited ${params.file_path}`);
         },

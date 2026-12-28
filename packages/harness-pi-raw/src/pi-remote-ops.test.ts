@@ -81,10 +81,18 @@ function makeMockSandbox(behaviors: {
 const hostWorkDir = '/tmp/pi-test-host';
 const sandboxWorkDir = '/sandbox/workspace';
 
+function mutationOptions() {
+  return { fileMutations: new Map(), settleOnAbort: () => true };
+}
+
 function makeOps(behaviors: Parameters<typeof makeMockSandbox>[0]) {
   const env = makeMockSandbox(behaviors);
   const paths = createPiPathMapper({ hostWorkDir, sandboxWorkDir });
-  const ops = createPiRemoteOps({ sandbox: env.sandbox, paths });
+  const ops = createPiRemoteOps({
+    sandbox: env.sandbox,
+    paths,
+    ...mutationOptions(),
+  });
   return { ...env, paths, ops };
 }
 
@@ -154,6 +162,7 @@ describe('createPiRemoteOps.writeFile', () => {
       const ops = createPiRemoteOps({
         sandbox: { ...sandbox, stat } as Experimental_SandboxSession,
         paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
+        ...mutationOptions(),
         onFileChange,
       });
       await ops.writeFile('a.txt', 'x');
@@ -168,6 +177,7 @@ describe('createPiRemoteOps.writeFile', () => {
     const ops = createPiRemoteOps({
       sandbox: sandboxEnv.sandbox,
       paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
+      ...mutationOptions(),
       onFileChange,
     });
     await ops.writeFile('a.txt', 'x');
@@ -180,6 +190,7 @@ describe('createPiRemoteOps.writeFile', () => {
     const ops = createPiRemoteOps({
       sandbox: sandboxEnv.sandbox,
       paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
+      ...mutationOptions(),
       onFileChange,
     });
     await ops.writeFile('a.txt', 'x');
@@ -196,6 +207,7 @@ describe('createPiRemoteOps.editFile', () => {
     const ops = createPiRemoteOps({
       sandbox: sandboxEnv.sandbox,
       paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
+      ...mutationOptions(),
     });
     await ops.editFile('a.txt', 'old text', 'new text');
     expect(sandboxEnv.writeCalls).toEqual([
@@ -213,6 +225,7 @@ describe('createPiRemoteOps.editFile', () => {
     const ops = createPiRemoteOps({
       sandbox: sandboxEnv.sandbox,
       paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
+      ...mutationOptions(),
     });
     await expect(ops.editFile('a.txt', 'missing', 'x')).rejects.toThrow(
       /not found/,
@@ -441,6 +454,7 @@ describe('loading Pi', () => {
       const ops = remoteOps.createPiRemoteOps({
         sandbox,
         paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
+        ...mutationOptions(),
       });
       await ops.writeFile('a.txt', 'x');
       expect(loaded).not.toHaveBeenCalled();
