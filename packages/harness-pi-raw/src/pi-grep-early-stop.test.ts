@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { createSandboxProvider } from '../../agent/src/sandbox';
 import { createPiPathMapper } from './pi-paths';
 import { createPiRemoteOps, type PiRemoteOps } from './pi-remote-ops';
+import { shellQuote } from './pi-utils';
 
 /*
  * The early stop relies on how just-bash's grep orders files, skips hidden
@@ -124,6 +125,14 @@ const OPTIONS: Parameters<PiRemoteOps['grepFiles']>[1][] = [
   { path: 'missing' },
 ];
 
+const SHELL_NAMES = {
+  ' padded .ts': 'const padded\n',
+  'back\\slash.ts': 'const backslash\n',
+  'café 日本.ts': 'const letters\n',
+  'dq"x.ts': 'const double\n',
+  "it's $HOME `x`.ts": 'const quotes\n',
+};
+
 const TREES: Record<string, Record<string, string | Uint8Array>> = {
   'plain names': {},
   'hidden, empty, binary and unterminated files': {
@@ -142,13 +151,16 @@ const TREES: Record<string, Record<string, string | Uint8Array>> = {
     'a?b.ts': 'const mark\n',
     'axb.ts': 'const decoy\n',
   },
-  'names a shell could misread': {
+  'names a shell could misread': SHELL_NAMES,
+  // Apart from the other names, because these end every early stop.
+  'names with a newline': {
     'new\nline.ts': 'const newline\n',
     'new\n  indented.ts': 'const indented\n',
     'new\n\ttabbed.ts': 'const tabbed\n',
-    "it's $HOME `x`.ts": 'const quotes\n',
-    'back\\slash.ts': 'const backslash\n',
-    ' padded .ts': 'const padded\n',
+  },
+  'capitals and small letters': {
+    'B.ts': 'const capital\n',
+    'a.ts': 'const small\n',
   },
   'a leading dash': { '-lead.ts': 'const dash\n', '-r': 'const flag\n' },
   'globs that cannot be escaped': {
@@ -235,6 +247,21 @@ describe('grep early stop', () => {
     expect(commands).toHaveLength(1);
     expect(commands[0]).toContain("'[[]id].tsx' 'src/d0/f0.md'");
     expect(commands[0]).not.toContain('src/d5');
+  });
+
+  it('stops early on names a shell could misread', async () => {
+    const sandbox = await createTree(SHELL_NAMES);
+    const { commands, output } = await commandsOf(sandbox, true, 'const', {
+      limit: 7,
+    });
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).not.toContain('grep_status');
+    expect(commands[0]).toContain(
+      Object.keys(SHELL_NAMES).map(shellQuote).join(' '),
+    );
+    for (const name of Object.keys(SHELL_NAMES)) {
+      expect(output).toContain(`${name.trimStart()}:1:const `);
+    }
   });
 
   it('runs only the usual command when a match is rare or missing', async () => {

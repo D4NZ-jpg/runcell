@@ -28,7 +28,7 @@ const TREE_FILES_PER_SAMPLED_FILE = 50;
 /** Matching lines that make an estimate good enough to stop sampling. */
 const ENOUGH_SAMPLE_LINES = 10;
 const MAX_SAMPLE_FILE_BYTES = 64 * 1024;
-/** A failed probe repeats at most this fraction of the files of the search. */
+/** Each failed probe, of at most two, repeats at most this fraction of the files. */
 const TREE_FILES_PER_PROBED_FILE = 8;
 const MAX_PROBE_FILES = 800;
 const MAX_PROBE_BYTES = 256 * 1024;
