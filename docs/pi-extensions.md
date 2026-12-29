@@ -142,8 +142,9 @@ createAgent({ model: 'corporate-ai/coder', pi: { extensions: [corp] } });
   widgets, shortcuts, themes, and `/commands` are unavailable. Because
   `session_start` may not fire in embedded mode, prefer `agent_start`.
 - With a `messages` history, handlers for some events, including `agent_start`,
-  turn off the prompt cache savings on Claude. See
-  [the list](./streaming.md#zero-glue-chat-frontends).
+  `context`, `turn_end`, and `before_provider_request`, turn off the prompt cache
+  savings on Claude. Extensions that only add tools or a provider configuration
+  keep them. See [the list](./streaming.md#zero-glue-chat-frontends).
 - Concurrent runs sharing an agent receive separate extension runtimes, but
   the factory closure and module state remain shared. Keep them safe for
   concurrent use.

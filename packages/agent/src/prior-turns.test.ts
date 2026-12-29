@@ -279,7 +279,7 @@ describe('messages history sent as real turns', () => {
     expect(result.text).toBe('done');
   });
 
-  it('shows the turns to a context handler of a user extension', async () => {
+  it('keeps the transcript for a context handler that only logs', async () => {
     const seen: string[][] = [];
     const { agent } = setup(undefined, {
       extensions: [
@@ -293,7 +293,7 @@ describe('messages history sent as real turns', () => {
     await agent.run({
       messages: [user('one'), assistant('first'), user('two')],
     });
-    expect(seen).toEqual([['user', 'assistant', 'user']]);
+    expect(seen).toEqual([['user']]);
   });
 
   it('does not run an extension command from a message with history', async () => {
@@ -687,30 +687,74 @@ describe('a messages history with extensions that handle the prompt', () => {
     expect(conversation(requests[0])).toEqual(transcript(CARD));
   });
 
-  it('keeps real turns when handlers get the whole request anyway', async () => {
-    const seen: string[] = [];
+  it('keeps real turns for an extension that only watches tools', async () => {
     const { agent, requests } = setup(undefined, {
       extensions: [
         pi => {
-          pi.on('context', event => ({ messages: mask(event.messages) }));
-          pi.on('turn_end', event => {
-            seen.push(JSON.stringify(event.context.contextMessages));
-          });
-          pi.on('agent_before_settle', event => {
-            seen.push(JSON.stringify(event.context.contextMessages));
-          });
           pi.on('tool_call', () => undefined);
+          pi.on('tool_result', () => undefined);
         },
       ],
     });
     await agent.run({ messages });
     expect(conversation(requests[0])).toEqual([
-      { role: 'user', text: 'my card is ****' },
+      { role: 'user', text: `my card is ${CARD}` },
       { role: 'assistant', text: 'ok' },
       { role: 'user', text: 'go on' },
     ]);
-    expect(seen).toHaveLength(2);
-    for (const context of seen) expect(context).toContain(CARD);
+  });
+
+  it('lets a session_before_compact handler mask earlier answers in its summary', async () => {
+    const { agent, requests } = setup(
+      turns =>
+        turns.at(-1)?.text.startsWith('result 3')
+          ? { text: 'finished' }
+          : { tool: 'fetchPage', arguments: {} },
+      {
+        tools: {
+          fetchPage: {
+            description: 'Fetch the next page.',
+            schema: z.object({}),
+            execute: (() => {
+              let page = 0;
+              return () => `result ${++page} ${'x'.repeat(60_000)}`;
+            })(),
+          },
+        },
+        extensions: [
+          pi => {
+            pi.on('session_before_compact', ({ preparation }) => ({
+              compaction: {
+                summary: JSON.stringify(
+                  [
+                    ...preparation.messagesToSummarize,
+                    ...preparation.turnPrefixMessages,
+                  ].map(message =>
+                    message.role === 'user'
+                      ? mask(message)
+                      : message.role === 'assistant'
+                        ? message
+                        : message.role,
+                  ),
+                ),
+                firstKeptEntryId: preparation.firstKeptEntryId,
+                tokensBefore: preparation.tokensBefore,
+              },
+            }));
+          },
+        ],
+      },
+    );
+    await agent.run({
+      messages: [
+        user('a'.repeat(80_000)),
+        assistant(`${CARD} ${'b'.repeat(80_000)}`),
+        user('fetch the pages'),
+      ],
+    });
+    const last = JSON.stringify(requests.at(-1));
+    expect(last).toContain('****');
+    expect(last).not.toContain(CARD);
   });
 
   it.each<

@@ -1226,7 +1226,8 @@ export async function createPiSession(
     /** Runs right before the prompt, when model and extensions are known. */
     preparePrompt: (session: AgentSession) => {
       text: string;
-      priorTurns?: PiPriorTurns['turns'];
+      /** Earlier turns, and the prompt that has them as a transcript instead. */
+      prior?: { turns: PiPriorTurns['turns']; transcript: string };
     };
     tools: ReadonlyArray<HarnessV1ToolSpec>;
     emit: (part: HarnessV1StreamPart) => void;
@@ -1294,7 +1295,7 @@ export async function createPiSession(
       nativeToCommon: NATIVE_TO_COMMON,
     });
 
-    const { text, priorTurns = [] } = turnOpts.preparePrompt(piSession!);
+    const { text, prior } = turnOpts.preparePrompt(piSession!);
 
     turnOpts.emit({ type: 'stream-start' });
     for (const part of pendingCompactionParts.splice(0)) {
@@ -1416,17 +1417,16 @@ export async function createPiSession(
         });
       };
 
-      const stopInsertingPriorTurns =
-        priorTurns.length > 0
-          ? insertPriorTurns(session, priorTurns)
-          : undefined;
+      const stopInsertingPriorTurns = prior
+        ? insertPriorTurns(session, prior.turns, prior.transcript)
+        : undefined;
 
       try {
         // With history, a message that starts with "/" stays plain text, as it
         // does inside a transcript.
         await session.prompt(
           text,
-          priorTurns.length > 0 ? { expandPromptTemplates: false } : undefined,
+          prior ? { expandPromptTemplates: false } : undefined,
         );
 
         // Pi can surface an abort or a provider error as a resolved prompt
@@ -1571,14 +1571,19 @@ export async function createPiSession(
             )
               ? input.settings.priorTurns
               : undefined;
-          const text = priorTurns?.prompt ?? promptText;
-          return {
-            text:
-              !instructionsApplied && promptOpts.instructions
-                ? frameInstructions(promptOpts.instructions, text)
-                : text,
-            ...(priorTurns ? { priorTurns: priorTurns.turns } : {}),
-          };
+          const framed = (text: string) =>
+            !instructionsApplied && promptOpts.instructions
+              ? frameInstructions(promptOpts.instructions, text)
+              : text;
+          return priorTurns && priorTurns.turns.length > 0
+            ? {
+                text: framed(priorTurns.prompt),
+                prior: {
+                  turns: priorTurns.turns,
+                  transcript: framed(promptText),
+                },
+              }
+            : { text: framed(priorTurns?.prompt ?? promptText) };
         },
         tools: promptOpts.tools ?? [],
         emit: promptOpts.emit,

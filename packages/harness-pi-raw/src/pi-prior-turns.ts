@@ -75,27 +75,34 @@ export function priorTurnsFit(
 }
 
 /**
- * Extension events whose handlers need the transcript. The first five carry the
- * new prompt but not the session journal. On a transcript an extension can mask,
- * block, or record the whole conversation in them. `agent_start` and
- * `turn_start` carry no text, but Pi awaits them after the format is chosen and
- * before the prompt's `message_start`, so their handlers can still register one
- * of the others or switch the model. Every other event has the journal or the
- * request, or comes too late to change the prompt.
+ * Extension events whose handlers need the transcript. On a transcript, all
+ * earlier messages are part of one user message. Real turns must not send text
+ * that a handler hides there, also when it looks at user messages only.
  */
 const TRANSCRIPT_EVENTS = [
+  // These carry the new prompt, but not the session journal.
   'input',
   'before_agent_start',
   'message_start',
   'message_end',
   'agent_end',
+  // These carry the conversation and can change what a request says about it.
+  'context',
+  'context_with_system',
+  'before_provider_request',
+  'turn_end',
+  'agent_before_settle',
+  'session_before_compact',
+  // These carry no text, but Pi awaits them so late that a handler they
+  // register can still change the request that was prepared before.
   'agent_start',
   'turn_start',
+  'before_provider_headers',
 ];
 
 /**
- * Whether an extension of this session would miss earlier turns that are not
- * part of the prompt, or could still change how the prompt is handled.
+ * Whether an extension of this session handles an event for which earlier
+ * messages must be part of the prompt.
  */
 export function extensionsNeedTranscript(
   session: Pick<AgentSession, 'hasExtensionHandlers'>,
@@ -110,26 +117,74 @@ export function extensionsNeedTranscript(
  * message, so turns added before `session.prompt()` would come before the
  * system prompt. Pi reports `message_end` before it writes that message, so
  * turns added at that point land between the two. Pi then builds the request
- * from the journal. Returns a function that stops waiting for the prompt.
+ * from the journal.
+ *
+ * An extension can register a handler that needs the transcript at any time,
+ * for example from a tool. From then on the journal says `transcript` in place
+ * of the turns and the prompt. Returns a function that ends all of this.
  */
 export function insertPriorTurns(
   session: AgentSession,
   turns: PiPriorTurns['turns'],
+  transcript: string,
 ): () => void {
+  const { sessionManager } = session;
+  let insertedIds: string[] | undefined;
   const unsubscribe = session.subscribe(event => {
-    if (event.type !== 'message_end' || event.message.role !== 'user') {
+    if (insertedIds) {
+      // One of these comes after everything that can register a handler, and
+      // before Pi asks the handlers about the next request.
+      if (
+        (event.type === 'message_end' || event.type === 'turn_start') &&
+        extensionsNeedTranscript(session)
+      ) {
+        unsubscribe();
+        replaceWithTranscript(sessionManager, insertedIds, transcript);
+      }
       return;
     }
-    unsubscribe();
-    for (const { role, text } of turns) {
-      session.sessionManager.appendMessage(
-        role === 'user'
-          ? { role, content: [{ type: 'text', text }], timestamp: Date.now() }
-          : priorAssistantMessage(text),
+    if (
+      event.type === 'message_start' &&
+      event.message.role === 'user' &&
+      extensionsNeedTranscript(session)
+    ) {
+      // Registered since the format was chosen. Pi writes this same object to
+      // the journal after `message_end`.
+      unsubscribe();
+      event.message.content = [{ type: 'text', text: transcript }];
+      return;
+    }
+    if (event.type === 'message_end' && event.message.role === 'user') {
+      insertedIds = turns.map(({ role, text }) =>
+        sessionManager.appendMessage(
+          role === 'user'
+            ? { role, content: [{ type: 'text', text }], timestamp: Date.now() }
+            : priorAssistantMessage(text),
+        ),
       );
     }
   });
   return unsubscribe;
+}
+
+/** The journal only grows, so this appends edits that Pi applies to requests. */
+function replaceWithTranscript(
+  sessionManager: AgentSession['sessionManager'],
+  insertedIds: readonly string[],
+  transcript: string,
+): void {
+  const prompt = sessionManager
+    .getBranch()
+    .find(entry => entry.parentId === insertedIds.at(-1));
+  if (!prompt) {
+    return;
+  }
+  for (const id of insertedIds) {
+    sessionManager.appendContextEdit(id, null);
+  }
+  sessionManager.appendContextEdit(prompt.id, {
+    content: [{ type: 'text', text: transcript }],
+  });
 }
 
 /** The model that wrote the answer is unknown, and its usage is not this run's. */

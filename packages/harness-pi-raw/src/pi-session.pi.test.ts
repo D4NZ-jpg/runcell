@@ -480,4 +480,99 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
     ).resolves.toBeUndefined();
     await session.doDestroy();
   });
+
+  it.each(['context', 'message_end'] as const)(
+    'sends the transcript when a %s handler is registered as the turn starts',
+    async event => {
+      const mask = <T>(value: T): T =>
+        JSON.parse(JSON.stringify(value).replaceAll('SECRET', '****')) as T;
+      const requests: { role: string; content: unknown }[][] = [];
+      let register = () => {};
+      const session = await createPiSession({
+        sessionId: `pi-late-${event}`,
+        sandboxSession: createSandboxSession(),
+        sessionWorkDir: `/sandbox/pi-late-${event}`,
+        settings: {
+          model: 'fake/claude-model',
+          auth: { customEnv: { FAKE_API_KEY: 'x' } },
+          priorTurns: {
+            turns: [
+              { role: 'user', text: 'one' },
+              { role: 'assistant', text: 'SECRET' },
+            ],
+            prompt: 'two',
+          },
+          extensionFactories: [
+            pi => {
+              pi.registerProvider('fake', {
+                baseUrl: 'http://fake.invalid',
+                apiKey: 'fake-key',
+                api: 'anthropic-messages',
+                models: [
+                  {
+                    id: 'claude-model',
+                    name: 'Fake',
+                    reasoning: false,
+                    input: ['text'],
+                    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                    contextWindow: 100_000,
+                    maxTokens: 1_000,
+                  },
+                ],
+                streamSimple: (_model, { messages }) => {
+                  requests.push(
+                    messages.flatMap(({ role, content }) =>
+                      role === 'system' ? [] : [{ role, content }],
+                    ),
+                  );
+                  const stream = createAssistantMessageEventStream();
+                  stream.push({
+                    type: 'done',
+                    reason: 'stop',
+                    message: assistantMessage(
+                      [{ type: 'text', text: 'done' }],
+                      'stop',
+                    ),
+                  } as never);
+                  return stream;
+                },
+              });
+              register = () => {
+                if (event === 'context') {
+                  pi.on('context', ({ messages }) => ({
+                    messages: messages.map(message =>
+                      message.role === 'user' ? mask(message) : message,
+                    ),
+                  }));
+                } else {
+                  pi.on('message_end', ({ message }) => ({
+                    message: mask(message),
+                  }));
+                }
+              };
+            },
+          ],
+        },
+        isResume: false,
+      });
+      const control = await session.doPromptTurn({
+        prompt: 'TRANSCRIPT one SECRET two',
+        tools: [],
+        emit: part => {
+          if (part.type === 'stream-start') register();
+        },
+      });
+      await control.done;
+      await session.doDestroy();
+
+      expect(requests).toEqual([
+        [
+          {
+            role: 'user',
+            content: [{ type: 'text', text: 'TRANSCRIPT one **** two' }],
+          },
+        ],
+      ]);
+    },
+  );
 });

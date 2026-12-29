@@ -102,14 +102,13 @@ the path is fixed, as with a
 
 Claude still receives the transcript when:
 
-- an extension handles `input`, `before_agent_start`, `agent_start`, `turn_start`,
-  `message_start`, `message_end`, or `agent_end`, even if the handler only logs.
-  With real turns, a handler that masks or blocks the text of the prompt would
-  miss the earlier messages. `agent_start` and `turn_start` carry no text, but
-  their handlers can still register such a handler or switch the model.
-  `context` and `before_provider_request` handlers get the whole conversation in
-  either format, but with real turns the earlier answers arrive as `assistant`
-  messages, so a handler that masks only `user` messages does not cover them
+- an extension handles one of these events, even if the handler only logs:
+  `input`, `before_agent_start`, `agent_start`, `turn_start`, `message_start`,
+  `message_end`, `turn_end`, `agent_end`, `agent_before_settle`, `context`,
+  `context_with_system`, `before_provider_request`, `before_provider_headers`, or
+  `session_before_compact`. In a transcript the earlier messages are part of one
+  user message. A handler that hides text there could miss it in real turns, for
+  example in an earlier answer if the handler masks only `user` messages
 - the history starts with an assistant message or contains a `system` message
 - the user message before the newest one has no text answer, because the
   assistant only used tools, the answer was aborted before any text, or the user
@@ -125,6 +124,15 @@ Claude still receives the transcript when:
 - the run has a `schema`
 - the conversation is estimated to fill more than half of the context window that
   is left after Pi's compaction reserve (16,384 tokens by default)
+
+Extensions keep the savings if they only add tools, commands, or a provider
+configuration, or only handle other events, such as `tool_call`, `tool_result`,
+`tool_execution_start`, `message_update`, `after_provider_response`, or
+`session_shutdown`. If such an extension registers a handler for a listed event
+during the run, for example from a tool, the requests after that use the
+transcript, and the history is paid for in full once more. Two kinds of code are
+not detected, and must cover `assistant` messages themselves: a provider with its
+own `streamSimple`, and tools or handlers that read `ctx.sessionManager`.
 
 A slash command such as `/skill:name args` is expanded only when it is the only
 message in the history. Otherwise it is sent as plain text. A skill that an
