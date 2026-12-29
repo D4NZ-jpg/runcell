@@ -522,6 +522,638 @@ describe.runIf(Boolean(pgUrl))(
       };
     }
 
+    /**
+     * A pool on which the next message that matches gets no answer until
+     * `end`, as on a connection that a firewall dropped. The database never
+     * sees the message.
+     */
+    function silent(pool: PostgresPool, matches: (sql: string) => boolean) {
+      let isArmed = false;
+      let hung = 0;
+      let end!: (error: Error) => void;
+      const ended = new Promise<never>((_, reject) => {
+        end = reject;
+      });
+      ended.catch(() => undefined);
+      return {
+        pool: observed(pool, sql => {
+          if (isArmed && matches(sql)) {
+            isArmed = false;
+            hung += 1;
+            return ended;
+          }
+        }),
+        hangNext: () => {
+          isArmed = true;
+        },
+        hung: () => hung,
+        end: () => {
+          end(new Error('connection lost'));
+        },
+      };
+    }
+
+    const isRenewal = (sql: string) => sql.includes('renewed AS');
+    const isAcquire = (sql: string) => sql.includes('jsonb_array_elements(');
+
+    it('keeps every slot when the connection of their renewals hangs', async () => {
+      const hang = silent(db, isRenewal);
+      const worker = createPostgresConcurrencyLimiter({
+        db: hang.pool,
+        name: 'shared',
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 50,
+        leaseTtlMs: 3_000,
+      });
+      const leases = await Promise.all(
+        Array.from({ length: 50 }, () => worker.acquire(request())),
+      );
+      hang.hangNext();
+      try {
+        const renewed = await Promise.race([
+          Promise.all(
+            leases.map(lease => worker.renew(lease, { signal: signal() })),
+          ),
+          new Promise(resolve => setTimeout(resolve, 2_500, 'no answer')),
+        ]);
+        expect(hang.hung()).toBe(1);
+        expect(renewed).toHaveLength(50);
+        expect(renewed).not.toContain(undefined);
+        expect(await worker.stats()).toMatchObject({ active: 50 });
+      } finally {
+        hang.end();
+      }
+    }, 30_000);
+
+    it('renews over a pool of one connection after its connection breaks', async () => {
+      const { default: pg } = await import('pg');
+      const single = new pg.Pool({ connectionString: pgUrl, max: 1 });
+      const hang = silent(single, isRenewal);
+      try {
+        const worker = createPostgresConcurrencyLimiter({
+          db: hang.pool,
+          name: 'shared',
+          tablePrefix: freshPrefix(),
+          maxConcurrent: 5,
+          leaseTtlMs: 3_000,
+        });
+        const leases = await Promise.all(
+          Array.from({ length: 5 }, () => worker.acquire(request())),
+        );
+        hang.hangNext();
+        const renewed = Promise.all(
+          leases.map(lease => worker.renew(lease, { signal: signal() })),
+        );
+        await expect.poll(hang.hung).toBe(1);
+        // The second attempt waits for the only connection.
+        await new Promise(resolve => setTimeout(resolve, 1_300));
+        hang.end();
+        expect(await renewed).not.toContain(undefined);
+      } finally {
+        hang.end();
+        await single.end();
+      }
+    }, 30_000);
+
+    it('takes and returns slots while the connection of the first message hangs', async () => {
+      const hang = silent(
+        db,
+        sql => isAcquire(sql) || sql.includes("state = 'granted'"),
+      );
+      const worker = createPostgresConcurrencyLimiter({
+        db: hang.pool,
+        name: 'shared',
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 20,
+        leaseTtlMs: 1_500,
+      });
+      await worker.stats();
+      const within = <T>(work: Promise<T>) =>
+        Promise.race([
+          work,
+          new Promise<'no answer'>(resolve =>
+            setTimeout(resolve, 1_400, 'no answer'),
+          ),
+        ]);
+      try {
+        hang.hangNext();
+        const leases = await within(
+          Promise.all(
+            Array.from({ length: 20 }, () => worker.acquire(request())),
+          ),
+        );
+        expect(hang.hung()).toBe(1);
+        if (leases === 'no answer') throw new Error(leases);
+        hang.hangNext();
+        const released = await within(
+          Promise.all(leases.map(lease => worker.release(lease))),
+        );
+        expect(hang.hung()).toBe(2);
+        expect(released).toHaveLength(20);
+        expect(await worker.stats()).toMatchObject({ active: 0, queued: 0 });
+      } finally {
+        hang.end();
+      }
+    }, 30_000);
+
+    it('works when the connection of the very first message hangs', async () => {
+      const hang = silent(db, () => true);
+      hang.hangNext();
+      const worker = createPostgresConcurrencyLimiter({
+        db: hang.pool,
+        name: 'shared',
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 1,
+        leaseTtlMs: 1_500,
+      });
+      try {
+        const lease = await Promise.race([
+          worker.acquire(request()),
+          new Promise<undefined>(resolve =>
+            setTimeout(resolve, 3_000, undefined),
+          ),
+        ]);
+        expect(lease).toBeDefined();
+        if (lease) await worker.release(lease);
+      } finally {
+        hang.end();
+      }
+    }, 30_000);
+
+    it('ends a new request at its cancellation or wait limit when no connection answers', async () => {
+      let isDown = false;
+      let end!: () => void;
+      const ended = new Promise<void>(resolve => {
+        end = resolve;
+      });
+      const worker = createPostgresConcurrencyLimiter({
+        db: observed(db, () => (isDown ? ended : undefined)),
+        name: 'shared',
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 1,
+        leaseTtlMs: 1_500,
+      });
+      await worker.stats();
+      isDown = true;
+      const controller = new AbortController();
+      const results = Promise.allSettled([
+        worker.acquire(request(undefined, controller.signal)),
+        worker.acquire(request(200)),
+      ]);
+      const reason = new Error('cancel');
+      setTimeout(() => {
+        controller.abort(reason);
+      }, 100);
+      const first = await Promise.race([
+        results,
+        new Promise(resolve => setTimeout(resolve, 3_000, 'no end')),
+      ]);
+      isDown = false;
+      end();
+      expect(first).toMatchObject([
+        { reason },
+        { reason: expect.any(ConcurrencyTimeoutError) as unknown },
+      ]);
+      // The messages that arrive now leave nothing behind.
+      await expect
+        .poll(() => worker.stats())
+        .toMatchObject({ active: 0, queued: 0 });
+    }, 30_000);
+
+    it('leaves no slot without an owner when a message arrives after its request ended', async () => {
+      const tablePrefix = freshPrefix();
+      let isLate = false;
+      let deliver!: () => void;
+      const delivered = new Promise<void>(resolve => {
+        deliver = resolve;
+      });
+      const worker = createPostgresConcurrencyLimiter({
+        db: observed(db, sql => {
+          if (isLate && isAcquire(sql)) {
+            isLate = false;
+            return delivered;
+          }
+        }),
+        name: 'shared',
+        tablePrefix,
+        maxConcurrent: 2,
+        leaseTtlMs: 1_500,
+        queueEntryTtlMs: 20_000,
+      });
+      await worker.stats();
+      isLate = true;
+      // The second message takes the slots, and the first one comes later.
+      const controller = new AbortController();
+      const kept = worker.acquire(request());
+      const cancelled = worker.acquire(request(undefined, controller.signal));
+      const lease = await kept;
+      await cancelled;
+      await worker.release(lease);
+      await worker.release(await cancelled);
+      deliver();
+      await expect
+        .poll(
+          async () =>
+            (await db.query(`SELECT id FROM "${tablePrefix}_entries"`)).rows
+              .length,
+          { interval: 5, timeout: 400 },
+        )
+        .toBe(0);
+      await new Promise(resolve => setTimeout(resolve, 200));
+      expect(await worker.stats()).toMatchObject({ active: 0, queued: 0 });
+    }, 30_000);
+
+    it('reports a timeout when the answer of the check that ended the wait is lost', async () => {
+      let isLost = false;
+      const losing: PostgresPool = {
+        async connect() {
+          const client = await db.connect();
+          return {
+            async query(sql, params) {
+              const result = await client.query(sql, params as unknown[]);
+              if (isLost || !isCheck(sql)) return result;
+              const last = (result as unknown as { rows: unknown[] }[]).at(-2);
+              // The check that removes the expired queue entry.
+              if (isExpired(last?.rows[0])) {
+                isLost = true;
+                throw new Error('connection lost');
+              }
+              return result;
+            },
+            release: error => {
+              client.release(error);
+            },
+          };
+        },
+      };
+      const isExpired = (row: unknown) =>
+        (row as { state?: string } | undefined)?.state === 'expired';
+      const { free, rejections } = await startWaiters(
+        1,
+        losing,
+        {},
+        undefined,
+        1_000,
+      );
+      expect(await rejections()).toEqual([
+        expect.any(ConcurrencyTimeoutError) as unknown,
+      ]);
+      expect(isLost).toBe(true);
+      await free();
+    }, 30_000);
+
+    it('returns the slots that the database grants after the query timeout', async () => {
+      const { default: pg } = await import('pg');
+      const impatient = new pg.Pool({
+        connectionString: pgUrl,
+        max: 10,
+        query_timeout: 500,
+      });
+      impatient.on('error', () => undefined);
+      const blocker = await db.connect();
+      try {
+        const tablePrefix = freshPrefix();
+        const shared = { name: 'shared', tablePrefix, maxConcurrent: 3 };
+        // Writes with a patient pool, so a slow disk is no timeout.
+        const other = createPostgresConcurrencyLimiter({ ...shared, db });
+        await other.release(await other.acquire(request()));
+        const worker = createPostgresConcurrencyLimiter({
+          ...shared,
+          db: impatient,
+        });
+        await worker.stats();
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT fingerprint FROM "${tablePrefix}_limiters" FOR UPDATE`,
+        );
+        const results = await Promise.allSettled(
+          [1, 2, 3].map(() => worker.acquire(request())),
+        );
+        expect(results.map(({ status }) => status)).toEqual(
+          Array(3).fill('rejected'),
+        );
+        await blocker.query('COMMIT');
+        await new Promise(resolve => setTimeout(resolve, 500));
+        const { rows } = await db.query(
+          `SELECT id, state FROM "${tablePrefix}_entries"`,
+        );
+        expect(rows).toEqual([]);
+      } finally {
+        blocker.release(true);
+        await impatient.end();
+      }
+    }, 30_000);
+
+    it('still sends one message per operation after a timeout in the first one', async () => {
+      const { default: pg } = await import('pg');
+      const impatient = new pg.Pool({
+        connectionString: pgUrl,
+        max: 2,
+        query_timeout: 1_500,
+      });
+      impatient.on('error', () => undefined);
+      const { messages, pool } = counting(impatient);
+      const tablePrefix = freshPrefix();
+      const blocker = await db.connect();
+      try {
+        // Another worker creates the tables, and is slow.
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT pg_advisory_xact_lock(hashtext('runcell-concurrency-schema:${tablePrefix}'))`,
+        );
+        const worker = createPostgresConcurrencyLimiter({
+          db: pool,
+          name: 'shared',
+          tablePrefix,
+          maxConcurrent: 1,
+        });
+        const pending = worker.acquire(request());
+        await new Promise(resolve => setTimeout(resolve, 2_000));
+        await blocker.query('COMMIT');
+        const lease = await pending;
+        messages.length = 0;
+        await worker.release(lease);
+        expect(messages).toHaveLength(1);
+      } finally {
+        blocker.release(true);
+        await impatient.end();
+      }
+    }, 30_000);
+
+    it.each([
+      // A timeout of the driver has no code and says nothing about the pool.
+      { failures: 1, isTogether: true },
+      { failures: Infinity, isTogether: false },
+    ])(
+      'joins statements: $isTogether, when $failures joined messages fail without a code',
+      async ({ failures, isTogether }) => {
+        let left = failures;
+        const { messages, pool } = counting(
+          observed(db, sql => {
+            if (sql.includes(';\n') && left > 0) {
+              left -= 1;
+              throw new Error('no answer');
+            }
+          }),
+        );
+        const worker = createPostgresConcurrencyLimiter({
+          db: pool,
+          name: 'shared',
+          tablePrefix: freshPrefix(),
+          maxConcurrent: 1,
+        });
+        const lease = await worker.acquire(request());
+        messages.length = 0;
+        await worker.release(lease);
+        expect(messages.length === 1).toBe(isTogether);
+      },
+      30_000,
+    );
+
+    it('survives a database that refuses connections for a moment', async () => {
+      let downUntil = 0;
+      const worker = createPostgresConcurrencyLimiter({
+        db: observed(db, () => {
+          if (performance.now() < downUntil) {
+            throw Object.assign(new Error('starting up'), { code: '57P03' });
+          }
+        }),
+        name: 'shared',
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 3,
+      });
+      await worker.stats();
+      downUntil = performance.now() + 200;
+      const leases = await Promise.all(
+        [1, 2, 3].map(() => worker.acquire(request())),
+      );
+      await Promise.all(leases.map(lease => worker.release(lease)));
+      expect(await worker.stats()).toMatchObject({ active: 0, queued: 0 });
+    }, 30_000);
+
+    it.each(['acquire', 'renew', 'release'] as const)(
+      'completes %s when the server ends its connection',
+      async operation => {
+        const { default: pg } = await import('pg');
+        const tablePrefix = freshPrefix();
+        const pool = new pg.Pool({
+          connectionString: pgUrl,
+          max: 3,
+          application_name: tablePrefix,
+        });
+        pool.on('error', () => undefined);
+        const uncaught: unknown[] = [];
+        const onUncaught = (error: unknown) => uncaught.push(error);
+        process.on('uncaughtException', onUncaught);
+        const blocker = await db.connect();
+        try {
+          const worker = createPostgresConcurrencyLimiter({
+            db: pool,
+            name: 'shared',
+            tablePrefix,
+            maxConcurrent: 2,
+          });
+          const lease = await worker.acquire(request());
+          await blocker.query('BEGIN');
+          await blocker.query(`LOCK TABLE "${tablePrefix}_entries"`);
+          const work =
+            operation === 'acquire'
+              ? worker.acquire(request())
+              : operation === 'renew'
+                ? worker.renew(lease, { signal: signal() })
+                : worker.release(lease);
+          const settled = Promise.allSettled([work]);
+          await expect
+            .poll(
+              async () =>
+                (
+                  await db.query(
+                    `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                     WHERE application_name = $1 AND wait_event_type = 'Lock'`,
+                    [tablePrefix],
+                  )
+                ).rows.length,
+              { interval: 20 },
+            )
+            .toBe(1);
+          await blocker.query('COMMIT');
+          expect(await settled).toMatchObject([{ status: 'fulfilled' }]);
+          expect(await worker.stats()).toMatchObject({
+            active: { acquire: 2, renew: 1, release: 0 }[operation],
+          });
+          // The error event can come after the answer.
+          await new Promise(resolve => setTimeout(resolve, 100));
+          expect(uncaught).toEqual([]);
+        } finally {
+          process.off('uncaughtException', onUncaught);
+          blocker.release(true);
+          await pool.end();
+        }
+      },
+      30_000,
+    );
+
+    it('leaves no error listener on the clients', async () => {
+      const { default: pg } = await import('pg');
+      const pool = new pg.Pool({ connectionString: pgUrl, max: 1 });
+      const warnings: Error[] = [];
+      const onWarning = (warning: Error) => warnings.push(warning);
+      process.on('warning', onWarning);
+      try {
+        const worker = createPostgresConcurrencyLimiter({
+          db: pool,
+          name: 'shared',
+          tablePrefix: freshPrefix(),
+          maxConcurrent: 1,
+        });
+        const listeners = async () => {
+          const client = await pool.connect();
+          const count = client.listenerCount('error');
+          client.release();
+          return count;
+        };
+        const before = await listeners();
+        for (let i = 0; i < 1_000; i += 1) await worker.stats();
+        expect(await listeners()).toBe(before);
+        expect(warnings).toEqual([]);
+      } finally {
+        process.off('warning', onWarning);
+        await pool.end();
+      }
+    }, 30_000);
+
+    describe('on a client that the application left in a transaction', () => {
+      const LEFT_OPEN_MS = 2_000;
+
+      /** A pool of one client whose transaction began `LEFT_OPEN_MS` ago. */
+      async function withOpenTransaction(
+        test: (
+          pool: PostgresPool,
+          leaveOpen: () => Promise<void>,
+        ) => Promise<void>,
+      ) {
+        const { default: pg } = await import('pg');
+        const single = new pg.Pool({ connectionString: pgUrl, max: 1 });
+        try {
+          await test(single, async () => {
+            const client = await single.connect();
+            await client.query('BEGIN');
+            await client.query('SELECT 1');
+            client.release();
+            await new Promise(resolve => setTimeout(resolve, LEFT_OPEN_MS));
+          });
+        } finally {
+          await single.end();
+        }
+      }
+
+      const realLeft = async (tablePrefix: string, id: string) =>
+        Number(
+          (
+            await db.query<{ ms: number }>(
+              `SELECT (extract(epoch from (lease_expires_at - clock_timestamp())) * 1000)::float8 AS ms
+               FROM "${tablePrefix}_entries" WHERE id = $1`,
+              [id],
+            )
+          ).rows[0]?.ms,
+        );
+
+      it('never reports a lease that is longer than the real one', async () => {
+        await withOpenTransaction(async (pool, leaveOpen) => {
+          const tablePrefix = freshPrefix();
+          const worker = createPostgresConcurrencyLimiter({
+            db: pool,
+            name: 'shared',
+            tablePrefix,
+            maxConcurrent: 1,
+          });
+          await worker.stats();
+          await leaveOpen();
+          const lease = await worker.acquire(request());
+          const acquiredAt = performance.now();
+          const acquired = await realLeft(tablePrefix, lease.id);
+          expect(lease.ttlMs - (performance.now() - acquiredAt)).toBeLessThan(
+            acquired + 50,
+          );
+
+          await leaveOpen();
+          const next = await worker.renew(lease, { signal: signal() });
+          const renewedAt = performance.now();
+          const renewed = await realLeft(tablePrefix, lease.id);
+          expect(
+            (next?.ttlMs ?? 0) - (performance.now() - renewedAt),
+          ).toBeLessThan(renewed + 50);
+
+          // The queued path: a check finds the slot.
+          const other = createPostgresConcurrencyLimiter({
+            db,
+            name: 'shared',
+            tablePrefix,
+            maxConcurrent: 1,
+          });
+          const waiting = createPostgresConcurrencyLimiter({
+            db: pool,
+            name: 'shared',
+            tablePrefix,
+            maxConcurrent: 1,
+            pollIntervalMs: 3_000,
+          });
+          await waiting.stats();
+          const pending = waiting.acquire(request());
+          await expect.poll(async () => (await other.stats()).queued).toBe(1);
+          const open = leaveOpen();
+          await other.release(lease);
+          await open;
+          const queued = await pending;
+          const queuedAt = performance.now();
+          const left = await realLeft(tablePrefix, queued.id);
+          expect(queued.ttlMs - (performance.now() - queuedAt)).toBeLessThan(
+            left + 50,
+          );
+          await waiting.release(queued);
+        });
+      }, 30_000);
+
+      it('gives a request its whole wait limit and queue entry TTL', async () => {
+        await withOpenTransaction(async (pool, leaveOpen) => {
+          const tablePrefix = freshPrefix();
+          const shared = { name: 'shared', tablePrefix, maxConcurrent: 1 };
+          const other = createPostgresConcurrencyLimiter({ ...shared, db });
+          const held = await other.acquire(request());
+          const worker = createPostgresConcurrencyLimiter({
+            ...shared,
+            db: pool,
+            pollIntervalMs: 20,
+          });
+          await worker.stats();
+          await leaveOpen();
+          const pending = worker.acquire(request(1_500));
+          const settled = Promise.allSettled([pending]);
+          await new Promise(resolve => setTimeout(resolve, 500));
+          await other.release(held);
+          expect(await settled).toMatchObject([{ status: 'fulfilled' }]);
+          await worker.release(await pending);
+        });
+      }, 30_000);
+    });
+
+    it('accepts ids with half of a surrogate pair', async () => {
+      const worker = createPostgresConcurrencyLimiter({
+        db,
+        name: 'shared',
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 1,
+      });
+      const lease = await worker.acquire({ ...request(), runId: 'a\ud800b' });
+      const id = `${lease.id}\udc00`;
+      expect(
+        await worker.renew({ ...lease, id }, { signal: signal() }),
+      ).toBeUndefined();
+      await worker.release({ ...lease, id });
+      await worker.release(lease);
+      expect(await worker.stats()).toMatchObject({ active: 0, queued: 0 });
+    }, 30_000);
+
     it('checks all waiting requests with one transaction per interval', async () => {
       let commits = 0;
       const { free, rejections } = await startWaiters(
@@ -1043,7 +1675,11 @@ describe.runIf(Boolean(pgUrl))(
       const errors = await rejections();
       expect(errors).toHaveLength(200);
       expect(new Set(errors)).toEqual(new Set([controller.signal.reason]));
-      expect(await other.stats()).toMatchObject({ active: 1, queued: 0 });
+      // An allocation of another request can hold a row that a cancellation
+      // needs, so the entries can stay for a moment.
+      await expect
+        .poll(() => other.stats(), { timeout: 5_000 })
+        .toMatchObject({ active: 1, queued: 0 });
       const after = checks;
       await new Promise(resolve => setTimeout(resolve, 200));
       expect(checks).toBe(after);

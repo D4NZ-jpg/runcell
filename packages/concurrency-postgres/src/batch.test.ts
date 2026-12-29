@@ -87,18 +87,68 @@ describe('createBatcher', () => {
     ]);
   });
 
-  it('starts the next batch when one hangs, and still settles the first', async () => {
-    let end!: () => void;
-    const hang = new Promise<void>(resolve => {
-      end = resolve;
+  /** An answer that the test gives later. */
+  function pending() {
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const answer = new Promise<void>((onAnswer, onError) => {
+      resolve = onAnswer;
+      reject = onError;
     });
-    const { submit } = recorded((_, attempt) =>
-      attempt === 1 ? hang : undefined,
+    return { answer, resolve, reject };
+  }
+
+  it('sends the operations of a batch that hangs again with the next ones', async () => {
+    const hang = pending();
+    const { batches, submit } = recorded((_, attempt) =>
+      attempt === 1 ? hang.answer : undefined,
     );
-    const first = submit('a');
+    const first = [submit('a'), submit('b')];
     await later(1);
+    const second = submit('c');
+    expect(await Promise.all([...first, second])).toEqual(['A', 'B', 'C']);
+    expect(batches).toEqual([
+      ['a', 'b'],
+      ['a', 'b', 'c'],
+    ]);
+    // The late failure of the first attempt changes nothing.
+    hang.reject(new Error('connection lost'));
+    expect(await submit('d')).toBe('D');
+    expect(batches).toHaveLength(3);
+  });
+
+  it('takes the first answer when both attempts are slow', async () => {
+    const hangs = [pending(), pending()];
+    const { batches, submit } = recorded(
+      (_, attempt) => hangs[attempt - 1]?.answer,
+    );
+    const result = submit('a');
+    await expect.poll(() => batches.length).toBe(2);
+    hangs[1]?.reject(new Error('connection lost'));
+    await later(1);
+    hangs[0]?.resolve();
+    expect(await result).toBe('A');
+  });
+
+  it('sends an operation twice at most, and goes on with the next ones', async () => {
+    const { batches, submit } = recorded(items =>
+      items.includes('a') ? pending().answer : undefined,
+    );
+    void submit('a');
+    await later(HANG_MS * 4);
+    expect(batches).toEqual([['a'], ['a']]);
     expect(await submit('b')).toBe('B');
-    end();
-    expect(await first).toBe('A');
+  });
+
+  it('waits a moment before it sends a failed batch again', async () => {
+    const times: number[] = [];
+    const { submit } = recorded(() => {
+      times.push(performance.now());
+      if (times.length === 1) throw new Error('database restarts');
+    });
+    await submit('a');
+    const [first = 0, second = 0] = times;
+    // A tenth of `HANG_MS`, more or less a quarter. Timers can be 1 ms early.
+    expect(second - first).toBeGreaterThan((HANG_MS / 10) * 0.75 - 1);
   });
 });

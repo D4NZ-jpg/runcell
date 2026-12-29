@@ -28,6 +28,13 @@ export interface PostgresClient {
   ): Promise<{ rows: Record<string, unknown>[] }>;
   /** Return the client to its pool. A truthy argument discards the client. */
   release(error?: Error): void;
+  /**
+   * A `pg` client emits `error` when its connection breaks, which ends the
+   * process if nobody listens. If the client has both methods, the limiter
+   * listens while it uses the client.
+   */
+  on?(event: 'error', listener: (error: Error) => void): unknown;
+  removeListener?(event: 'error', listener: (error: Error) => void): unknown;
 }
 
 /**
@@ -156,6 +163,9 @@ const DEFAULT_PREFIX = 'runcell_concurrency';
 /** How long the cancellation after an unanswered wait waits for a lock. */
 const CANCEL_LOCK_TIMEOUT_MS = 250;
 
+/** Node.js runs a longer timer at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 /** How many operations one transaction holds the row lock for. */
 const MAX_BATCH_SIZE = 500;
 
@@ -215,7 +225,19 @@ interface Waiter {
 /** What an operation does with the limiter's row lock. */
 type Allocation =
   | { type: 'release' | 'cancel'; id: string }
-  | { type: 'acquire'; entry: NewEntry };
+  | { type: 'acquire'; request: NewRequest };
+
+/** A request that joins the queue. */
+interface NewRequest {
+  entry: NewEntry;
+  /** The messages with `entry` that have no answer yet. */
+  messages: number;
+  /**
+   * The request ended, or returned its slot. A message that the database gets
+   * later must not leave an entry, because no one would remove it.
+   */
+  hasLeft: boolean;
+}
 
 /**
  * A concurrency limiter that all workers which connect to the same
@@ -267,6 +289,10 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       '"queueEntryTtlMs" must be more than twice "pollIntervalMs".',
     );
   }
+  // How long to wait for the database before the limiter goes on without an
+  // answer. A slot must not expire before the next check can find it, or
+  // before a renewal that starts at half its TTL is sent again.
+  const hangMs = Math.min(queueEntryTtlMs, leaseTtlMs) / 3;
   const onConflict = options.onConflict ?? 'reject';
   const fingerprint = concurrencyLimitsFingerprint(limits);
   const { db } = options;
@@ -314,6 +340,13 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   ): Promise<T> => {
     const client = await db.connect();
     let discard: Error | undefined;
+    const onError = (error: Error) => {
+      discard = error;
+    };
+    const canListen =
+      typeof client.on === 'function' &&
+      typeof client.removeListener === 'function';
+    if (canListen) client.on?.('error', onError);
     try {
       return await fn(client);
     } catch (error) {
@@ -324,47 +357,72 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       }
       throw error;
     } finally {
+      // Before the release: then the pool listens again.
+      if (canListen) client.removeListener?.('error', onError);
       client.release(discard);
     }
   };
 
-  // Not every compatible pool accepts several statements in one message or
-  // returns all their results. The first transaction finds out. It can run
-  // twice without harm, so no other one ever has to.
+  /**
+   * Not every compatible pool accepts several statements in one message or
+   * returns all their results. The question waits for no lock, so its answer
+   * does not depend on what other workers do.
+   */
+  const askSendTogether = async (client: PostgresClient): Promise<boolean> => {
+    for (let isRepeated = false; ; isRepeated = true) {
+      try {
+        return (await sendTogether(client, ['SELECT 1'])) !== undefined;
+      } catch (error) {
+        const reason = unsupportedReason(error);
+        if (reason === undefined) throw error;
+        await client.query('ROLLBACK');
+        // An error without a code can also be a timeout of the driver. The
+        // answer is for the life of this object, so ask again.
+        if (reason === 'syntax' || isRepeated) return false;
+      }
+    }
+  };
+
   let canSendTogether = false;
   let isReady: Promise<void> | undefined;
   const ready = (): Promise<void> => {
-    const statements =
-      options.ensureSchema === false
-        ? ['SELECT 1']
-        : [
-            // `CREATE ... IF NOT EXISTS` is not safe when several workers run
-            // it at the same time on a fresh database. A transaction-scoped
-            // advisory lock serializes the workers and ends at commit, so it
-            // also works behind transaction-mode poolers.
-            sql.lockSchema(prefix),
-            ...postgresConcurrencySchemaSql(prefix),
-          ];
-    isReady ??= withClient(async client => {
-      try {
-        canSendTogether =
-          (await sendTogether(client, statements)) !== undefined;
-      } catch (error) {
-        if (!isUnsupported(error)) throw error;
-        await client.query('ROLLBACK');
-        await sendEach(client, statements);
-        canSendTogether = false;
-      }
-    }).catch((error: unknown) => {
-      isReady = undefined;
-      throw error;
+    if (isReady) return isReady;
+    const attempt = withClient(async client => {
+      canSendTogether = await askSendTogether(client);
+      if (options.ensureSchema === false) return;
+      // `CREATE ... IF NOT EXISTS` is not safe when several workers run it at
+      // the same time on a fresh database. A transaction-scoped advisory lock
+      // serializes the workers and ends at commit, so it also works behind
+      // transaction-mode poolers.
+      const statements = [
+        sql.lockSchema(prefix),
+        ...postgresConcurrencySchemaSql(prefix),
+      ];
+      await (canSendTogether ? sendTogether : sendEach)(client, statements);
     });
-    return isReady;
+    const forget = () => {
+      if (isReady === attempt) isReady = undefined;
+    };
+    // If the connection hangs, the next transaction starts again on another
+    // one. Before `hangMs`, because the batches are then sent once more.
+    const timer = setTimeout(forget, hangMs / 2);
+    isReady = attempt;
+    attempt.then(
+      () => {
+        clearTimeout(timer);
+        isReady = attempt;
+      },
+      () => {
+        clearTimeout(timer);
+        forget();
+      },
+    );
+    return attempt;
   };
 
   /**
    * Run a transaction. Returns the rows of each statement, and when it was
-   * sent (`performance.now()`), which is before its `now()`.
+   * sent (`performance.now()`), which is before its `statement_timestamp()`.
    */
   const transaction = async (
     statements: string[],
@@ -419,9 +477,6 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   // that waited since the last time that no check was in flight. A check that
   // hangs keeps its connection, also after the requests it checked left.
   let maxChecks = 0;
-  // How long to wait for the database before the poller goes on without an
-  // answer. A slot must not expire before the next check can find it.
-  const hangMs = Math.min(queueEntryTtlMs, leaseTtlMs) / 3;
   let endPause: (() => void) | undefined;
 
   const takeWaiter = (id: string): Waiter | undefined => {
@@ -583,6 +638,30 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       }
     });
 
+  // The new requests with a message that has no answer yet, by entry id.
+  const sending = new Map<string, NewRequest>();
+
+  /** Remove what a late message leaves of the requests that have left. */
+  const whileSending = async <T>(
+    requests: NewRequest[],
+    send: () => Promise<T>,
+  ): Promise<T> => {
+    for (const request of requests) {
+      request.messages += 1;
+      sending.set(request.entry.id, request);
+    }
+    try {
+      return await send();
+    } finally {
+      for (const request of requests) {
+        const { id } = request.entry;
+        request.messages -= 1;
+        if (request.messages === 0) sending.delete(id);
+        if (request.hasLeft) void cancelEntry(id).catch(() => undefined);
+      }
+    }
+  };
+
   /**
    * Release, cancel, and add requests in one transaction. Returns an error
    * or the queue entry for each operation, in the same order. The entry of a
@@ -597,13 +676,18 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   ): Promise<(QueueCheck | Error)[]> => {
     const released: string[] = [];
     const cancelled: string[] = [];
-    const added: NewEntry[] = [];
+    const added: NewRequest[] = [];
     for (const operation of operations) {
-      if (operation.type === 'acquire') added.push(operation.entry);
-      else if (operation.type === 'release') released.push(operation.id);
+      if (operation.type === 'acquire') {
+        const { request } = operation;
+        // An earlier message can have added a request that left since then.
+        if (request.hasLeft) cancelled.push(request.entry.id);
+        else added.push(request);
+      } else if (operation.type === 'release') released.push(operation.id);
       else cancelled.push(operation.id);
     }
-    const addedIds = added.map(({ id }) => id);
+    const entries = added.map(({ entry }) => entry);
+    const addedIds = entries.map(({ id }) => id);
 
     const statements: string[] = [];
     const add = (...more: string[]) => statements.push(...more) - 1;
@@ -614,13 +698,15 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     add(...sql.lock({ replace: added.length > 0 && onConflict === 'replace' }));
     if (released.length > 0) add(sql.release(released));
     if (cancelled.length > 0) add(sql.cancel(cancelled));
-    const grants = add(...sql.allocate(added));
+    const grants = add(...sql.allocate(entries));
     if (added.length > 0 && limits.maxQueued !== undefined) {
       add(sql.enforceMaxQueued(addedIds, limits.maxQueued));
     }
     const read = added.length > 0 ? add(sql.entries(addedIds)) : undefined;
 
-    const { started, results } = await transaction(statements);
+    const { started, results } = await whileSending(added, () =>
+      transaction(statements),
+    );
     // Requests of this limiter object need not wait for the next check.
     settleGrants(started, results[grants] ?? []);
     const hasOtherLimits = results[lock]?.[0]?.limits !== 'current';
@@ -630,7 +716,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       if (operation.type !== 'acquire') return { started, row: undefined };
       return hasOtherLimits
         ? limitsError()
-        : { started, row: byId.get(operation.entry.id) };
+        : { started, row: byId.get(operation.request.entry.id) };
     });
   };
 
@@ -671,6 +757,39 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     clearTimeout(timer);
   };
 
+  const timeoutError = (workload: string, waitedMs: unknown) =>
+    new ConcurrencyTimeoutError(
+      `No "${name}" concurrency slot was free after ${Math.round(
+        Number(waitedMs),
+      )} ms.`,
+      { limiter: name, workload },
+    );
+
+  /**
+   * The answer to the first message of a request. Rejects at the abort, and
+   * resolves with undefined when the wait limit passed without an answer.
+   */
+  const answerInTime = <T>(
+    answer: Promise<T>,
+    signal: AbortSignal,
+    waitMs = Infinity,
+  ): Promise<T | undefined> =>
+    new Promise((resolve, reject) => {
+      const onAbort = () => {
+        reject(signal.reason as Error);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      const limit = waitMs + hangMs;
+      const timer =
+        limit <= MAX_TIMER_MS
+          ? setTimeout(resolve, limit, undefined)
+          : undefined;
+      answer.then(resolve, reject).finally(() => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+      });
+    });
+
   const expiredError = () =>
     new Error(
       `Concurrency slot on limiter "${name}" expired before it was returned.`,
@@ -700,9 +819,8 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     const workload = target.name;
     const waitMs = minDefined(request.timeoutMs, target.settings.maxWaitMs);
     const id = randomUUID();
-
-    const first = await allocations.submit({
-      type: 'acquire',
+    const askedAt = performance.now();
+    const added: NewRequest = {
       entry: {
         id,
         workload,
@@ -711,18 +829,30 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
         runId: request.runId,
         rootRunId: request.rootRunId,
       },
-    });
-    if (first instanceof Error) {
-      throw first;
-    }
-    if (first.row === undefined) {
-      throw new ConcurrencyQueueFullError(
-        `Concurrency queue "${name}" is full (${limits.maxQueued ?? 0} waiting).`,
-        { limiter: name, workload },
-      );
-    }
+      messages: 0,
+      hasLeft: false,
+    };
 
     try {
+      const first = await answerInTime(
+        allocations.submit({ type: 'acquire', request: added }),
+        signal,
+        waitMs,
+      );
+      if (first === undefined) {
+        // Not awaited: the database does not answer.
+        void cancelEntry(id).catch(() => undefined);
+        throw timeoutError(workload, waitMs);
+      }
+      if (first instanceof Error) {
+        throw first;
+      }
+      if (first.row === undefined) {
+        throw new ConcurrencyQueueFullError(
+          `Concurrency queue "${name}" is full (${limits.maxQueued ?? 0} waiting).`,
+          { limiter: name, workload },
+        );
+      }
       const { started, row } =
         first.row.state === 'waiting'
           ? await waitForChange(id, signal, waitMs)
@@ -743,17 +873,18 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
         return result;
       }
       if (row?.state === 'expired') {
-        throw new ConcurrencyTimeoutError(
-          `No "${name}" concurrency slot was free after ${Math.round(
-            Number(row.wait_ms),
-          )} ms.`,
-          { limiter: name, workload },
-        );
+        throw timeoutError(workload, row.wait_ms);
+      }
+      // The check that removed the expired entry can lose its answer.
+      const waitedMs = performance.now() - askedAt;
+      if (waitMs !== undefined && waitedMs >= waitMs) {
+        throw timeoutError(workload, waitedMs);
       }
       throw new Error(
         `Queue entry on concurrency limiter "${name}" disappeared (expired without a heartbeat).`,
       );
     } catch (error) {
+      added.hasLeft = true;
       if (isAborted(signal)) {
         await leaveQueue(id);
         throw signal.reason;
@@ -763,7 +894,8 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
         error instanceof ConcurrencyConfigError
       ) {
         // Best effort: do not leave a queue entry behind on a database
-        // error or when another worker replaced the limits.
+        // error or when another worker replaced the limits. After a timeout
+        // of the driver, the database can still complete the message.
         await leaveQueue(id);
       }
       throw error;
@@ -804,6 +936,8 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     },
 
     async release(current) {
+      const request = sending.get(current.id);
+      if (request) request.hasLeft = true;
       await allocations.submit({ type: 'release', id: current.id }, true);
     },
 
@@ -865,9 +999,10 @@ function jitter(base: number): number {
  * A pool that prepares every statement refuses a message with several: with a
  * syntax error from PostgreSQL, or with an error of its own that has no code.
  */
-function isUnsupported(error: unknown): boolean {
+function unsupportedReason(error: unknown): 'syntax' | 'unknown' | undefined {
   const code = (error as { code?: unknown } | undefined)?.code;
-  return code === undefined || code === '42601';
+  if (code === '42601') return 'syntax';
+  return code === undefined ? 'unknown' : undefined;
 }
 
 function asError(value: unknown): Error {

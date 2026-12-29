@@ -1,6 +1,14 @@
-/** An operation that waits for its batch. */
+/** How often an operation is sent before its failure counts. */
+const MAX_ATTEMPTS = 2;
+
+/** An operation that waits for a batch, or for the answer to one. */
 interface Pending<Item, Result> {
   item: Item;
+  isUrgent: boolean;
+  isSettled: boolean;
+  attempts: number;
+  /** The attempts that have not ended. */
+  running: number;
   resolve: (result: Result) => void;
   reject: (error: unknown) => void;
 }
@@ -9,7 +17,10 @@ export interface BatcherOptions<Item, Result> {
   /** Runs one batch. Returns one result for each item, in the same order. */
   run: (items: Item[]) => Promise<Result[]>;
   maxSize: number;
-  /** How long to wait for a batch before the next one starts. */
+  /**
+   * How long to wait for a batch before the next one starts. The operations
+   * without an answer are then sent again with that next one.
+   */
   hangMs: number;
 }
 
@@ -22,54 +33,96 @@ export interface Batcher<Item, Result> {
  * Runs the operations that arrive while a batch is in flight together in the
  * next one. Thus, they use one connection, however many they are.
  *
- * `run` must be idempotent: a batch that fails runs a second time, because
- * one lost connection must not fail all of its operations.
+ * `run` must be idempotent, also when two runs with the same item overlap:
+ * one connection that breaks or hangs must not fail all operations of its
+ * batch. Thus, they are sent once more, and the first answer counts.
  */
 export function createBatcher<Item, Result>({
   run,
   maxSize,
   hangMs,
 }: BatcherOptions<Item, Result>): Batcher<Item, Result> {
-  const urgent: Pending<Item, Result>[] = [];
-  const normal: Pending<Item, Result>[] = [];
+  type Operation = Pending<Item, Result>;
+  let queue: Operation[] = [];
   let isRunning = false;
 
-  const attempt = async (batch: Pending<Item, Result>[]): Promise<void> => {
+  /** The urgent operations first, then the oldest. */
+  const takeBatch = (): Operation[] => {
+    const open = queue.filter(({ isSettled }) => !isSettled);
+    const sorted = [
+      ...open.filter(({ isUrgent }) => isUrgent),
+      ...open.filter(({ isUrgent }) => !isUrgent),
+    ];
+    queue = sorted.slice(maxSize);
+    return sorted.slice(0, maxSize);
+  };
+
+  const send = async (batch: Operation[]): Promise<void> => {
     const results = await run(batch.map(({ item }) => item));
-    batch.forEach(({ resolve }, i) => {
-      resolve(results[i] as Result);
+    batch.forEach((operation, i) => {
+      operation.isSettled = true;
+      operation.resolve(results[i] as Result);
     });
   };
 
-  const execute = async (batch: Pending<Item, Result>[]): Promise<void> => {
+  const fail = (operation: Operation, error: unknown): void => {
+    operation.isSettled = true;
+    operation.reject(error);
+  };
+
+  /** Never rejects. Leaves the operations open that can be sent again. */
+  const attempt = async (batch: Operation[]): Promise<void> => {
+    for (const operation of batch) {
+      operation.attempts += 1;
+      operation.running += 1;
+    }
+    let lastError: unknown;
     try {
-      await attempt(batch);
+      await send(batch);
     } catch (error) {
-      // A value that PostgreSQL refuses must fail only its own operation.
-      const parts = isDataError(error) ? batch.map(one => [one]) : [batch];
-      for (const part of parts) {
-        try {
-          await attempt(part);
-        } catch (secondError) {
-          for (const { reject } of part) reject(secondError);
+      lastError = error;
+      if (isDataError(error)) {
+        // A value that PostgreSQL refuses must fail only its own operation.
+        for (const operation of batch) {
+          if (operation.isSettled) continue;
+          try {
+            if (batch.length === 1) throw error;
+            await send([operation]);
+          } catch (ownError) {
+            lastError = ownError;
+            if (isDataError(ownError)) fail(operation, ownError);
+          }
         }
+      }
+    }
+    for (const operation of batch) {
+      operation.running -= 1;
+      if (
+        !operation.isSettled &&
+        operation.running === 0 &&
+        operation.attempts >= MAX_ATTEMPTS
+      ) {
+        fail(operation, lastError);
       }
     }
   };
 
   const drain = async (): Promise<void> => {
-    while (urgent.length + normal.length > 0) {
-      const batch = urgent.splice(0, maxSize);
-      batch.push(...normal.splice(0, maxSize - batch.length));
+    while (queue.length > 0) {
+      const batch = takeBatch();
+      if (batch.length === 0) break;
       // Do not wait forever for a batch on a connection that hangs.
-      let timer: NodeJS.Timeout | undefined;
-      await Promise.race([
-        execute(batch),
-        new Promise(resolve => {
-          timer = setTimeout(resolve, hangMs);
-        }),
-      ]);
-      clearTimeout(timer);
+      const hasEnded = await endsWithin(attempt(batch), hangMs);
+      const again = batch.filter(
+        ({ isSettled, attempts }) => !isSettled && attempts < MAX_ATTEMPTS,
+      );
+      if (again.length === 0) continue;
+      if (hasEnded) {
+        // Give a database that restarts a moment. Workers that lost their
+        // connections together must not all come back together.
+        await sleep((hangMs / 10) * (0.75 + Math.random() * 0.5));
+      }
+      queue.unshift(...again);
     }
     isRunning = false;
   };
@@ -77,7 +130,15 @@ export function createBatcher<Item, Result>({
   return {
     submit: (item, isUrgent = false) =>
       new Promise((resolve, reject) => {
-        (isUrgent ? urgent : normal).push({ item, resolve, reject });
+        queue.push({
+          item,
+          isUrgent,
+          isSettled: false,
+          attempts: 0,
+          running: 0,
+          resolve,
+          reject,
+        });
         if (!isRunning) {
           isRunning = true;
           // Operations that start in the same turn share the first batch.
@@ -85,6 +146,22 @@ export function createBatcher<Item, Result>({
         }
       }),
   };
+}
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise(resolve => setTimeout(resolve, ms));
+
+/** False when `work` has not ended after `ms`. */
+async function endsWithin(work: Promise<void>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const hasEnded = await Promise.race([
+    work.then(() => true),
+    new Promise<false>(resolve => {
+      timer = setTimeout(resolve, ms, false);
+    }),
+  ]);
+  clearTimeout(timer);
+  return hasEnded;
 }
 
 /** SQLSTATE class 22 or 23: PostgreSQL cannot convert or store a value. */

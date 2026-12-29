@@ -21,8 +21,16 @@ const number = (value: number): string => `'${value}'::float8`;
 const interval = (ms: number): string =>
   `(${number(ms)} * interval '1 millisecond')`;
 
+/**
+ * `jsonb` refuses half of a surrogate pair. `Buffer` replaces it with U+FFFD,
+ * as `pg` does with parameters.
+ */
 const json = (value: unknown): string =>
-  `${text(JSON.stringify(value))}::jsonb`;
+  `${text(
+    JSON.stringify(value, (_, part: unknown) =>
+      typeof part === 'string' ? Buffer.from(part).toString() : part,
+    ),
+  )}::jsonb`;
 
 /** One value for all ids, so `pg_stat_statements` sees one statement. */
 const list = (ids: readonly string[]): string =>
@@ -32,8 +40,15 @@ const list = (ids: readonly string[]): string =>
 const LIMITS_SETTING = 'runcell_concurrency.limits';
 const HAS_CURRENT_LIMITS = `current_setting('${LIMITS_SETTING}', true) = 'current'`;
 
-const LEFT_MS = `(extract(epoch from (lease_expires_at - now())) * 1000)::float8`;
-const WAITED_MS = `(extract(epoch from (now() - enqueued_at)) * 1000)::float8`;
+/**
+ * When the database got the message. Not `now()`: an application can return a
+ * client to the pool in an open transaction, whose `now()` is long ago. Then
+ * a lease would look longer than it is.
+ */
+const NOW = 'statement_timestamp()';
+
+const LEFT_MS = `(extract(epoch from (lease_expires_at - ${NOW})) * 1000)::float8`;
+const WAITED_MS = `(extract(epoch from (${NOW} - enqueued_at)) * 1000)::float8`;
 
 export interface NewEntry {
   id: string;
@@ -79,7 +94,7 @@ export function limiterStatements(options: {
       ];
       if (replace) {
         statements.push(
-          `UPDATE ${limiters} SET fingerprint = ${fingerprint}, updated_at = now()
+          `UPDATE ${limiters} SET fingerprint = ${fingerprint}, updated_at = ${NOW}
            WHERE limiter = ${name} AND fingerprint <> ${fingerprint} AND ${HAS_CURRENT_LIMITS}`,
         );
       }
@@ -106,10 +121,10 @@ export function limiterStatements(options: {
       { relaxCommit = false } = {},
     ): string[] {
       const statements = [
-        `DELETE FROM ${entries} WHERE limiter = ${name} AND state = 'granted' AND lease_expires_at <= now() AND ${HAS_CURRENT_LIMITS}`,
+        `DELETE FROM ${entries} WHERE limiter = ${name} AND state = 'granted' AND lease_expires_at <= ${NOW} AND ${HAS_CURRENT_LIMITS}`,
         // Queue entries of crashed or departed workers.
-        `DELETE FROM ${entries} WHERE limiter = ${name} AND state IN ('waiting', 'expired') AND heartbeat_expires_at <= now() AND ${HAS_CURRENT_LIMITS}`,
-        // `clock_timestamp()`: after a long wait for the row lock, `now()` can
+        `DELETE FROM ${entries} WHERE limiter = ${name} AND state IN ('waiting', 'expired') AND heartbeat_expires_at <= ${NOW} AND ${HAS_CURRENT_LIMITS}`,
+        // `clock_timestamp()`: after a long wait for the row lock, `NOW` can
         // be earlier than the deadline of a request that has already left.
         `UPDATE ${entries} SET state = 'expired' WHERE limiter = ${name} AND state = 'waiting' AND wait_deadline <= clock_timestamp() AND ${HAS_CURRENT_LIMITS}`,
       ];
@@ -118,9 +133,9 @@ export function limiterStatements(options: {
         // conflict is a repeated message whose first answer was lost.
         statements.push(
           `INSERT INTO ${entries}
-             (id, limiter, workload, state, wait_deadline, heartbeat_expires_at, request_id, run_id, root_run_id)
-           SELECT entry->>'id', ${name}, entry->>'workload', 'waiting',
-             now() + (entry->>'waitMs')::float8 * interval '1 millisecond',
+             (id, limiter, workload, state, enqueued_at, wait_deadline, heartbeat_expires_at, request_id, run_id, root_run_id)
+           SELECT entry->>'id', ${name}, entry->>'workload', 'waiting', ${NOW},
+             ${NOW} + (entry->>'waitMs')::float8 * interval '1 millisecond',
              clock_timestamp() + ${interval(queueEntryTtlMs)},
              entry->>'requestId', entry->>'runId', entry->>'rootRunId'
            FROM jsonb_array_elements(${json(added)}) WITH ORDINALITY AS added (entry, position)
@@ -206,11 +221,11 @@ export function limiterStatements(options: {
       `WITH checked AS (
          SELECT id, state, lease_expires_at, enqueued_at FROM ${entries} WHERE id IN (${list(ids)})
        ), heartbeat AS (
-         UPDATE ${entries} SET heartbeat_expires_at = now() + ${interval(queueEntryTtlMs)} * 1.1
+         UPDATE ${entries} SET heartbeat_expires_at = ${NOW} + ${interval(queueEntryTtlMs)} * 1.1
          WHERE id IN (
            SELECT id FROM ${entries}
            WHERE id IN (SELECT id FROM checked WHERE state = 'waiting')
-             AND state = 'waiting' AND heartbeat_expires_at < now() + ${interval(queueEntryTtlMs)}
+             AND state = 'waiting' AND heartbeat_expires_at < ${NOW} + ${interval(queueEntryTtlMs)}
            FOR UPDATE SKIP LOCKED
          )
        ), expired AS (
@@ -230,20 +245,20 @@ export function limiterStatements(options: {
     renew: (ids: readonly string[]) =>
       `WITH valid AS (
          SELECT id FROM ${entries}
-         WHERE id IN (${list(ids)}) AND limiter = ${name} AND state = 'granted' AND lease_expires_at > now()
+         WHERE id IN (${list(ids)}) AND limiter = ${name} AND state = 'granted' AND lease_expires_at > ${NOW}
          FOR UPDATE SKIP LOCKED
        ), renewed AS (
          UPDATE ${entries} e SET lease_expires_at = clock_timestamp() + ${interval(leaseTtlMs)}
          FROM valid WHERE e.id = valid.id
-         RETURNING e.id, (extract(epoch from (e.lease_expires_at - now())) * 1000)::float8 AS ttl_ms
+         RETURNING e.id, (extract(epoch from (e.lease_expires_at - ${NOW})) * 1000)::float8 AS ttl_ms
        )
        SELECT e.id, e.workload, r.ttl_ms FROM ${entries} e LEFT JOIN renewed r ON r.id = e.id
-       WHERE e.id IN (${list(ids)}) AND e.limiter = ${name} AND e.state = 'granted' AND e.lease_expires_at > now()`,
+       WHERE e.id IN (${list(ids)}) AND e.limiter = ${name} AND e.state = 'granted' AND e.lease_expires_at > ${NOW}`,
 
     stats: `SELECT workload, state, count(*)::int AS n FROM ${entries}
       WHERE limiter = ${name} AND (
-        (state = 'granted' AND lease_expires_at > now()) OR
-        (state = 'waiting' AND heartbeat_expires_at > now() AND (wait_deadline IS NULL OR wait_deadline > now()))
+        (state = 'granted' AND lease_expires_at > ${NOW}) OR
+        (state = 'waiting' AND heartbeat_expires_at > ${NOW} AND (wait_deadline IS NULL OR wait_deadline > ${NOW}))
       )
       GROUP BY workload, state`,
   };
