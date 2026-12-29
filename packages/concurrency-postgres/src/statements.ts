@@ -76,6 +76,11 @@ export function limiterStatements(options: {
     lockSchema: (prefix: string) =>
       `SELECT pg_advisory_xact_lock(hashtext(${text(`runcell-concurrency-schema:${prefix}`)}))`,
 
+    /** `exist`: whether the tables and the index are there. Takes no lock. */
+    schemaExists: `SELECT to_regclass(${text(limiters)}) IS NOT NULL AND EXISTS (
+        SELECT 1 FROM pg_index WHERE indrelid = to_regclass(${text(entries)}) AND NOT indisprimary
+      ) AS exist`,
+
     /**
      * Take the limiter's row lock. The lock statement returns `limits`:
      * `'current'` or `'other'`, or no row with `skipLocked` when another

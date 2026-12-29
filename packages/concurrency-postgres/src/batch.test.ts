@@ -140,6 +140,38 @@ describe('createBatcher', () => {
     expect(await submit('b')).toBe('B');
   });
 
+  /** What PostgreSQL answers when `lock_timeout` ends a statement. */
+  const locked = () =>
+    Object.assign(new Error('canceling statement due to lock timeout'), {
+      code: '55P03',
+    });
+
+  it('sends a batch again until it gets a lock that another transaction holds', async () => {
+    const { batches, submit } = recorded((_, attempt) => {
+      if (attempt <= 5) throw locked();
+    });
+    const start = performance.now();
+    expect(await submit('a')).toBe('A');
+    expect(batches).toHaveLength(6);
+    // Each attempt waited for the lock already, so there is no pause.
+    expect(performance.now() - start).toBeLessThan(HANG_MS);
+  });
+
+  it('fails an operation whose late first attempt did not get the lock', async () => {
+    const first = pending();
+    const lost = new Error('connection lost');
+    const { batches, submit } = recorded((_, attempt) => {
+      if (attempt === 1) return first.answer;
+      throw lost;
+    });
+    const result = submit('a').catch((error: unknown) => error);
+    await expect.poll(() => batches.length).toBe(2);
+    await later(1);
+    const error = locked();
+    first.reject(error);
+    expect(await result).toBe(error);
+  });
+
   it('waits a moment before it sends a failed batch again', async () => {
     const times: number[] = [];
     const { submit } = recorded(() => {

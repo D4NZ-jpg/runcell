@@ -656,6 +656,46 @@ describe.runIf(Boolean(pgUrl))(
       }
     }, 30_000);
 
+    it('starts while another worker is in the middle of a transaction', async () => {
+      const options = { db, name: 'shared', tablePrefix: freshPrefix() };
+      const running = createPostgresConcurrencyLimiter({
+        ...options,
+        maxConcurrent: 2,
+      });
+      const held = await running.acquire(request());
+      const blocker = await db.connect();
+      try {
+        // Any open transaction that wrote to the table.
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `UPDATE "${options.tablePrefix}_entries" SET state = state WHERE false`,
+        );
+        // Creating the index again would wait for that transaction, and the
+        // renewals of all workers would wait behind it.
+        const started = createPostgresConcurrencyLimiter({
+          ...options,
+          maxConcurrent: 2,
+        });
+        const within = <T>(work: Promise<T>) =>
+          Promise.race([
+            work,
+            new Promise<'blocked'>(resolve =>
+              setTimeout(resolve, 1_000, 'blocked'),
+            ),
+          ]);
+        const next = started.acquire(request());
+        expect(await within(next)).not.toBe('blocked');
+        expect(
+          await within(running.renew(held, { signal: signal() })),
+        ).not.toBe('blocked');
+        await blocker.query('COMMIT');
+        await started.release(await next);
+        await running.release(held);
+      } finally {
+        blocker.release(true);
+      }
+    }, 30_000);
+
     it('works when the connection of the very first message hangs', async () => {
       const hang = silent(db, () => true);
       hang.hangNext();
@@ -1343,6 +1383,44 @@ describe.runIf(Boolean(pgUrl))(
         await results;
       }
       await free();
+    }, 30_000);
+
+    it('renews over its only connection while another worker holds the row lock', async () => {
+      const { default: pg } = await import('pg');
+      const single = new pg.Pool({ connectionString: pgUrl, max: 1 });
+      const blocker = await db.connect();
+      try {
+        const tablePrefix = freshPrefix();
+        const worker = createPostgresConcurrencyLimiter({
+          db: single,
+          name: 'shared',
+          tablePrefix,
+          maxConcurrent: 2,
+          leaseTtlMs: 1_500,
+        });
+        const held = await worker.acquire(request());
+        // A worker of an older version that stops inside its transaction.
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT fingerprint FROM "${tablePrefix}_limiters" FOR UPDATE`,
+        );
+        const next = worker.acquire(request());
+        await new Promise(resolve => setTimeout(resolve, 50));
+        const start = performance.now();
+        for (let i = 0; i < 4; i += 1) {
+          expect(await worker.renew(held, { signal: signal() })).toBeDefined();
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+        // Longer than two attempts, so the request did not fail either.
+        expect(performance.now() - start).toBeGreaterThan(1_900);
+        await blocker.query('COMMIT');
+        await worker.release(await next);
+        await worker.release(held);
+        expect(await worker.stats()).toMatchObject({ active: 0, queued: 0 });
+      } finally {
+        blocker.release(true);
+        await single.end();
+      }
     }, 30_000);
 
     it('leaves connections for other queries when requests time out behind a held row lock', async () => {

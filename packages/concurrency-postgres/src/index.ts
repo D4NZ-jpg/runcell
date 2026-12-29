@@ -232,6 +232,8 @@ interface NewRequest {
   entry: NewEntry;
   /** The messages with `entry` that have no answer yet. */
   messages: number;
+  /** When the first message was built. The wait limit counts from then. */
+  firstSentAt?: number;
   /**
    * The request ended, or returned its slot. A message that the database gets
    * later must not leave an entry, because no one would remove it.
@@ -293,6 +295,10 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   // answer. A slot must not expire before the next check can find it, or
   // before a renewal that starts at half its TTL is sent again.
   const hangMs = Math.min(queueEntryTtlMs, leaseTtlMs) / 3;
+  // A worker of an older version can hold the row lock for long, because its
+  // transaction takes several round trips. Give the connection back after this
+  // time and ask again, so that a renewal gets it even if it is the only one.
+  const maxLockWaitMs = Math.max(1, Math.floor(hangMs / 2));
   const onConflict = options.onConflict ?? 'reject';
   const fingerprint = concurrencyLimitsFingerprint(limits);
   const { db } = options;
@@ -390,6 +396,11 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     const attempt = withClient(async client => {
       canSendTogether = await askSendTogether(client);
       if (options.ensureSchema === false) return;
+      // `CREATE INDEX IF NOT EXISTS` locks the table also when the index
+      // exists. It would wait for each open transaction that wrote to the
+      // table, and the renewals of all workers would wait behind it.
+      const { rows } = await client.query(sql.schemaExists);
+      if (rows[0]?.exist === true) return;
       // `CREATE ... IF NOT EXISTS` is not safe when several workers run it at
       // the same time on a fresh database. A transaction-scoped advisory lock
       // serializes the workers and ends at commit, so it also works behind
@@ -672,7 +683,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
    */
   const runAllocations = async (
     operations: Allocation[],
-    lockTimeoutMs?: number,
+    lockTimeoutMs = maxLockWaitMs,
   ): Promise<(QueueCheck | Error)[]> => {
     const released: string[] = [];
     const cancelled: string[] = [];
@@ -686,14 +697,22 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       } else if (operation.type === 'release') released.push(operation.id);
       else cancelled.push(operation.id);
     }
-    const entries = added.map(({ entry }) => entry);
+    const now = performance.now();
+    const entries = added.map(request => {
+      const { entry } = request;
+      request.firstSentAt ??= now;
+      return entry.waitMs === undefined
+        ? entry
+        : {
+            ...entry,
+            waitMs: Math.max(0, entry.waitMs - (now - request.firstSentAt)),
+          };
+    });
     const addedIds = entries.map(({ id }) => id);
 
     const statements: string[] = [];
     const add = (...more: string[]) => statements.push(...more) - 1;
-    if (lockTimeoutMs !== undefined) {
-      add(`SET LOCAL lock_timeout = ${lockTimeoutMs}`);
-    }
+    add(`SET LOCAL lock_timeout = ${lockTimeoutMs}`);
     const lock = statements.length + 1;
     add(...sql.lock({ replace: added.length > 0 && onConflict === 'replace' }));
     if (released.length > 0) add(sql.release(released));

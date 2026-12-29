@@ -8,14 +8,6 @@ the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ### Changed
 
-- Each operation is one message to the database. Before, taking a slot needed
-  11 round trips and a release 10 or 11, most of them while the limiter's row
-  lock was held.
-- Requests, releases and cancellations of one limiter object that arrive
-  together share one transaction. Renewals have their own.
-- An operation that fails runs a second time before it rejects.
-- A `db` pool that cannot send several statements in one `query()` call still
-  works, but slower: it gets the statements one by one.
 - One check now covers all requests that wait on a limiter object. Before,
   each waiting request ran its own transaction every `pollIntervalMs`, so the
   database load increased with the queue.
@@ -35,9 +27,6 @@ the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ### Fixed
 
-- Slots are no longer lost when many runs share a busy pool or a slow
-  database. Before, renewals waited for a connection behind new requests until
-  the slots expired.
 - A request that is already in the queue ends when it is cancelled or when its
   wait limit passes, also if the database does not answer. Until the database
   answers, each request can use up to two connections, including its

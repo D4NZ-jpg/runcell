@@ -35,7 +35,9 @@ export interface Batcher<Item, Result> {
  *
  * `run` must be idempotent, also when two runs with the same item overlap:
  * one connection that breaks or hangs must not fail all operations of its
- * batch. Thus, they are sent once more, and the first answer counts.
+ * batch. Thus, they are sent once more, and the first answer counts. A batch
+ * that gave up waiting for a lock is sent until it gets it: only its
+ * connection was in the way.
  */
 export function createBatcher<Item, Result>({
   run,
@@ -71,16 +73,22 @@ export function createBatcher<Item, Result>({
   };
 
   /** Never rejects. Leaves the operations open that can be sent again. */
-  const attempt = async (batch: Operation[]): Promise<void> => {
+  const attempt = async (
+    batch: Operation[],
+    state: { isAwaited: boolean },
+  ): Promise<void> => {
     for (const operation of batch) {
       operation.attempts += 1;
       operation.running += 1;
     }
     let lastError: unknown;
+    let isBusy = false;
     try {
       await send(batch);
     } catch (error) {
       lastError = error;
+      // Only while `drain` waits: later, nothing would send the batch again.
+      isBusy = state.isAwaited && isLockTimeout(error);
       if (isDataError(error)) {
         // A value that PostgreSQL refuses must fail only its own operation.
         for (const operation of batch) {
@@ -97,6 +105,7 @@ export function createBatcher<Item, Result>({
     }
     for (const operation of batch) {
       operation.running -= 1;
+      if (isBusy) operation.attempts -= 1;
       if (
         !operation.isSettled &&
         operation.running === 0 &&
@@ -112,12 +121,14 @@ export function createBatcher<Item, Result>({
       const batch = takeBatch();
       if (batch.length === 0) break;
       // Do not wait forever for a batch on a connection that hangs.
-      const hasEnded = await endsWithin(attempt(batch), hangMs);
+      const state = { isAwaited: true };
+      const hasEnded = await endsWithin(attempt(batch, state), hangMs);
+      state.isAwaited = false;
       const again = batch.filter(
         ({ isSettled, attempts }) => !isSettled && attempts < MAX_ATTEMPTS,
       );
       if (again.length === 0) continue;
-      if (hasEnded) {
+      if (hasEnded && again.some(({ attempts }) => attempts > 0)) {
         // Give a database that restarts a moment. Workers that lost their
         // connections together must not all come back together.
         await sleep((hangMs / 10) * (0.75 + Math.random() * 0.5));
@@ -162,6 +173,11 @@ async function endsWithin(work: Promise<void>, ms: number): Promise<boolean> {
   ]);
   clearTimeout(timer);
   return hasEnded;
+}
+
+/** SQLSTATE 55P03: another transaction held a lock for too long. */
+function isLockTimeout(error: unknown): boolean {
+  return (error as { code?: unknown } | undefined)?.code === '55P03';
 }
 
 /** SQLSTATE class 22 or 23: PostgreSQL cannot convert or store a value. */

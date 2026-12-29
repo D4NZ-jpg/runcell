@@ -41,6 +41,10 @@ several statements in one `query()` call and expects an array of results, as
 first transaction and sends the statements one by one. That is slower, and the
 row lock then lasts for several network round trips.
 
+A `pg` client emits an `error` event when its connection breaks. The limiter
+listens for it while it uses a client. For idle clients, your application must
+listen with `pool.on('error', ...)`, or the event ends the process.
+
 ## Options
 
 The limiter takes the same limits as `createConcurrencyLimiter`
@@ -70,8 +74,16 @@ takes these options:
   together share one transaction, releases first. Usually one such transaction
   is in the database at a time, and more wait in the worker. Renewals have
   their own transaction, so they do not wait behind new requests.
-- An operation that fails runs a second time before it rejects. If a
-  connection breaks after the commit, the second attempt finds the slot.
+- If a connection breaks or the database refuses it, acquires, releases and
+  renewals run a second time after a short delay (0.5 seconds with the default
+  options). If the connection broke after the commit, the second attempt finds
+  the slot. An outage that is longer than the delay still rejects the
+  operation.
+- If a connection does not answer for a third of the lesser of `leaseTtlMs`
+  and `queueEntryTtlMs`, its operations are sent once more on another
+  connection, and the first answer counts. A slot can still expire if the
+  second connection does not answer either, if the pool has no free
+  connection, or if the database stalls for longer than the rest of the lease.
 - The limiter holds no transaction or connection while a request waits or
   while a provider request runs.
 - Only one worker at a time allocates. The other workers use `SKIP LOCKED`
@@ -83,30 +95,34 @@ takes these options:
 - A check that grants no slot commits without a wait for the disk
   (`synchronous_commit = off` for that transaction). A database crash can
   lose such a check, but never a granted slot.
-- Slot expiry and wait deadlines use database time.
+- Slot expiry and wait deadlines use the database's clock, not the start of the
+  transaction. Thus, a lease is not reported too long if your application
+  returned the client in an open transaction.
 - After a worker crashes, its slots come back after `leaseTtlMs`. The
   limiter removes its queue entries after at most 1.1 times
   `queueEntryTtlMs`.
 - The limiter uses no session state. Thus, transaction-mode poolers such
   as PgBouncer work.
-- A database error rejects the operation. A waiting request rejects when
+- A database error that happens twice rejects the operation. A waiting request rejects when
   two checks in a row fail. RunCell then fails the run closed with
   `ConcurrencyLimiterError`.
-- If the database does not answer, a request that is already in the queue
-  still ends when it is cancelled or when its wait limit passes. It can end
-  late by up to `pollIntervalMs` plus the lesser of `leaseTtlMs` and
-  `queueEntryTtlMs`. A request that is not in the queue yet waits for the
-  database.
+- If the database does not answer, a request still ends when it is cancelled or
+  when its wait limit passes. It can end late by up to `pollIntervalMs` plus
+  the lesser of `leaseTtlMs` and `queueEntryTtlMs`.
+- The database can complete a message after its request ended. The limiter
+  then removes the queue entry or returns the slot. If the process ends before
+  that, the slot stays idle until its lease ends (`leaseTtlMs`).
 - While the database does not answer, the limiter uses up to two connections
   for each request that waited: one for a check and one for its
   cancellation.
 - Another transaction can hold the limiter's row lock for a long time, for
   example a stopped worker of version 0.1.1 or earlier. New requests, released
-  slots and cancelled requests then wait for that lock. While they do, a
-  worker uses one more connection at most every third of the lesser of
-  `leaseTtlMs` and `queueEntryTtlMs`. A run that reaches its `timeoutMs`
-  counts as a cancelled request. When the `maxWaitMs` of a queued request passes, its cancellation
-  stops after 250 ms without the lock. If a worker gives that request a slot
+  slots and cancelled requests then wait for that lock. A worker waits for it
+  with one connection, for at most a sixth of the lesser of `leaseTtlMs` and
+  `queueEntryTtlMs` at a time. It then returns the connection and asks again,
+  so that renewals can use it. A run that reaches its `timeoutMs` counts as a
+  cancelled request. When the `maxWaitMs` of a queued request passes, its
+  cancellation stops after 250 ms without the lock. If a worker gives that request a slot
   at the same time, the slot can stay idle until its lease ends
   (`leaseTtlMs`). If your application must always get a connection, give the
   limiter its own pool.
@@ -115,6 +131,12 @@ takes these options:
 
 Workers that start at the same time on a new database do not conflict.
 The limiter creates its tables under a transaction-scoped advisory lock.
+If the tables and their index exist, it creates nothing and takes no lock.
+
+Workers of version 0.1.1 and earlier create the index again at each start, which
+locks the table for a moment. If another worker stops in the middle of a
+transaction at that time, renewals of all workers wait, and slots can expire.
+This ends when the last old worker is gone.
 
 If the database role cannot run DDL, do these steps:
 
