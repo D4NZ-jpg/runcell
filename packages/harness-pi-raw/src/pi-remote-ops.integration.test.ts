@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSandboxProvider } from '../../agent/src/sandbox';
+import type { PiFileMutations } from './pi-file-mutations';
 import { createPiPathMapper } from './pi-paths';
 import { createPiRemoteOps, type PiRemoteOps } from './pi-remote-ops';
 
@@ -12,6 +13,7 @@ for (const type of ['virtual', 'host'] as const) {
     let rootDir: string;
     let ops: PiRemoteOps;
     let sandbox: Experimental_SandboxSession;
+    let fileMutations: PiFileMutations;
 
     beforeEach(async () => {
       rootDir = await mkdtemp(path.join(tmpdir(), 'pi-remote-ops-'));
@@ -19,9 +21,14 @@ for (const type of ['virtual', 'host'] as const) {
         type === 'host' ? { type, rootDir } : { type },
       ).createSession();
       const sandboxWorkDir = sandbox.defaultWorkingDirectory;
+      fileMutations = new Map();
       ops = createPiRemoteOps({
         sandbox,
         paths: createPiPathMapper({ hostWorkDir: rootDir, sandboxWorkDir }),
+        fileMutations,
+        sandboxId: "sandbox",
+        settleOnAbort: () => true,
+        isStopped: () => false,
       });
     });
 
@@ -41,6 +48,34 @@ for (const type of ['virtual', 'host'] as const) {
       await expect(ops.listDirectory('a.ts')).rejects.toThrow(
         'Not a directory',
       );
+    });
+
+    it('keeps parallel edits that spell one path differently', async () => {
+      const absolute = path.posix.join(
+        sandbox.defaultWorkingDirectory,
+        'src/a.ts',
+      );
+      const spellings = [
+        'src/a.ts',
+        './src/a.ts',
+        'src/../src//a.ts',
+        absolute,
+        `${absolute}/`,
+        path.join(rootDir, 'src/a.ts'),
+      ];
+      await ops.writeFile(
+        'src/a.ts',
+        spellings.map((_, index) => `<old${index}>`).join(''),
+      );
+      await Promise.all(
+        spellings.map((spelling, index) =>
+          ops.editFile(spelling, `<old${index}>`, `<new${index}>`),
+        ),
+      );
+      expect((await ops.readBuffer('src/a.ts')).toString('utf8')).toBe(
+        spellings.map((_, index) => `<new${index}>`).join(''),
+      );
+      expect(fileMutations.size).toBe(0);
     });
 
     it('preserves filename suffixes', async () => {

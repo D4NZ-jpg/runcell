@@ -69,7 +69,7 @@ describe('persistSessionFileToSandbox', () => {
     await persistSessionFileToSandbox({
       sandbox,
       sessionWorkDir: "/data/My Project's $HOME",
-      hostSessionDir: scratch,
+      hostSessionFile: path.join(scratch, 'session.jsonl'),
       sessionFileName: 'session.jsonl',
     });
 
@@ -102,7 +102,7 @@ describe('persistSessionFileToSandbox', () => {
       await persistSessionFileToSandbox({
         sandbox,
         sessionWorkDir,
-        hostSessionDir,
+        hostSessionFile: path.join(hostSessionDir, 'session.jsonl'),
         sessionFileName: 'session.jsonl',
       });
 

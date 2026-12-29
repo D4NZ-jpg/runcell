@@ -15,6 +15,7 @@ import {
   spawn as spawnChild,
   type ChildProcess,
 } from 'node:child_process';
+import fs from 'node:fs';
 import {
   lstat,
   mkdir,
@@ -33,6 +34,10 @@ import { promisify } from 'node:util';
 import { InvalidOptionError } from './errors.js';
 
 const HOST_VIRTUAL_ROOT = '/workspace';
+/** Default working directory of a Vercel sandbox. */
+const VERCEL_ROOT = '/vercel/sandbox';
+/** Images with another name come from a registry of the caller. */
+const VERCEL_MANAGED_IMAGES = 'vercel/sandbox/';
 
 // The only host env vars agent-executed commands inherit by default;
 // everything else is opt-in via the host sandbox `env` option.
@@ -259,6 +264,13 @@ export interface VercelSandboxOption {
 export interface CustomSandboxOption {
   type: 'custom';
   provider: SandboxProvider;
+  /**
+   * Most file reads or writes runcell starts at once on a session when it seeds
+   * files, syncs skills, reads changed files back, or takes a snapshot. Raise it
+   * only for a provider that accepts that many calls at once. Tool calls of the
+   * model are not limited. Default: `1`.
+   */
+  maxConcurrentFileCalls?: number;
 }
 
 export type SandboxConfig =
@@ -331,7 +343,22 @@ export function resolveSandboxConfig(sandbox: unknown): SandboxConfig {
           'Custom sandbox mode requires a valid sandbox provider.',
         );
       }
-      return { type: 'custom', provider };
+      const maxConcurrentFileCalls = sandbox['maxConcurrentFileCalls'];
+      if (
+        maxConcurrentFileCalls !== undefined &&
+        !isPositiveInteger(maxConcurrentFileCalls)
+      ) {
+        throw new InvalidOptionError(
+          'Custom sandbox "maxConcurrentFileCalls" must be a positive integer.',
+        );
+      }
+      return {
+        type: 'custom',
+        provider,
+        ...(maxConcurrentFileCalls !== undefined
+          ? { maxConcurrentFileCalls }
+          : {}),
+      };
     }
 
     default:
@@ -339,13 +366,87 @@ export function resolveSandboxConfig(sandbox: unknown): SandboxConfig {
   }
 }
 
-export function createSandboxProvider(config: SandboxConfig): SandboxProvider {
+/** Most file calls runcell starts at once on one sandbox session. */
+export interface FileCallLimits {
+  reads: number;
+  writes: number;
+}
+
+export function fileCallLimitsFor(config: SandboxConfig): FileCallLimits {
+  switch (config.type) {
+    // In-process calls have no round trip to wait for.
+    case 'virtual':
+    case 'host':
+      return { reads: 1, writes: 1 };
+
+    // `@ai-sdk/sandbox-vercel` sends two requests per write, and the first of
+    // them is not retried when the service answers 429. Reads are retried.
+    case 'vercel':
+      return { reads: 16, writes: 4 };
+
+    // The session contract does not promise that concurrent calls work.
+    case 'custom': {
+      const limit = config.maxConcurrentFileCalls ?? 1;
+      return { reads: limit, writes: limit };
+    }
+  }
+}
+
+/**
+ * How a run can use a predictable working directory name in a sandbox that is
+ * created for it: a check for names that are in use there, or nothing if it
+ * has to use a new name. On `host` the directory is only an alias of `rootDir`,
+ * which all its runs share anyway. A new `vercel` sandbox is empty unless it
+ * starts from a source, a template or a caller's own image, or mounts a drive.
+ * A `custom` provider can return a filesystem that earlier or parallel runs
+ * also use.
+ *
+ * A directory that really exists must stay reachable under its own path, in
+ * `rootDir` and on this host, where Pi's `fs` calls for the name are rerouted.
+ */
+export function predictableWorkDirCheck(
+  config: SandboxConfig,
+): ((name: string) => boolean) | undefined {
+  switch (config.type) {
+    case 'virtual':
+      return () => false;
+
+    case 'host':
+      return name =>
+        fs.existsSync(path.join(config.rootDir, name)) ||
+        fs.existsSync(path.posix.join(HOST_VIRTUAL_ROOT, name));
+
+    case 'vercel':
+      return startsEmpty(config)
+        ? name => fs.existsSync(path.posix.join(VERCEL_ROOT, name))
+        : undefined;
+
+    case 'custom':
+      return undefined;
+  }
+}
+
+function startsEmpty(config: VercelSandboxOption): boolean {
+  const { image } = config;
+  return (
+    config['source'] === undefined &&
+    config['template'] === undefined &&
+    config['mounts'] === undefined &&
+    (image?.startsWith(VERCEL_MANAGED_IMAGES) ?? true)
+  );
+}
+
+/** `workDirName` is the directory name of the run, unless its session names it. */
+export function createSandboxProvider(
+  config: SandboxConfig,
+  workDirName?: string,
+): SandboxProvider {
   switch (config.type) {
     case 'virtual':
       return createVirtualSandboxProvider();
 
     case 'host':
-      return new HostSandboxProvider(config);
+      return new HostSandboxProvider(config, workDirName);
 
     case 'vercel':
       return new LazyVercelSandboxProvider(config);
@@ -353,6 +454,10 @@ export function createSandboxProvider(config: SandboxConfig): SandboxProvider {
     case 'custom':
       return config.provider;
   }
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) > 0;
 }
 
 function normalizeVercelSandboxConfig(
@@ -402,8 +507,17 @@ interface VercelSandboxModule {
 // sandboxes created by earlier runcell versions stay resumable.
 const VERCEL_SESSION_NAME_PREFIX = 'ai-sdk-harness-session';
 
-// Settings `Sandbox.get` needs to find an existing sandbox on resume.
-const VERCEL_LOOKUP_KEYS = ['fetch', 'projectId', 'teamId', 'token'] as const;
+// Settings `Sandbox.get` needs to find an existing sandbox on resume. They must
+// name the same endpoint and account as `createSession`, because a 404 from the
+// lookup makes runcell create the sandbox.
+const VERCEL_LOOKUP_KEYS = [
+  'baseUrl',
+  'fetch',
+  'getAuthHeaders',
+  'projectId',
+  'teamId',
+  'token',
+] as const;
 
 class LazyVercelSandboxProvider implements SandboxProvider {
   readonly specificationVersion = 'harness-sandbox-v1';
@@ -444,11 +558,20 @@ class LazyVercelSandboxProvider implements SandboxProvider {
         lookup[key] = this.settings[key];
       }
     }
-    return vercel.resumeVercelNetworkSandboxSession({
-      ...lookup,
-      sandboxId: vercelSandboxName(options.sessionId),
-      ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
-    });
+    try {
+      return await vercel.resumeVercelNetworkSandboxSession({
+        ...lookup,
+        sandboxId: vercelSandboxName(options.sessionId),
+        ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+      });
+    } catch (error) {
+      if (!isVercelNotFoundError(error)) throw error;
+    }
+    // runcell deletes the sandbox after each run, so the next run with the same
+    // id finds none. The journal in the thread restores the conversation.
+    const session = await this.createSession(options);
+    warnSandboxRecreatedOnce();
+    return session;
   };
 
   private module(): Promise<VercelSandboxModule> {
@@ -459,6 +582,32 @@ class LazyVercelSandboxProvider implements SandboxProvider {
 
 function vercelSandboxName(sessionId: string): string {
   return `${VERCEL_SESSION_NAME_PREFIX}-${sessionId}`;
+}
+
+/** The same test as in `Sandbox.getOrCreate` of `@vercel/sandbox`. */
+function isVercelNotFoundError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as { response?: { status?: unknown } }).response?.status === 404
+  );
+}
+
+let warnedSandboxRecreated = false;
+
+/**
+ * One warning per process: with a fixed `sessionId`, every turn gets here. The
+ * text leaves out the id, which can name a user or a conversation.
+ */
+function warnSandboxRecreatedOnce(): void {
+  if (warnedSandboxRecreated) return;
+  warnedSandboxRecreated = true;
+  process.emitWarning(
+    'The Vercel sandbox for the sessionId of a run does not exist, so runcell ' +
+      'created an empty one. Files from earlier runs are gone. To keep files ' +
+      'between runs, pass a handle from createSandbox(). This warning is ' +
+      'shown once per process, not for every such run.',
+    { code: 'RUNCELL_SANDBOX_RECREATED' },
+  );
 }
 
 async function loadVercelSandboxModule(): Promise<VercelSandboxModule> {
@@ -483,7 +632,10 @@ class HostSandboxProvider implements SandboxProvider {
   readonly specificationVersion = 'harness-sandbox-v1';
   readonly providerId = 'host-sandbox';
 
-  constructor(private readonly settings: HostSandboxOption) {}
+  constructor(
+    private readonly settings: HostSandboxOption,
+    private readonly workDirName?: string,
+  ) {}
 
   createSession = async (options?: {
     sessionId?: string;
@@ -498,6 +650,9 @@ class HostSandboxProvider implements SandboxProvider {
       env: this.settings.env,
       ...(this.settings.inheritHostEnv !== undefined
         ? { inheritHostEnv: this.settings.inheritHostEnv }
+        : {}),
+      ...(this.workDirName !== undefined
+        ? { workDirName: this.workDirName }
         : {}),
     });
   };
@@ -514,8 +669,8 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
   readonly description: string;
   readonly defaultWorkingDirectory = HOST_VIRTUAL_ROOT;
   readonly ports: readonly number[] = [];
-  // The harness names its work directory `<harnessId>-<encoded sessionId>`;
-  // that directory is an alias of rootDir.
+  // The harness names its work directory `<harnessId>-<encoded sessionId>`,
+  // or `workDirName` if set; that directory is an alias of rootDir.
   private readonly sessionWorkspaceSuffix: string;
 
   constructor(
@@ -524,6 +679,7 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
       rootDir: string;
       env?: Record<string, string | undefined>;
       inheritHostEnv?: boolean;
+      workDirName?: string;
     },
   ) {
     this.description = `Host filesystem workspace mounted at ${HOST_VIRTUAL_ROOT}.`;
@@ -920,7 +1076,10 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
   }
 
   private isSessionWorkspace(segment: string): boolean {
-    return segment.endsWith(this.sessionWorkspaceSuffix);
+    const { workDirName } = this.settings;
+    return workDirName !== undefined
+      ? segment === workDirName
+      : segment.endsWith(this.sessionWorkspaceSuffix);
   }
 
   // The virtual path that rootDir shows as in output: the session workspace

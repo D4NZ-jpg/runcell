@@ -5,8 +5,8 @@ history, and optionally keeps a workspace between turns.
 
 > If your frontend is assistant-ui or AI SDK's `useChat` with client-held
 > history, the whole backend is one route handler:
-> `agent.stream({ messages }).toUIMessageStreamResponse()`. See the
-> [integration pages](./integrations/assistant-ui.md). This guide covers the
+> `agent.stream({ messages, signal: req.signal }).toUIMessageStreamResponse()`.
+> See the [integration pages](./integrations/assistant-ui.md). This guide covers the
 > complementary pattern: durable **server-side** state with threads, which
 > also works as the storage layer behind a UI-message frontend.
 
@@ -78,18 +78,28 @@ export async function POST(req: Request): Promise<Response> {
     ? threadFromJSON(saved)
     : createThread({ id: conversationId });
 
-  const { textStream, result } = agent.stream({ prompt: message, thread });
+  const { textStream, result } = agent.stream({
+    prompt: message,
+    thread,
+    signal: req.signal, // stop the run when the browser leaves
+  });
 
   const encoder = new TextEncoder();
   const body = new ReadableStream<Uint8Array>({
     async start(controller) {
-      for await (const delta of textStream) {
-        controller.enqueue(
-          encoder.encode(`data: ${JSON.stringify(delta)}\n\n`),
-        );
+      try {
+        for await (const delta of textStream) {
+          controller.enqueue(
+            encoder.encode(`data: ${JSON.stringify(delta)}\n\n`),
+          );
+        }
+        await result;
+      } finally {
+        // Also runs when the browser has left. Wait until the run has ended,
+        // then save what the thread kept.
+        await result.catch(() => undefined);
+        await db.saveThread(conversationId, thread.toJSON());
       }
-      await result;
-      await db.saveThread(conversationId, thread.toJSON());
       controller.enqueue(encoder.encode('data: [DONE]\n\n'));
       controller.close();
     },
@@ -104,6 +114,13 @@ export async function POST(req: Request): Promise<Response> {
 Each request gets a fresh sandbox that Runcell creates and destroys. The
 thread carries the continuation state, so the next turn can resume on another
 machine.
+
+When the browser leaves, `signal` stops the run, so you do not pay for the rest
+of the answer. The saved thread keeps the conversation up to that point for the
+model, but `thread.messages` does not get the interrupted turn. See
+[failed and aborted runs](./threads.md#failed-and-aborted-runs). To finish and
+save the whole answer in the background instead, leave out `signal`. Your
+platform must then keep the request alive after the browser has left.
 
 ## Step 3: rendering history
 
