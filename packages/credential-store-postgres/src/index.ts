@@ -23,7 +23,15 @@ export interface PostgresClient {
     sql: string,
     params?: readonly unknown[],
   ): Promise<{ rows: Record<string, unknown>[] }>;
-  release(): void;
+  /** Return the client to its pool. An error discards the client. */
+  release(error?: Error | boolean): void;
+  /**
+   * With `on` and `removeListener`, as `pg` has them, a connection that breaks
+   * while the client is checked out only fails the call. Without them, the
+   * pool has to handle the client's `error` events itself.
+   */
+  on?(event: 'error', listener: (error: Error) => void): unknown;
+  removeListener?(event: 'error', listener: (error: Error) => void): unknown;
 }
 
 /**
@@ -178,25 +186,17 @@ export function createPostgresCredentialStore(
     if (!ensureTable) return;
     // Memoize success; reset on failure so a transient outage during
     // startup does not permanently disable the store.
-    ensured ??= (async () => {
-      const client = await pool.connect();
-      try {
-        // `IF NOT EXISTS` is not safe when several processes create the
-        // table at once. The transaction-scoped advisory lock serializes
-        // them and ends at commit, so it also works behind transaction-mode
-        // poolers.
-        await client.query('BEGIN');
-        const [name, schema = null] = table.split('.').reverse();
-        await client.query(SCHEMA_LOCK_SQL, [schema, name]);
-        await client.query(postgresCredentialStoreSql(table));
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => undefined);
-        throw err;
-      } finally {
-        client.release();
-      }
-    })().catch((err: unknown) => {
+    ensured ??= withClient(pool, async client => {
+      // `IF NOT EXISTS` is not safe when several processes create the
+      // table at once. The transaction-scoped advisory lock serializes
+      // them and ends at commit, so it also works behind transaction-mode
+      // poolers.
+      await client.query('BEGIN');
+      const [name, schema = null] = table.split('.').reverse();
+      await client.query(SCHEMA_LOCK_SQL, [schema, name]);
+      await client.query(postgresCredentialStoreSql(table));
+      await client.query('COMMIT');
+    }).catch((err: unknown) => {
       ensured = undefined;
       throw err;
     });
@@ -208,8 +208,7 @@ export function createPostgresCredentialStore(
     body: (client: PostgresClient) => Promise<T>,
   ): Promise<T> => {
     await ensure();
-    const client = await pool.connect();
-    try {
+    return withClient(pool, async client => {
       await client.query('BEGIN');
       if (timeoutMs > 0) {
         // `SET LOCAL` cannot take a parameter; the value is a validated
@@ -221,12 +220,7 @@ export function createPostgresCredentialStore(
       const result = await body(client);
       await client.query('COMMIT');
       return result;
-    } catch (err) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw err;
-    } finally {
-      client.release();
-    }
+    });
   };
 
   const lockRow = async (
@@ -652,6 +646,35 @@ function isUnavailableError(err: unknown): boolean {
     return typeof message === 'string' && UNAVAILABLE_MESSAGES.has(message);
   }
   return UNAVAILABLE_CODES.has(code) || code.startsWith('08');
+}
+
+/**
+ * Run `run` on a client of the pool, and roll back when it fails. The pool
+ * does not listen for errors of a client that is checked out. Without a
+ * listener, a connection that breaks would end the process.
+ */
+async function withClient<T>(
+  pool: PostgresPool,
+  run: (client: PostgresClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  let broken: Error | undefined;
+  const onError = (error: Error) => {
+    broken ??= error;
+  };
+  // A listener that cannot be removed would stay on the pooled client.
+  if (client.removeListener) client.on?.('error', onError);
+  try {
+    return await run(client);
+  } catch (error) {
+    // Fails on a broken connection, also before the client reports the error.
+    await client.query('ROLLBACK').catch(onError);
+    throw error;
+  } finally {
+    client.removeListener?.('error', onError);
+    // With an error, the pool discards the client.
+    client.release(broken);
+  }
 }
 
 function quoteIdentifier(table: string): string {

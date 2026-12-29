@@ -1134,8 +1134,6 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
   it('saves a rotated token after the server drops the connection', async () => {
     const { default: pg } = await import('pg');
     const pool = new pg.Pool({ connectionString: pgUrl, max: 10 });
-    pool.on('error', () => undefined);
-    pool.on('connect', client => client.on('error', () => undefined));
     const table = `runcell_credentials_test_drop_${Date.now()}`;
     const options = { pool, table, encryptionKey: 'secret' };
     const store = createPostgresCredentialStore(options);
@@ -1160,6 +1158,97 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
       const other = createPostgresCredentialStore(options);
       await other.withLock('k', provider.refresh);
       expect(provider.sent).toEqual(['r0', 'r1']);
+    } finally {
+      await pool.query(`DROP TABLE IF EXISTS "${table}"`);
+      await pool.end();
+    }
+  });
+
+  // Nobody listens for errors of the pool or of its clients here. An `error`
+  // event without a listener would end the process, and fails the test run.
+  it('rejects a call whose connection breaks and discards the client', async () => {
+    const { default: pg } = await import('pg');
+    const application = `runcell_store_break_${Date.now()}`;
+    const admin = new pg.Pool({ connectionString: pgUrl, max: 2 });
+    const pool = new pg.Pool({
+      connectionString: pgUrl,
+      max: 1,
+      application_name: application,
+    });
+    const table = application;
+    const store = createPostgresCredentialStore({ pool, table });
+    const breakWhileWaiting = async (
+      lockSql: string,
+      call: () => Promise<unknown>,
+    ) => {
+      const blocker = await admin.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(lockSql);
+        const outcome = expect(call()).rejects.toMatchObject({ code: '57P01' });
+        await vi.waitFor(
+          async () => {
+            const { rowCount } = await admin.query(
+              `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+               WHERE application_name = $1 AND wait_event_type = 'Lock'`,
+              [application],
+            );
+            expect(rowCount).toBe(1);
+          },
+          { timeout: 5000 },
+        );
+        await outcome;
+      } finally {
+        await blocker.query('ROLLBACK');
+        blocker.release();
+      }
+      expect(pool.totalCount).toBe(0);
+    };
+
+    try {
+      // While the store creates its table.
+      await breakWhileWaiting(
+        `SELECT pg_advisory_xact_lock(hashtext(
+           'runcell-credentials-schema:' || current_schema() || '.${table}'))`,
+        () => store.withLock('k', async () => ({ result: 0 })),
+      );
+      await store.replace('k', {});
+      // In the transaction of a write.
+      await breakWhileWaiting(`SELECT 1 FROM "${table}" FOR UPDATE`, () =>
+        store.replace('k', {}),
+      );
+      await store.replace('k', {});
+    } finally {
+      await admin.query(`DROP TABLE IF EXISTS "${table}"`);
+      await pool.end();
+      await admin.end();
+    }
+  });
+
+  it('leaves no listener behind and keeps those of the application', async () => {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString: pgUrl, max: 1 });
+    const table = `runcell_credentials_test_listen_${Date.now()}`;
+    const store = createPostgresCredentialStore({ pool, table });
+    const listener = () => undefined;
+
+    try {
+      const client = await pool.connect();
+      client.on('error', listener);
+      client.release();
+      await store.replace('k', {});
+      const before = client.listeners('error');
+      for (let call = 0; call < 12; call += 1) {
+        await store.withLock('k', async () => ({ result: call }));
+        await expect(
+          store.withLock('k', () => Promise.reject(new Error('no login'))),
+        ).rejects.toThrow('no login');
+      }
+      // One listener is of the pool, for as long as the client is idle.
+      expect(before).toHaveLength(2);
+      expect(client.listeners('error')).toHaveLength(2);
+      expect(client.listeners('error')).toContain(listener);
+      expect(pool.totalCount).toBe(1);
     } finally {
       await pool.query(`DROP TABLE IF EXISTS "${table}"`);
       await pool.end();
