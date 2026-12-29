@@ -9,7 +9,15 @@ import type { AddressInfo } from 'node:net';
 import { gunzipSync } from 'node:zlib';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest';
 import { z } from 'zod';
 import { createAgent } from './create-agent.js';
 import { createSandbox } from './sandbox-handle.js';
@@ -67,7 +75,15 @@ function readTar(tar: Buffer): Map<string, Buffer> {
 class FakeVercelApi {
   /** Create, get and delete requests, as `METHOD id`. */
   readonly lifecycle: string[] = [];
+  /** Every `Authorization` header that a request carried. */
+  readonly authorizations = new Set<string | undefined>();
   readonly live = new Map<string, FakeSandbox>();
+  /** Names in use, also while their sandbox is still being created. */
+  private readonly names = new Set<string>();
+  /** Runs before each lifecycle request; a returned status is the answer. */
+  intercept: ((method: string) => Promise<number | undefined>) | undefined;
+  /** The status for a name in use, see `nameConflict`. */
+  nameConflictStatus = 409;
   private readonly bySessionId = new Map<string, FakeSandbox>();
   private readonly server: Server;
 
@@ -76,6 +92,7 @@ class FakeVercelApi {
       void (async () => {
         const chunks: Buffer[] = [];
         for await (const chunk of request) chunks.push(chunk as Buffer);
+        this.authorizations.add(request.headers.authorization);
         const { pathname } = new URL(request.url ?? '/', 'http://fake');
         const reply = await this.answer(
           request.method ?? 'GET',
@@ -115,6 +132,7 @@ class FakeVercelApi {
   }
 
   async add(name: string): Promise<FakeSandbox> {
+    this.names.add(name);
     const files = await createSandboxProvider({
       type: 'virtual',
     }).createSession();
@@ -140,12 +158,18 @@ class FakeVercelApi {
     if (method === 'POST' && /^\/v\d\/sandboxes$/.test(route)) {
       const { name } = json() as { name: string };
       this.lifecycle.push(`POST ${name.replace(SANDBOX_NAME_PREFIX, '')}`);
+      await this.intercept?.(method);
+      if (this.names.has(name)) {
+        return nameConflict(this.nameConflictStatus, name);
+      }
       return { body: describeSandbox(await this.add(name)) };
     }
     const sessionId = /\/(sess\d+)/.exec(route)?.[1];
     const name = /^\/v\d\/sandboxes\/([^/]+)$/.exec(route)?.[1];
     if (name) {
       this.lifecycle.push(`${method} ${name.replace(SANDBOX_NAME_PREFIX, '')}`);
+      const status = await this.intercept?.(method);
+      if (status !== undefined) return fakeError(status);
     }
     const sandbox = sessionId
       ? this.bySessionId.get(sessionId)
@@ -165,6 +189,7 @@ class FakeVercelApi {
     }
     if (method === 'DELETE') {
       this.live.delete(sandbox.name);
+      this.names.delete(sandbox.name);
     } else if (route.endsWith('/cmd')) {
       return { body: await runCommand(sandbox, json() as CommandRequest) };
     } else if (route.endsWith('/fs/write')) {
@@ -187,6 +212,22 @@ class FakeVercelApi {
     }
     return { body: describeSandbox(sandbox) };
   }
+}
+
+function fakeError(status: number) {
+  return {
+    status,
+    body: { error: { code: 'fake_api', message: `Fake error ${status}` } },
+  };
+}
+
+/**
+ * The answer for a name in use, in the form that `isSandboxNameConflictError`
+ * of `@ai-sdk/sandbox-vercel` expects: status 400 or 409 with such a message.
+ */
+function nameConflict(status: number, name: string) {
+  const message = `Sandbox with name "${name}" already exists`;
+  return { status, body: { error: { code: 'name_conflict', message } } };
 }
 
 function describeSandbox({ name, sessionId }: FakeSandbox) {
@@ -471,6 +512,159 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
     expect(requests.at(-1)?.history.slice(0, 2)).toEqual(['one', 're: one']);
   });
 
+  it('creates the sandbox again when each turn uses the same sessionId', async () => {
+    const { agent, requests } = setup(shell);
+    const thread = createThread();
+    const sessionId = 'mine';
+    await agent.run({ prompt: 'one', thread, sessionId });
+    await agent.run({ prompt: '$ echo kept > note.txt', thread, sessionId });
+    const result = await agent.run({
+      prompt: '$ cat note.txt || echo gone',
+      thread,
+      sessionId,
+    });
+    expect(result.text).toContain('gone');
+    expect(result.sessionId).toBe('mine');
+    expect(requests.at(-1)?.history.slice(0, 3)).toEqual([
+      'one',
+      're: one',
+      '$ echo kept > note.txt',
+    ]);
+    expect(api.lifecycle).toEqual([
+      'POST mine',
+      'DELETE mine',
+      'GET mine',
+      'POST mine',
+      'DELETE mine',
+      'GET mine',
+      'POST mine',
+      'DELETE mine',
+    ]);
+    expect(api.live.size).toBe(0);
+  });
+
+  it.each([
+    [403, 'authentication failed'],
+    [409, '409'],
+    [410, '410'],
+  ])(
+    'fails without a new sandbox when the lookup answers %i',
+    async (status, message) => {
+      const { agent } = setup(echo);
+      const thread = createThread();
+      await agent.run({ prompt: 'one', thread });
+      api.lifecycle.length = 0;
+      api.intercept = method =>
+        Promise.resolve(method === 'GET' ? status : undefined);
+      await expect(
+        agent.run({ prompt: 'two', thread, sessionId: 'mine' }),
+      ).rejects.toThrow(message);
+      expect(api.lifecycle).toEqual(['GET mine']);
+    },
+  );
+
+  it('looks up and creates the sandbox at a custom endpoint', async () => {
+    const custom = new FakeVercelApi();
+    onTestFinished(() => custom.stop());
+    const { agent } = setup(echo, {
+      sandbox: {
+        ...VERCEL_SANDBOX,
+        baseUrl: await custom.start(),
+        getAuthHeaders: () => ({ authorization: 'Custom key' }),
+      },
+    });
+    const thread = createThread();
+    await agent.run({ prompt: 'one', thread });
+    await custom.add(`${SANDBOX_NAME_PREFIX}mine`);
+    custom.lifecycle.length = 0;
+
+    await agent.run({ prompt: 'two', thread, sessionId: 'mine' });
+    expect(custom.lifecycle).toEqual(['GET mine', 'DELETE mine']);
+    await agent.run({ prompt: 'three', thread, sessionId: 'mine' });
+    expect(custom.lifecycle.slice(2)).toEqual([
+      'GET mine',
+      'POST mine',
+      'DELETE mine',
+    ]);
+    expect([...custom.authorizations]).toEqual(['Custom key']);
+    expect(api.lifecycle).toEqual([]);
+  });
+
+  it('creates no sandbox when the run is aborted after the lookup', async () => {
+    const controller = new AbortController();
+    const { agent } = setup(echo, {
+      sandbox: {
+        ...VERCEL_SANDBOX,
+        // Abort when the 404 has arrived, so that the lookup itself completes.
+        fetch: async (...request: Parameters<typeof fetch>) => {
+          const response = await fetch(...request);
+          if (response.status !== 404) return response;
+          const body = await response.text();
+          controller.abort();
+          return new Response(body, response);
+        },
+      },
+    });
+    const thread = createThread();
+    await agent.run({ prompt: 'one', thread });
+    api.lifecycle.length = 0;
+    await expect(
+      agent.run({
+        prompt: 'two',
+        thread,
+        sessionId: 'mine',
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow('aborted');
+    expect(controller.signal.aborted).toBe(true);
+    expect(api.lifecycle).toEqual(['GET mine']);
+  });
+
+  it.each([400, 409])(
+    'keeps the sandbox of one run when a second run creates the same name and gets %i',
+    async status => {
+      api.nameConflictStatus = status;
+      const { agent } = setup(echo);
+      const thread = createThread();
+      await agent.run({ prompt: 'one', thread });
+      api.lifecycle.length = 0;
+      // Hold each request until both runs have sent it, so that neither run sees
+      // the sandbox of the other one in its lookup.
+      const waiting = new Map<string, (() => void)[]>();
+      api.intercept = async method => {
+        if (method === 'DELETE') return undefined;
+        const held = waiting.get(method) ?? [];
+        waiting.set(method, held);
+        await new Promise<void>(resolve => {
+          held.push(resolve);
+          if (held.length === 2) {
+            for (const release of held) release();
+          }
+        });
+        return undefined;
+      };
+      const results = await Promise.allSettled(
+        [thread, thread.clone()].map(copy =>
+          agent.run({ prompt: 'two', thread: copy, sessionId: 'mine' }),
+        ),
+      );
+      const failed = results.filter(result => result.status === 'rejected');
+      expect(failed).toHaveLength(1);
+      expect(String(failed[0]?.reason)).toContain(String(status));
+      expect(
+        results.find(result => result.status === 'fulfilled')?.value.text,
+      ).toBe('re: two');
+      expect(api.lifecycle).toEqual([
+        'GET mine',
+        'GET mine',
+        'POST mine',
+        'POST mine',
+        'DELETE mine',
+      ]);
+      expect(api.live.size).toBe(0);
+    },
+  );
+
   it('keeps using one caller-owned sandbox for every turn', async () => {
     const { agent, requests } = setup(shell);
     const thread = createThread();
@@ -540,6 +734,43 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
       'DELETE',
       'POST',
       'DELETE',
+    ]);
+    expect(api.live.size).toBe(0);
+  });
+
+  it('creates the sandbox of a pinned sessionId again for the next credentials', async () => {
+    let rejectNext = false;
+    const { agent, requests } = setup(
+      request => {
+        if (!rejectNext) return echo(request);
+        rejectNext = false;
+        return { error: '401 Unauthorized' };
+      },
+      {
+        credentials: [
+          { type: 'apiKeys', keys: { anthropic: 'first' } },
+          { type: 'apiKeys', keys: { anthropic: 'second' } },
+        ],
+      },
+    );
+    const thread = createThread();
+    await agent.run({ prompt: 'one', thread });
+    await api.add(`${SANDBOX_NAME_PREFIX}mine`);
+    api.lifecycle.length = 0;
+    rejectNext = true;
+    const { text } = await agent.run({
+      prompt: 'two',
+      thread,
+      sessionId: 'mine',
+    });
+    expect(text).toBe('re: two');
+    expect(requests.at(-1)?.history).toEqual(['one', 're: one', 'two']);
+    expect(api.lifecycle).toEqual([
+      'GET mine',
+      'DELETE mine',
+      'GET mine',
+      'POST mine',
+      'DELETE mine',
     ]);
     expect(api.live.size).toBe(0);
   });
