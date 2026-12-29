@@ -1208,17 +1208,23 @@ describe('credentials', () => {
     await expect(statuses()).resolves.toEqual({ a: 'ready' });
   });
 
-  it('marks a refused login as lost', async () => {
-    const { accounts, add, fake, statuses } = setup();
-    await add('a');
-    fake.revoke('a');
-    const lease = await poolOf(accounts).acquire(request());
-    await lease.store.withLock(lease.key, () =>
-      Promise.resolve({ result: undefined }),
-    );
-    await lease.release({ error: new Error('refused') });
-    await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
-  });
+  it.each(['withLock', 'read'] as const)(
+    'marks a refused login that the run got from %s as lost',
+    async method => {
+      const { accounts, add, fake, statuses } = setup();
+      await add('a');
+      fake.revoke('a');
+      const lease = await poolOf(accounts).acquire(request());
+      if (method === 'read') await lease.store.read?.(lease.key);
+      else {
+        await lease.store.withLock(lease.key, () =>
+          Promise.resolve({ result: undefined }),
+        );
+      }
+      await lease.release({ error: new Error('refused') });
+      await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
+    },
+  );
 
   it('keeps an account that was reconnected during the run', async () => {
     const { accounts, actor, add, fake, statuses } = setup();
@@ -1558,6 +1564,7 @@ describe('admin', () => {
     ]);
 
     // The run can neither read the login nor write it back.
+    await expect(lease.store.read?.(lease.key)).resolves.toBeUndefined();
     await expect(
       lease.store.withLock(lease.key, () =>
         Promise.resolve({

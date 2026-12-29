@@ -253,8 +253,14 @@ A `CredentialStore` implementation receives the current credential blob and
 returns the updated blob when tokens rotate. Pi may read credentials for
 multiple providers in parallel, so concurrent `withLock` calls for the same key
 **must wait in a queue**. Do not reject a call merely because another caller
-holds the lock. Within one process, concurrent reads share a single `withLock`
+holds the lock. Within one run, concurrent reads share a single `withLock`
 call; a write always takes its own.
+
+A store can also offer `read(key)`, which returns the blob without keeping
+other readers out, so that parallel runs do not queue for one login. It must
+wait for a `withLock` call in progress for the key, in any process: a provider
+may refuse the old token as soon as a refresh starts. If it returns
+`undefined`, runcell reads again with `withLock`. The Postgres store has it.
 
 ```ts
 type StoredCredential =

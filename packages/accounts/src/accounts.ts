@@ -690,7 +690,16 @@ export function createAccounts<W extends string = string>(
     let writes: Promise<unknown> = Promise.resolve();
     /** `onResponse` saw a `429`, so a failure of the run for it is the same one. */
     let isRejected = false;
+    const read = store.read?.bind(store);
     const observed: CredentialStore = {
+      ...(read && {
+        read: async lockKey => {
+          const current = await read(lockKey);
+          // Without a login, runcell asks again with `withLock`, which throws.
+          if (current) accessToken = oauthOf(current, provider.id)?.access;
+          return current;
+        },
+      }),
       withLock: (lockKey, fn) =>
         store.withLock(lockKey, async current => {
           // Removed during the run. Throwing rolls the row's recreation back.

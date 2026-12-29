@@ -3,7 +3,7 @@
  * arrows without awaits are inherent to exercising the contract. */
 import { createDecipheriv, scrypt, scryptSync } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CredentialError, type AuthBlob } from 'runcell';
+import { CredentialError, type AuthBlob, type CredentialStore } from 'runcell';
 import {
   createPostgresCredentialStore,
   CredentialDecryptError,
@@ -34,7 +34,7 @@ interface FakeDb {
    * with `applied` keeps the write, like a lost acknowledgement.
    */
   failure?: {
-    at: 'UPDATE' | 'COMMIT';
+    at: 'UPDATE' | 'COMMIT' | 'WITH';
     code: string;
     times: number;
     applied?: boolean;
@@ -85,7 +85,7 @@ function createFakeDb(max = Infinity): FakeDb {
               if (!db.rows.has(key)) db.rows.set(key, null);
               return { rows: [] };
             }
-            if (sql.startsWith('SELECT blob')) {
+            if (sql.startsWith('SELECT blob') || sql.startsWith('WITH')) {
               const key = params?.[0] as string;
               const blob = db.rows.get(key) ?? null;
               return { rows: db.rows.has(key) ? [{ blob }] : [] };
@@ -116,6 +116,12 @@ const blobA: AuthBlob = {
 const blobB: AuthBlob = {
   anthropic: { type: 'oauth', access: 'a2', refresh: 'r2', expires: 2 },
 };
+
+/** `read` is optional in the contract; this store always has it. */
+async function read(store: CredentialStore, key = 'k') {
+  if (!store.read) throw new Error('The store has no "read".');
+  return store.read(key);
+}
 
 /** An OAuth provider that refuses a refresh token it has already seen. */
 function createProvider() {
@@ -1032,6 +1038,218 @@ describe('derived key reuse', () => {
   }, 30_000);
 });
 
+describe('read', () => {
+  /** Holds every shared read until the test releases it, in call order. */
+  function createGatedDb() {
+    const db = createFakeDb();
+    const gates: (() => void)[] = [];
+    const pool: PostgresPool = {
+      async connect() {
+        const client = await db.pool.connect();
+        return {
+          async query(sql, params) {
+            const answer = await client.query(sql, params);
+            if (sql.startsWith('WITH')) {
+              await new Promise<void>(resolve => gates.push(resolve));
+            }
+            return answer;
+          },
+          release: () => {
+            client.release();
+          },
+        };
+      },
+    };
+    const release = async () => {
+      await vi.waitFor(() => {
+        expect(gates.length).toBeGreaterThan(0);
+      });
+      gates.shift()?.();
+    };
+    return { db, pool, release };
+  }
+  const sharedReads = (db: FakeDb) =>
+    db.queries.filter(({ sql }) => sql.startsWith('WITH')).length;
+
+  it('takes a shared row lock in one statement', async () => {
+    const db = createFakeDb();
+    db.rows.set('k', blobA);
+    const store = createPostgresCredentialStore({
+      pool: db.pool,
+      ensureTable: false,
+      lockTimeoutMs: 1500,
+    });
+
+    await expect(read(store)).resolves.toEqual(blobA);
+    expect(db.queries).toHaveLength(1);
+    const { sql, params } = db.queries[0];
+    expect(sql).toContain('FOR KEY SHARE OF c');
+    expect(sql).toContain(`set_config('lock_timeout', '1500ms', true)`);
+    // Keeps the lock short, so that readers cannot starve a refresh.
+    expect(sql).toContain(`set_config('synchronous_commit', 'off', true)`);
+    expect(params).toEqual(['k']);
+    expect(db.checkedOut).toBe(0);
+  });
+
+  it('keeps the lock timeout of the database when none is set', async () => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({ pool: db.pool });
+    await read(store);
+    expect(db.queries.at(-1)?.sql).not.toContain('lock_timeout');
+  });
+
+  it('shares a query only between callers that asked before it started', async () => {
+    const { db, pool, release } = createGatedDb();
+    db.rows.set('k', blobA);
+    const store = createPostgresCredentialStore({ pool, ensureTable: false });
+
+    const first = read(store);
+    await vi.waitFor(() => {
+      expect(sharedReads(db)).toBe(1);
+    });
+    // Another process refreshes while the first query is on its way back.
+    db.rows.set('k', blobB);
+    const later = Promise.all(Array.from({ length: 50 }, () => read(store)));
+    await release();
+    await expect(first).resolves.toEqual(blobA);
+    await release();
+    await expect(later).resolves.toEqual(
+      Array.from({ length: 50 }, () => blobB),
+    );
+    expect(sharedReads(db)).toBe(2);
+  });
+
+  it('waits for a refresh in this process and returns its login', async () => {
+    const db = createFakeDb();
+    db.rows.set('k', blobA);
+    const store = createPostgresCredentialStore({ pool: db.pool });
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => (finish = resolve));
+    const refresh = store.withLock('k', async () => {
+      await gate;
+      return { result: undefined, next: blobB };
+    });
+    const pending = read(store);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(sharedReads(db)).toBe(0);
+    finish();
+    await refresh;
+    await expect(pending).resolves.toEqual(blobB);
+  });
+
+  it('gives each caller of a shared read its own lock timeout', async () => {
+    const db = createFakeDb();
+    db.rows.set('k', blobA);
+    const store = createPostgresCredentialStore({
+      pool: db.pool,
+      lockTimeoutMs: 200,
+    });
+    const holder = store.withLock('k', async () => {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      return { result: undefined };
+    });
+    const early = read(store).catch((error: unknown) => error);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const late = read(store);
+    await expect(early).resolves.toMatchObject({ code: '55P03' });
+    await expect(late).resolves.toEqual(blobA);
+    await holder;
+  });
+
+  it('returns undefined for a missing row and does not create it', async () => {
+    const db = createFakeDb();
+    const store = createPostgresCredentialStore({ pool: db.pool });
+    await expect(read(store)).resolves.toBeUndefined();
+    expect(db.rows.has('k')).toBe(false);
+  });
+
+  it('saves a rotated blob whose save failed', async () => {
+    const db = createFakeDb();
+    db.rows.set('k', blobA);
+    const store = createPostgresCredentialStore({
+      pool: db.pool,
+      ensureTable: false,
+    });
+    await read(store);
+    db.connectError = Object.assign(new Error('refused'), {
+      code: 'ECONNREFUSED',
+    });
+    await store.withLock('k', async () => ({ result: 0, next: blobB }));
+    await expect(read(store)).resolves.toEqual(blobB);
+    expect(db.rows.get('k')).toEqual(blobA);
+
+    db.connectError = undefined;
+    await expect(read(store)).resolves.toEqual(blobB);
+    expect(db.rows.get('k')).toEqual(blobB);
+  });
+
+  it.each(['connect', 'query'] as const)(
+    'serves the cache when the database fails at %s',
+    async at => {
+      const db = createFakeDb();
+      db.rows.set('k', blobA);
+      const options = { pool: db.pool, ensureTable: false };
+      const store = createPostgresCredentialStore(options);
+      const strict = createPostgresCredentialStore({
+        ...options,
+        cacheFallback: false,
+      });
+      await read(store);
+      await read(strict);
+      if (at === 'connect') {
+        db.connectError = Object.assign(new Error('refused'), {
+          code: 'ECONNREFUSED',
+        });
+      } else {
+        db.failure = { at: 'WITH', code: '57P01', times: 2 };
+      }
+
+      await expect(read(store)).resolves.toEqual(blobA);
+      await expect(read(strict)).rejects.toMatchObject({
+        code: at === 'connect' ? 'ECONNREFUSED' : '57P01',
+      });
+      expect(db.checkedOut).toBe(0);
+    },
+  );
+
+  it('fails parallel reads together during an outage', async () => {
+    const db = createFakeDb();
+    db.rows.set('k', blobA);
+    const store = createPostgresCredentialStore({
+      pool: db.pool,
+      lockTimeoutMs: 50,
+    });
+    await read(store);
+    db.connectError = Object.assign(new Error('timeout'), {
+      code: 'ETIMEDOUT',
+    });
+    // Longer than the lock timeout: the wait for a connection is no lock.
+    db.connectDelayMs = 100;
+    const reads = Array.from({ length: 10 }, () => read(store));
+    await expect(Promise.all(reads)).resolves.toEqual(
+      Array.from({ length: 10 }, () => blobA),
+    );
+  });
+
+  it('does not put an older blob in the cache than replace left there', async () => {
+    const { db, pool, release } = createGatedDb();
+    db.rows.set('k', blobA);
+    const store = createPostgresCredentialStore({ pool, ensureTable: false });
+    const pending = read(store);
+    await vi.waitFor(() => {
+      expect(sharedReads(db)).toBe(1);
+    });
+    await store.replace('k', blobB);
+    await release();
+    await expect(pending).resolves.toEqual(blobA);
+
+    db.connectError = Object.assign(new Error('refused'), {
+      code: 'ECONNREFUSED',
+    });
+    await expect(read(store)).resolves.toEqual(blobB);
+  });
+});
+
 describe('postgresCredentialStoreSql', () => {
   it('emits the table definition for manual migrations', () => {
     expect(postgresCredentialStoreSql()).toContain(
@@ -1163,6 +1381,139 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
     } finally {
       await pool.query(`DROP TABLE IF EXISTS "${table}"`);
       await pool.end();
+    }
+  });
+
+  /** A pool of `max` and a store on a new table that holds `blobA`. */
+  async function openLogin(
+    name: string,
+    max: number,
+    config: { options?: string; lockTimeoutMs?: number } = {},
+  ) {
+    const { default: pg } = await import('pg');
+    const { options, lockTimeoutMs = 0 } = config;
+    const open = (size: number) =>
+      new pg.Pool({ connectionString: pgUrl, max: size, options });
+    const table = `runcell_credentials_test_${name}_${Date.now()}`;
+    const pools = [open(max), open(10)];
+    const [store, other] = pools.map(pool =>
+      createPostgresCredentialStore({ pool, table, lockTimeoutMs }),
+    );
+    await store.replace('k', blobA);
+    await store.replace('k2', blobA);
+    await read(other);
+    /** Another process holds the lock until the returned function is called. */
+    const refreshElsewhere = async () => {
+      let finish!: () => void;
+      const gate = new Promise<void>(resolve => (finish = resolve));
+      let started!: () => void;
+      const locked = new Promise<void>(resolve => (started = resolve));
+      const done = other.withLock('k', async () => {
+        started();
+        await gate;
+        return { result: undefined, next: blobB };
+      });
+      await locked;
+      return async () => {
+        finish();
+        await done;
+      };
+    };
+    const close = async () => {
+      await pools[1].query(`DROP TABLE IF EXISTS "${table}"`);
+      await Promise.all(pools.map(pool => pool.end()));
+    };
+    return { store, other, pool: pools[0], table, refreshElsewhere, close };
+  }
+
+  it('reads side by side in several processes', async () => {
+    const { store, other, pool, table, close } = await openLogin('side', 4);
+    const client = await pool.connect();
+    try {
+      // A reader that keeps its lock for the whole test.
+      await client.query('BEGIN');
+      await client.query(`SELECT 1 FROM "${table}" FOR KEY SHARE`);
+      await expect(Promise.all([read(store), read(other)])).resolves.toEqual([
+        blobA,
+        blobA,
+      ]);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await close();
+    }
+  });
+
+  it.each([2, 10])(
+    'waits for a refresh in another process on one connection of a pool of %i',
+    async max => {
+      const { store, pool, refreshElsewhere, close } = await openLogin(
+        `pool${max}`,
+        max,
+      );
+      try {
+        const finish = await refreshElsewhere();
+        let answered = 0;
+        const reads = Array.from({ length: 50 }, async () => {
+          const blob = await read(store);
+          answered += 1;
+          return blob;
+        });
+        await new Promise(resolve => setTimeout(resolve, 200));
+        // Other logins and the application still get a connection.
+        await expect(read(store, 'k2')).resolves.toEqual(blobA);
+        await pool.query('SELECT 1');
+        expect(pool.totalCount - pool.idleCount).toBe(1);
+        expect(answered).toBe(0);
+
+        await finish();
+        await expect(Promise.all(reads)).resolves.toEqual(
+          Array.from({ length: 50 }, () => blobB),
+        );
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  it('ends a shared read with 55P03 and keeps the settings of the session', async () => {
+    const { store, pool, refreshElsewhere, close } = await openLogin('to', 1, {
+      lockTimeoutMs: 100,
+    });
+    try {
+      const settings = async () =>
+        (
+          await pool.query<{ lock: string; commit: string }>(
+            `SELECT current_setting('lock_timeout') AS lock,
+               current_setting('synchronous_commit') AS commit`,
+          )
+        ).rows[0];
+      const before = await settings();
+      const finish = await refreshElsewhere();
+      await expect(read(store)).rejects.toMatchObject({ code: '55P03' });
+      await finish();
+      await expect(read(store)).resolves.toEqual(blobB);
+      await expect(settings()).resolves.toEqual(before);
+    } finally {
+      await close();
+    }
+  });
+
+  it('returns undefined when the row is deleted while a read waits', async () => {
+    const { store, pool, table, close } = await openLogin('delete', 4);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`DELETE FROM "${table}" WHERE key = 'k'`);
+      const pending = read(store);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      await client.query('COMMIT');
+      await expect(pending).resolves.toBeUndefined();
+      const { rows } = await client.query(`SELECT key FROM "${table}"`);
+      expect(rows).toEqual([{ key: 'k2' }]);
+    } finally {
+      client.release();
+      await close();
     }
   });
 

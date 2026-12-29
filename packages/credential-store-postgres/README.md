@@ -37,6 +37,13 @@ process connect in parallel, then run one at a time in that process, whether
 they reached the database or not; a positive `lockTimeoutMs` bounds that wait
 too.
 
+`read` returns the blob in one `SELECT ... FOR KEY SHARE`. It waits for a
+`withLock` call in any process, because a provider may refuse the old token as
+soon as a refresh starts, but readers do not wait for each other. Concurrent
+reads of a key in one process share a query, so a login holds at most one
+connection of the pool while it waits. `runcell` uses `read` for every model
+request that needs no refresh.
+
 When the database is unreachable, the store serves the last blob this process
 successfully read or wrote (per key), so agents keep running through an
 outage. Disable with `cacheFallback: false`.
