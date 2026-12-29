@@ -1,10 +1,17 @@
 /**
  * Provider prompt caches match on identical request text. These tests run the
  * real Pi loop with Pi's own Anthropic and OpenAI providers, replace `fetch`,
- * and compare the request bodies of sandboxes with a directory per run.
+ * and compare the request bodies of the sandboxes that are not virtual.
  */
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -219,6 +226,9 @@ function statedCwd(request: Sent | undefined): string | undefined {
   ].at(-1)?.[1];
 }
 
+const skillLocation = ({ system }: Sent): string | undefined =>
+  /<location>([^<]*)<\/location>/.exec(system)?.[1];
+
 /** `next` starts with the whole of `previous`. */
 function expectExtends(next: Sent | undefined, previous: Sent | undefined) {
   expect(next?.tools).toBe(previous?.tools);
@@ -286,10 +296,10 @@ const host = (dir = rootDir): SandboxOption => ({
 });
 
 /** The fake Vercel API: every sandbox starts from one snapshot. */
-function useVercel(snapshot: Record<string, string> = {}): SandboxOption {
+function useVercel(snapshot?: Record<string, string>): SandboxOption {
   const create = async () => {
     const fs = new IndexedInMemoryFs();
-    for (const [file, content] of Object.entries(snapshot)) {
+    for (const [file, content] of Object.entries(snapshot ?? {})) {
       await fs.mkdir(path.posix.dirname(file), { recursive: true });
       await fs.writeFile(file, content);
     }
@@ -297,140 +307,173 @@ function useVercel(snapshot: Record<string, string> = {}): SandboxOption {
   };
   vercel.create.mockImplementation(create);
   vercel.resume.mockImplementation(create);
-  return { type: 'vercel' };
+  return {
+    type: 'vercel',
+    ...(snapshot ? { source: { type: 'snapshot', snapshotId: 'snap_1' } } : {}),
+  };
 }
 
-const SANDBOXES: [string, () => SandboxOption][] = [
-  ['host', () => host()],
-  ['custom', () => ({ type: 'custom', provider: sharedFilesystemProvider() })],
-  ['vercel', () => useVercel()],
+/** Whether the directory has one name on every run, or a new one per run. */
+type Naming = 'stable' | 'new';
+
+const SANDBOXES: [string, Naming, () => SandboxOption][] = [
+  ['host', 'stable', () => host()],
+  ['vercel', 'stable', () => useVercel()],
+  ['vercel snapshot', 'new', () => useVercel({})],
+  [
+    'custom',
+    'new',
+    () => ({ type: 'custom', provider: sharedFilesystemProvider() }),
+  ],
 ];
 
-describe.each(SANDBOXES)('%s sandbox', { timeout: 60_000 }, (type, sandbox) => {
-  it.each(MODELS)(
-    'sends each thread turn as an extension of the last: %s',
-    async model => {
-      const agent = agentFor(sandbox(), model);
-      let thread = createThread();
-      for (const prompt of ['one', 'two', 'three']) {
-        await agent.run({ prompt, thread });
-        thread = threadFromJSON(structuredClone(thread.toJSON()));
-      }
-      expect(sent).toHaveLength(3);
-      expectExtends(sent[1], sent[0]);
-      expectExtends(sent[2], sent[1]);
-      // The workspace is still a new directory on every turn.
-      expect(new Set(sent.map(statedCwd)).size).toBe(3);
-    },
-  );
-
-  it.each(MODELS)(
-    'shares everything before the prompt between fresh runs: %s',
-    async model => {
-      const agent = agentFor(sandbox(), model);
-      await agent.run({ prompt: 'one' });
-      await agent.run({ prompt: 'two' });
-      expect(sent[1]?.tools).toBe(sent[0]?.tools);
-      expect(sent[1]?.system).toBe(sent[0]?.system);
-      expect(sent[0]?.system).not.toMatch(UUID_DIR);
-      expect(
-        sent.map(request => text(request.messages[0]).slice(0, 3)),
-      ).toEqual(['one', 'two']);
-    },
-  );
-
-  it('states the directory that commands run in', async () => {
-    script = request =>
-      request.messages.length === 1
-        ? { tool: 'bash', input: { command: 'pwd' } }
-        : { text: lastText(request) };
-    const { text: pwd } = await agentFor(sandbox()).run({ prompt: 'where' });
-    expect(pwd).toMatch(UUID_DIR);
-    expect(statedCwd(sent[0])).toBe(pwd);
-  });
-
-  it('names project files and skills without the directory', async () => {
-    const agent = agentFor(sandbox());
-    const files = [
-      { path: 'AGENTS.md', text: 'Project rules.' },
-      {
-        path: '.agents/skills/demo/SKILL.md',
-        text: '---\nname: demo\ndescription: A demo skill.\n---\nBody',
+const SANDBOX = '%s sandbox (%s directory)';
+describe.each(SANDBOXES)(
+  SANDBOX,
+  { timeout: 60_000 },
+  (type, naming, sandbox) => {
+    it.each(MODELS)(
+      'sends each thread turn as an extension of the last: %s',
+      async model => {
+        const agent = agentFor(sandbox(), model);
+        let thread = createThread();
+        for (const prompt of ['one', 'two', 'three']) {
+          await agent.run({ prompt, thread });
+          thread = threadFromJSON(structuredClone(thread.toJSON()));
+        }
+        expect(sent).toHaveLength(3);
+        expectExtends(sent[1], sent[0]);
+        expectExtends(sent[2], sent[1]);
+        expect(new Set(sent.map(statedCwd)).size).toBe(
+          naming === 'stable' ? 1 : 3,
+        );
+        // With one name the prompt states it as Pi does, and messages do not.
+        expect(sent[2]?.messages.some(m => text(m).includes('<cwd>'))).toBe(
+          naming === 'new',
+        );
       },
-    ];
-    script = request =>
-      request.messages.length === 1
-        ? { tool: 'read', input: { file_path: '.agents/skills/demo/SKILL.md' } }
-        : { text: lastText(request) };
-    const first = await agent.run({ prompt: 'one', files });
-    await agent.run({ prompt: 'two', files });
-    expect(sent[2]?.system).toBe(sent[0]?.system);
-    expect(sent[0]?.system).toContain('Project rules.');
-    expect(sent[0]?.system).toContain(
-      '<location>.agents/skills/demo/SKILL.md</location>',
     );
-    // The location the prompt shows can be read as it is.
-    expect(first.text).toContain('A demo skill.');
-  });
 
-  if (type !== 'host') {
-    it('keeps the files of 16 parallel runs apart', async () => {
-      script = request => {
-        const { messages } = request;
-        const name = text(messages[0]).split('\n')[0];
-        if (messages.length === 1) {
-          return {
-            tool: 'bash',
-            input: { command: `ls -A; echo ${name} > same.txt; sleep 0.05` },
-          };
-        }
-        return messages.length === 3
-          ? { tool: 'bash', input: { command: 'cat same.txt' } }
+    it.each(MODELS)(
+      'shares everything before the prompt between fresh runs: %s',
+      async model => {
+        const agent = agentFor(sandbox(), model);
+        await agent.run({ prompt: 'one' });
+        await agent.run({ prompt: 'two' });
+        expect(sent[1]?.tools).toBe(sent[0]?.tools);
+        expect(sent[1]?.system).toBe(sent[0]?.system);
+        expect(sent[0]?.system).not.toMatch(UUID_DIR);
+        expect(
+          sent.map(request => text(request.messages[0]).slice(0, 3)),
+        ).toEqual(['one', 'two']);
+      },
+    );
+
+    it('states the directory that commands run in', async () => {
+      script = request =>
+        request.messages.length === 1
+          ? { tool: 'bash', input: { command: 'pwd' } }
           : { text: lastText(request) };
-      };
-      const agent = agentFor(sandbox());
-      const names = Array.from({ length: 16 }, (_, index) => `run-${index}`);
-      const results = await Promise.all(
-        names.map(prompt => agent.run({ prompt })),
-      );
-      expect(results.map(result => result.text)).toEqual(names);
-      // None of the directories had a file of another run.
-      for (const { messages } of sent.filter(r => r.messages.length === 3)) {
-        expect(text(messages[2])).not.toContain('same.txt');
-      }
-      const first = sent.filter(request => request.messages.length === 1);
-      expect(new Set(first.map(request => request.system)).size).toBe(1);
-      expect(new Set(first.map(statedCwd)).size).toBe(16);
+      const { text: pwd } = await agentFor(sandbox()).run({ prompt: 'where' });
+      expect(pwd).toMatch(naming === 'stable' ? /\/pi_workspace$/ : UUID_DIR);
+      expect(statedCwd(sent[0])).toBe(pwd);
     });
-  }
 
-  it('keeps parallel copies of one thread on the same prefix', async () => {
-    // Two copies in one host root can also mix their journals on main (#137).
-    const separateRoots = type === 'host';
-    const option = sandbox();
-    const agent = agentFor(option);
-    const thread = createThread();
-    await agent.run({ prompt: 'one', thread });
-    const copies = Array.from({ length: 4 }, () => thread.clone());
-    await Promise.all(
-      copies.map(async (copy, index) => {
-        let own = option;
-        if (separateRoots) {
-          const dir = path.join(rootDir, `copy-${index}`);
-          await mkdir(dir);
-          own = host(dir);
+    it('names project files and skills by paths that work and stay the same', async () => {
+      const agent = agentFor(sandbox());
+      const files = [
+        { path: 'AGENTS.md', text: 'Project rules.' },
+        {
+          path: '.agents/skills/demo/SKILL.md',
+          text: '---\nname: demo\ndescription: A demo skill.\n---\nBody',
+        },
+      ];
+      script = request =>
+        request.messages.length === 1
+          ? { tool: 'read', input: { file_path: skillLocation(request) } }
+          : { text: lastText(request) };
+      const first = await agent.run({ prompt: 'one', files });
+      await agent.run({ prompt: 'two', files });
+      expect(sent[2]?.system).toBe(sent[0]?.system);
+      expect(sent[0]?.system).toContain('Project rules.');
+      const directory = naming === 'stable' ? `${statedCwd(sent[0])}/` : '';
+      expect(sent.map(skillLocation)).toEqual(
+        sent.map(() => `${directory}.agents/skills/demo/SKILL.md`),
+      );
+      // The location the prompt shows can be read as it is.
+      expect(first.text).toContain('A demo skill.');
+    });
+
+    if (type !== 'host') {
+      it('keeps the files of 16 parallel runs apart', async () => {
+        script = request => {
+          const { messages } = request;
+          const name = text(messages[0]).split('\n')[0];
+          if (messages.length === 1) {
+            return {
+              tool: 'bash',
+              input: { command: `ls -A; echo ${name} > same.txt; sleep 0.05` },
+            };
+          }
+          return messages.length === 3
+            ? { tool: 'bash', input: { command: 'cat same.txt' } }
+            : { text: lastText(request) };
+        };
+        const agent = agentFor(sandbox());
+        const names = Array.from({ length: 16 }, (_, index) => `run-${index}`);
+        const results = await Promise.all(
+          names.map(prompt => agent.run({ prompt })),
+        );
+        expect(results.map(result => result.text)).toEqual(names);
+        // None of the directories had a file of another run.
+        for (const { messages } of sent.filter(r => r.messages.length === 3)) {
+          expect(text(messages[2])).not.toContain('same.txt');
         }
-        await agent.run({
-          prompt: `copy ${index}`,
-          thread: copy,
-          sandbox: own,
-        });
-      }),
-    );
-    expect(sent).toHaveLength(5);
-    for (const request of sent.slice(1)) expectExtends(request, sent[0]);
-  });
-});
+        const first = sent.filter(request => request.messages.length === 1);
+        // Live runs never share a name, so a stable one differs between them.
+        expect(new Set(first.map(request => request.system)).size).toBe(
+          naming === 'stable' ? 16 : 1,
+        );
+        expect(new Set(first.map(statedCwd)).size).toBe(16);
+      });
+    }
+
+    it('keeps parallel copies of one thread on the same prefix', async () => {
+      // Two copies in one host root can also mix their journals on main (#137).
+      const separateRoots = type === 'host';
+      const option = sandbox();
+      const agent = agentFor(option);
+      const thread = createThread();
+      await agent.run({ prompt: 'one', thread });
+      const copies = Array.from({ length: 4 }, () => thread.clone());
+      await Promise.all(
+        copies.map(async (copy, index) => {
+          let own = option;
+          if (separateRoots) {
+            const dir = path.join(rootDir, `copy-${index}`);
+            await mkdir(dir);
+            own = host(dir);
+          }
+          await agent.run({
+            prompt: `copy ${index}`,
+            thread: copy,
+            sandbox: own,
+          });
+        }),
+      );
+      expect(sent).toHaveLength(5);
+      // One copy keeps a stable name; the others cannot use it at the same time.
+      const same = sent
+        .slice(1)
+        .filter(r => statedCwd(r) === statedCwd(sent[0]));
+      expect(same).toHaveLength(naming === 'stable' ? 1 : 0);
+      for (const request of naming === 'stable' ? same : sent.slice(1)) {
+        expectExtends(request, sent[0]);
+      }
+      expect(new Set(sent.slice(1).map(statedCwd)).size).toBe(4);
+    });
+  },
+);
 
 describe('host roots', { timeout: 60_000 }, () => {
   it('keeps 16 parallel runs in their own roots', async () => {
@@ -461,6 +504,94 @@ describe('host roots', { timeout: 60_000 }, () => {
       expect(system).toContain(`Rules of ${index}.`);
       expect(system.match(/Rules of/g)).toHaveLength(1);
     }
+  });
+});
+
+describe('host directory name', { timeout: 60_000 }, () => {
+  const bash =
+    (command: string): Script =>
+    request =>
+      request.messages.at(-1)?.role === 'user' &&
+      !JSON.stringify(request.messages.at(-1)).includes('tool_result')
+        ? { tool: 'bash', input: { command } }
+        : { text: lastText(request) };
+
+  it('reads and writes the root under the same path on every turn', async () => {
+    const agent = agentFor(host());
+    const thread = createThread();
+    script = bash('pwd');
+    const { text: first } = await agent.run({ prompt: 'one', thread });
+    script = bash(`echo two > ${first}/note.txt; ls`);
+    const { text: listing } = await agent.run({ prompt: 'two', thread });
+    expect(listing).toBe('note.txt');
+    script = request =>
+      lastText(request).startsWith('three')
+        ? { tool: 'read', input: { file_path: `${first}/note.txt` } }
+        : { text: lastText(request) };
+    const { text: note } = await agent.run({ prompt: 'three', thread });
+    expect(note).toContain('two');
+    // No directory of that name was made in the user's root.
+    expect(await readdir(rootDir)).not.toContain(path.basename(first));
+    expect(await readFile(path.join(rootDir, 'note.txt'), 'utf8')).toBe(
+      'two\n',
+    );
+  });
+
+  it('leaves a real directory of the same name reachable', async () => {
+    await mkdir(path.join(rootDir, 'pi_workspace'));
+    await writeFile(path.join(rootDir, 'pi_workspace/mine.txt'), 'mine');
+    script = bash('pwd; cat /workspace/pi_workspace/mine.txt');
+    const agent = agentFor(host());
+    const { text: output } = await agent.run({ prompt: 'one' });
+    expect(output).toBe('/workspace/pi_workspace-2\nmine');
+    await agent.run({ prompt: 'two' });
+    expect(sent[2]?.system).toBe(sent[0]?.system);
+  });
+
+  it('gives a thread a new name when its own exists in the root', async () => {
+    const agent = agentFor(host());
+    const thread = createThread();
+    await agent.run({ prompt: 'one', thread });
+    const name = path.basename(statedCwd(sent[0]) ?? '');
+    expect(name).toMatch(/^pi_[0-9a-f]{16}$/);
+    await mkdir(path.join(rootDir, name));
+    await agent.run({ prompt: 'two', thread });
+    expect(statedCwd(sent[1])).not.toBe(statedCwd(sent[0]));
+    await agent.run({ prompt: 'three', thread });
+    expectExtends(sent[2], sent[1]);
+  });
+
+  it('keeps two roots apart when one run never ends', async () => {
+    const roots = ['a', 'b'].map(name => path.join(rootDir, name));
+    for (const dir of roots) {
+      await mkdir(dir);
+      await writeFile(
+        path.join(dir, 'AGENTS.md'),
+        `Rules of ${path.basename(dir)}.`,
+      );
+    }
+    const controller = new AbortController();
+    const reachedProvider = vi.fn();
+    script = () => {
+      reachedProvider();
+      return new Promise<Reply>(() => undefined);
+    };
+    const agent = agentFor(host());
+    const stuck = agent.run({
+      prompt: 'hang',
+      sandbox: host(roots[0]),
+      signal: controller.signal,
+    });
+    await vi.waitFor(() => {
+      expect(reachedProvider).toHaveBeenCalled();
+    }, 10_000);
+    script = bash('pwd; cat AGENTS.md');
+    const next = await agent.run({ prompt: 'one', sandbox: host(roots[1]) });
+    controller.abort();
+    await expect(stuck).rejects.toThrow();
+    expect(next.text).toBe('/workspace/pi_workspace-2\nRules of b.');
+    expect(sent[1]?.system).toContain('Rules of b.');
+    expect(sent[1]?.system).not.toContain('Rules of a.');
   });
 });
 
@@ -567,6 +698,75 @@ describe('changed histories', { timeout: 60_000 }, () => {
     const { text: pwd } = await customAgent([pruner]).run({ prompt: 'one' });
     expect(sent).toHaveLength(2);
     expect(statedCwd(sent[1])).toBe(pwd);
+  });
+
+  it('sends the cwd section of an extension on a later turn', async () => {
+    let edit = false;
+    const agent = customAgent([
+      pi => {
+        pi.on('before_agent_start', (event, ctx) => {
+          if (!edit) return;
+          event.systemPromptOptions.sections = {
+            ...event.systemPromptOptions.sections,
+            cwd: `${ctx.cwd}\nBranch: main`,
+          };
+        });
+      },
+    ]);
+    const thread = createThread();
+    await agent.run({ prompt: 'one', thread });
+    edit = true;
+    script = request =>
+      sent.length === 2
+        ? { tool: 'bash', input: { command: 'pwd' } }
+        : { text: lastText(request) };
+    const { text: pwd } = await agent.run({ prompt: 'two', thread });
+    const request = JSON.stringify(sent[1]).replaceAll('\\\\n', '\\n');
+    expect(request).toContain(`<cwd>\\n${pwd}\\nBranch: main\\n</cwd>`);
+  });
+
+  it('sends what an extension writes about the directory unchanged', async () => {
+    let written = '';
+    await customAgent([
+      pi => {
+        pi.on('before_agent_start', (event, ctx) => {
+          written = `Run ${ctx.cwd}/run.sh, root: ${ctx.cwd}/`;
+          event.systemPromptOptions.sections = {
+            ...event.systemPromptOptions.sections,
+            checkout: written,
+          };
+        });
+      },
+    ]).run({ prompt: 'one' });
+    expect(written).toMatch(UUID_DIR);
+    expect(sent[0]?.system).toContain(written);
+  });
+
+  it('states the current directory when an extension changes some lists', async () => {
+    // Pi then merges the system messages, so the path moves to the first
+    // prompt and this request shares no history with the others.
+    const agent = customAgent([
+      pi => {
+        pi.on('context', event =>
+          event.messages.at(-1)?.role === 'toolResult'
+            ? { messages: event.messages.map(message => ({ ...message })) }
+            : undefined,
+        );
+      },
+    ]);
+    const thread = createThread();
+    await agent.run({ prompt: 'one', thread });
+    script = request =>
+      sent.length === 2
+        ? { tool: 'bash', input: { command: 'pwd' } }
+        : { text: lastText(request) };
+    const { text: pwd } = await agent.run({ prompt: 'two', thread });
+    expect(sent.slice(1).map(statedCwd)).toEqual([pwd, pwd]);
+    expect(sent[2]?.system).toBe(sent[1]?.system);
+    expect(text(sent[2]?.messages[0])).toBe(`one\n\n<cwd>\n${pwd}\n</cwd>`);
+    script = () => ({ text: 'done' });
+    await agent.run({ prompt: 'three', thread });
+    expect(statedCwd(sent[3])).not.toBe(pwd);
   });
 
   it('states the directory after a compaction', async () => {

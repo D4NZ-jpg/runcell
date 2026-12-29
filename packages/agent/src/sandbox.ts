@@ -15,6 +15,7 @@ import {
   spawn as spawnChild,
   type ChildProcess,
 } from 'node:child_process';
+import fs from 'node:fs';
 import {
   lstat,
   mkdir,
@@ -33,6 +34,8 @@ import { promisify } from 'node:util';
 import { InvalidOptionError } from './errors.js';
 
 const HOST_VIRTUAL_ROOT = '/workspace';
+/** Default working directory of a Vercel sandbox. */
+const VERCEL_ROOT = '/vercel/sandbox';
 
 // The only host env vars agent-executed commands inherit by default;
 // everything else is opt-in via the host sandbox `env` option.
@@ -339,13 +342,50 @@ export function resolveSandboxConfig(sandbox: unknown): SandboxConfig {
   }
 }
 
-export function createSandboxProvider(config: SandboxConfig): SandboxProvider {
+/**
+ * How a run can use a predictable working directory name in a sandbox that is
+ * created for it: a check for names that are in use there, or nothing if it
+ * has to use a new name. On `host` the directory is only an alias of `rootDir`,
+ * which all its runs share anyway. A new `vercel` sandbox is empty unless it
+ * starts from a source or mounts a drive. A `custom` provider can return a
+ * filesystem that earlier or parallel runs also use.
+ *
+ * A directory that really exists must stay reachable under its own path, in
+ * `rootDir` and on this host, where Pi's `fs` calls for the name are rerouted.
+ */
+export function predictableWorkDirCheck(
+  config: SandboxConfig,
+): ((name: string) => boolean) | undefined {
+  switch (config.type) {
+    case 'virtual':
+      return () => false;
+
+    case 'host':
+      return name =>
+        fs.existsSync(path.join(config.rootDir, name)) ||
+        fs.existsSync(path.posix.join(HOST_VIRTUAL_ROOT, name));
+
+    case 'vercel':
+      return config['source'] === undefined && config['mounts'] === undefined
+        ? name => fs.existsSync(path.posix.join(VERCEL_ROOT, name))
+        : undefined;
+
+    case 'custom':
+      return undefined;
+  }
+}
+
+/** `workDirName` is the directory name of the run, unless its session names it. */
+export function createSandboxProvider(
+  config: SandboxConfig,
+  workDirName?: string,
+): SandboxProvider {
   switch (config.type) {
     case 'virtual':
       return createVirtualSandboxProvider();
 
     case 'host':
-      return new HostSandboxProvider(config);
+      return new HostSandboxProvider(config, workDirName);
 
     case 'vercel':
       return new LazyVercelSandboxProvider(config);
@@ -483,7 +523,10 @@ class HostSandboxProvider implements SandboxProvider {
   readonly specificationVersion = 'harness-sandbox-v1';
   readonly providerId = 'host-sandbox';
 
-  constructor(private readonly settings: HostSandboxOption) {}
+  constructor(
+    private readonly settings: HostSandboxOption,
+    private readonly workDirName?: string,
+  ) {}
 
   createSession = async (options?: {
     sessionId?: string;
@@ -498,6 +541,9 @@ class HostSandboxProvider implements SandboxProvider {
       env: this.settings.env,
       ...(this.settings.inheritHostEnv !== undefined
         ? { inheritHostEnv: this.settings.inheritHostEnv }
+        : {}),
+      ...(this.workDirName !== undefined
+        ? { workDirName: this.workDirName }
         : {}),
     });
   };
@@ -514,8 +560,8 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
   readonly description: string;
   readonly defaultWorkingDirectory = HOST_VIRTUAL_ROOT;
   readonly ports: readonly number[] = [];
-  // The harness names its work directory `<harnessId>-<encoded sessionId>`;
-  // that directory is an alias of rootDir.
+  // The harness names its work directory `<harnessId>-<encoded sessionId>`,
+  // or `workDirName` if set; that directory is an alias of rootDir.
   private readonly sessionWorkspaceSuffix: string;
 
   constructor(
@@ -524,6 +570,7 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
       rootDir: string;
       env?: Record<string, string | undefined>;
       inheritHostEnv?: boolean;
+      workDirName?: string;
     },
   ) {
     this.description = `Host filesystem workspace mounted at ${HOST_VIRTUAL_ROOT}.`;
@@ -920,7 +967,10 @@ class HostSandboxSession implements HarnessV1NetworkSandboxSession {
   }
 
   private isSessionWorkspace(segment: string): boolean {
-    return segment.endsWith(this.sessionWorkspaceSuffix);
+    const { workDirName } = this.settings;
+    return workDirName !== undefined
+      ? segment === workDirName
+      : segment.endsWith(this.sessionWorkspaceSuffix);
   }
 
   // The virtual path that rootDir shows as in output: the session workspace

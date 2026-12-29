@@ -3,6 +3,7 @@
  * extension registers a scripted in-process provider, so the prompt, the tools,
  * the sandbox, and the process-wide `fs` routing are the ones production uses.
  */
+import fs from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -13,7 +14,11 @@ import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createAgent } from './create-agent.js';
 import { createPatchedJustBashSandboxSession } from './just-bash-env.js';
 import { createSandbox, createVirtualSandbox } from './sandbox-handle.js';
-import { createSandboxProvider, type SandboxProvider } from './sandbox.js';
+import {
+  createSandboxProvider,
+  predictableWorkDirCheck,
+  type SandboxProvider,
+} from './sandbox.js';
 import { createThread, threadFromJSON, type ThreadState } from './thread.js';
 import { leaseThreadWorkDir, leaseWorkDir } from './workdir-lease.js';
 
@@ -272,6 +277,50 @@ describe('leaseWorkDir', () => {
   });
 });
 
+describe('names that are taken in the sandbox', () => {
+  it('skips them', () => {
+    const lease = leaseWorkDir(undefined, name => name === 'pi_workspace');
+    expect(lease.name).toBe('pi_workspace-2');
+    lease.release();
+    const stored = 'pi_0123456789abcdef';
+    const thread = leaseThreadWorkDir(stored, name => name === stored);
+    expect(thread.name).toMatch(/^pi_[0-9a-f]{16}$/);
+    expect(thread.name).not.toBe(stored);
+    thread.release();
+  });
+
+  it.each([
+    [{ type: 'host', rootDir: '/no/root', isolation: 'external' }, true],
+    [{ type: 'vercel', runtime: 'node24' }, true],
+    [{ type: 'vercel', source: { type: 'snapshot', snapshotId: 's' } }, false],
+    [{ type: 'vercel', source: { type: 'git', url: 'u' } }, false],
+    [{ type: 'vercel', mounts: { '/vercel/sandbox/data': {} } }, false],
+  ] as const)('%j can use a predictable name: %s', (config, expected) => {
+    expect(predictableWorkDirCheck(config) !== undefined).toBe(expected);
+  });
+
+  it.each([
+    [
+      { type: 'host', rootDir: '/no/root', isolation: 'external' },
+      ['/no/root/pi_workspace', '/workspace/pi_workspace'],
+    ],
+    [{ type: 'vercel' }, ['/vercel/sandbox/pi_workspace']],
+  ] as const)('looks for them on this host for %j', (config, paths) => {
+    for (const existing of paths) {
+      const exists = vi
+        .spyOn(fs, 'existsSync')
+        .mockImplementation(file => file === existing);
+      try {
+        const isTaken = predictableWorkDirCheck(config);
+        expect(isTaken?.('pi_workspace')).toBe(true);
+        expect(isTaken?.('pi_workspace-2')).toBe(false);
+      } finally {
+        exists.mockRestore();
+      }
+    }
+  });
+});
+
 describe('leaseThreadWorkDir', () => {
   const stored = 'pi_0123456789abcdef';
 
@@ -437,7 +486,7 @@ describe('stable working directory', { timeout: 60_000 }, () => {
     expect(ownedAgain).toBe(owned);
   });
 
-  it('keeps session-named directories for host sandboxes', async () => {
+  it('gives sequential runs in a host root one directory', async () => {
     const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-workdir-'));
     try {
       const { agent, cwds } = setup(done, {
@@ -445,9 +494,10 @@ describe('stable working directory', { timeout: 60_000 }, () => {
       });
       await agent.run({ prompt: 'one' });
       await agent.run({ prompt: 'two' });
-      const [first, second] = cwds();
-      expect(first).toMatch(/\/pi-[0-9a-f-]{36}$/);
-      expect(second).not.toBe(first);
+      expect(cwds()).toEqual([
+        '/workspace/pi_workspace',
+        '/workspace/pi_workspace',
+      ]);
     } finally {
       await rm(rootDir, { recursive: true, force: true });
     }
@@ -918,7 +968,7 @@ describe('thread working directory', { timeout: 60_000 }, () => {
     expect(requests.at(-1)?.cwd).toBe(requests[0]?.cwd);
   });
 
-  it('keeps a new session-named directory per turn for host sandboxes', async () => {
+  it('keeps the name of a thread in a host root', async () => {
     const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-workdir-'));
     try {
       const { agent, cwds } = setup(echo, {
@@ -928,10 +978,9 @@ describe('thread working directory', { timeout: 60_000 }, () => {
       await agent.run({ prompt: 'one', thread });
       await agent.run({ prompt: 'two', thread });
       const [first, second] = cwds();
-      expect(first).toMatch(/\/pi-[0-9a-f-]{36}$/);
-      expect(second).toMatch(/\/pi-[0-9a-f-]{36}$/);
-      expect(second).not.toBe(first);
-      expect(thread.toJSON().continuation?.workDir).toBeUndefined();
+      expect(first).toMatch(/^\/workspace\/pi_[0-9a-f]{16}$/);
+      expect(second).toBe(first);
+      expect(`/workspace/${thread.toJSON().continuation?.workDir}`).toBe(first);
     } finally {
       await rm(rootDir, { recursive: true, force: true });
     }

@@ -21,13 +21,17 @@ function leasedNames(): Set<string> {
 /**
  * Lease a working directory name that is the same on every run, so the `<cwd>`
  * in the system prompt does not break provider prompt caches. While a live run
- * holds the name, the next one gets `-2`, `-3`, and so on. Release it only
- * after the run's session and sandbox are gone.
+ * holds the name, or `isTaken` says that the sandbox has something else there,
+ * the next one gets `-2`, `-3`, and so on. Release it only after the run's
+ * session and sandbox are gone.
  *
  * The harness names other runs' directories `pi-<sessionId>`. The underscore
  * keeps leased names apart from any session id a caller can choose.
  */
-export function leaseWorkDir(conversationId: string | undefined): WorkDirLease {
+export function leaseWorkDir(
+  conversationId: string | undefined,
+  isTaken: (name: string) => boolean = () => false,
+): WorkDirLease {
   const names = leasedNames();
   // Keep application identifiers out of paths the model can see.
   const base =
@@ -39,7 +43,7 @@ export function leaseWorkDir(conversationId: string | undefined): WorkDirLease {
           .digest('hex')
           .slice(0, 16)}`;
   let name = base;
-  for (let slot = 2; names.has(name); slot += 1) {
+  for (let slot = 2; names.has(name) || isTaken(name); slot += 1) {
     name = `${base}-${slot}`;
   }
   return leaseName(names, name);
@@ -50,16 +54,19 @@ const THREAD_WORK_DIR = /^pi_[0-9a-f]{16}$/;
 /**
  * Lease the working directory name stored in a thread, so every turn sends the
  * same `<cwd>`. The name can be missing (first turn, or a thread stored by an
- * older version), changed outside runcell, or held by a live copy of the
- * thread. The turn then gets a new random name instead.
+ * older version), changed outside runcell, held by a live copy of the thread, or
+ * taken in the sandbox. The turn then gets a new random name instead.
  */
-export function leaseThreadWorkDir(storedName: unknown): WorkDirLease {
+export function leaseThreadWorkDir(
+  storedName: unknown,
+  isTaken: (name: string) => boolean = () => false,
+): WorkDirLease {
   const names = leasedNames();
   let name =
     typeof storedName === 'string' && THREAD_WORK_DIR.test(storedName)
       ? storedName
       : undefined;
-  while (name === undefined || names.has(name)) {
+  while (name === undefined || names.has(name) || isTaken(name)) {
     name = `pi_${randomBytes(8).toString('hex')}`;
   }
   return leaseName(names, name);
