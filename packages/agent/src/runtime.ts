@@ -17,6 +17,7 @@ import type {
 import {
   createPi,
   getPiSessionUsageTotals,
+  getUnfinishedPiTurn,
   loadPiCodingAgent,
   PI_SILENT_TURN_ABORT_REASON,
   type PiCredentialStore,
@@ -555,7 +556,9 @@ async function runWithHarness(
     return runAttemptInWorkDir(input);
   }
   // Released here, after the attempt has disposed its session and sandbox, so
-  // every failure path frees the name.
+  // every failure path frees the name. A run can end while an extension tool
+  // still runs, and that tool reaches whichever run holds the name, so the name
+  // stays leased until the tool returns.
   const { thread, conversationId } = input.runOptions;
   const lease = thread
     ? leaseThreadWorkDir(
@@ -563,10 +566,23 @@ async function runWithHarness(
         isTaken,
       )
     : leaseWorkDir(conversationId, isTaken);
+  let adapterSession: object | undefined;
   try {
-    return await runAttemptInWorkDir({ ...input, workDirName: lease.name });
+    return await runAttemptInWorkDir({
+      ...input,
+      workDirName: lease.name,
+      onAdapterSession: session => {
+        adapterSession = session;
+      },
+    });
   } finally {
-    lease.release();
+    const unfinishedTurn =
+      adapterSession && getUnfinishedPiTurn(adapterSession);
+    if (unfinishedTurn) {
+      void unfinishedTurn.then(lease.release, lease.release);
+    } else {
+      lease.release();
+    }
   }
 }
 
@@ -597,10 +613,12 @@ async function runAttemptInWorkDir({
   attempt: runAttempt,
   context: runContext,
   workDirName,
+  onAdapterSession,
 }: RuntimeRunInput &
   AttemptInput & {
     /** Leased directory name. The harness derives one from the session if unset. */
     workDirName?: string;
+    onAdapterSession?: (session: object) => void;
   }): Promise<RunResult<unknown>> {
   // The run signal also carries parent cancellation and the run deadline.
   const runOptions: RuntimeRunOptions = runContext.signal
@@ -701,6 +719,9 @@ async function runAttemptInWorkDir({
     },
   });
 
+  // Read before the engine loads, so that the run keeps the keys it started with.
+  const providerEnv =
+    credentials.mode === 'env' ? collectProviderEnv(process.env) : {};
   await assertFileCredentialsPresent(credentials, runAttempt.priorUsage);
 
   const {
@@ -729,11 +750,15 @@ async function runAttemptInWorkDir({
   const sessionUsageTotals = () =>
     adapterSession ? getPiSessionUsageTotals(adapterSession) : undefined;
 
+  /** Whether the run was aborted while its files were written. */
+  const setup = { aborted: false };
+
   const harnessAgent = new HarnessAgent({
     id: 'runcell',
     harness: createPi(
       await createPiSettings(
         { ...config, credentials },
+        providerEnv,
         runOptions.pi?.thinkingLevel,
         concurrency?.gate,
         runOptions.conversationId ?? runOptions.thread?.id,
@@ -742,6 +767,7 @@ async function runAttemptInWorkDir({
         runAttempt.onAnswered,
         session => {
           adapterSession = session;
+          onAdapterSession?.(session);
         },
         // Neither a leased name nor a pinned id: the directory is new per run.
         workDirName === undefined && pinnedSessionId === undefined,
@@ -758,21 +784,28 @@ async function runAttemptInWorkDir({
         sandboxContext = { session, workDir: sessionWorkDir };
         // The harness defers this setup and then calls it without a signal.
         const abortSignal = runOptions.signal;
-        // Re-materialize the journal before Pi starts so a fresh sandbox resumes.
-        if (continuation) {
-          await writeJournal({
+        try {
+          // Re-materialize the journal before Pi starts so a fresh sandbox
+          // resumes.
+          if (continuation) {
+            await writeJournal({
+              session,
+              workDir: sessionWorkDir,
+              continuation,
+              abortSignal,
+            });
+          }
+          await seedFiles({
             session,
             workDir: sessionWorkDir,
-            continuation,
+            files,
             abortSignal,
           });
+          abortSignal?.throwIfAborted();
+        } catch (error) {
+          setup.aborted = abortSignal?.aborted === true;
+          throw error;
         }
-        await seedFiles({
-          session,
-          workDir: sessionWorkDir,
-          files,
-          abortSignal,
-        });
       },
     },
   });
@@ -796,6 +829,15 @@ async function runAttemptInWorkDir({
       await bestEffort(() => disposeSandboxSession(sandboxSession));
     }
   };
+  /** Report the error that the run rejects with. */
+  const reportFailure = async (failure: Error) => {
+    if (account) withAccount(failure, account);
+    // A credential failure that the chain will retry on the next source is
+    // reported through onCredentialFallback instead of onError.
+    if (!(await runAttempt.willRetry(failure))) {
+      safeEmit(events?.onError, failure);
+    }
+  };
   let session: Awaited<ReturnType<typeof harnessAgent.createSession>>;
   try {
     session = await harnessAgent.createSession({
@@ -807,7 +849,20 @@ async function runAttemptInWorkDir({
   } catch (error) {
     await concurrency?.dispose();
     await disposeOwnedSandbox();
-    throw error;
+    // An abort fails the run as during the turn. Pi reads the journal of a
+    // resumed thread after `onSession`; an abort there throws the reason itself.
+    const abortReason: unknown = runOptions.signal?.reason;
+    const aborted =
+      setup.aborted ||
+      (runOptions.signal?.aborted === true && error === abortReason);
+    if (!aborted) throw error;
+    const failure = toRunFailure(
+      abortReason,
+      withPriorUsage(runAttempt.priorUsage, toRunUsage(usage)),
+      undefined,
+    );
+    await reportFailure(failure);
+    throw failure;
   }
 
   // Authoritative usage accounting: snapshot the adapter's cumulative
@@ -989,12 +1044,7 @@ async function runAttemptInWorkDir({
             usage: failureUsage,
           })
         : toRunFailure(runError, failureUsage, ownFailure);
-    if (account) withAccount(failure, account);
-    // A credential failure that the chain will retry on the next source is
-    // reported through onCredentialFallback instead of onError.
-    if (!(await runAttempt.willRetry(failure))) {
-      safeEmit(events?.onError, failure);
-    }
+    await reportFailure(failure);
     throw failure;
   } finally {
     await concurrency?.dispose();
@@ -1321,17 +1371,24 @@ interface DecodedPiContinuation {
   journal: Uint8Array;
 }
 
+/**
+ * Decode a stored journal, or `undefined` when its bytes are damaged. gunzip
+ * accepts a stream cut between two members and ignores a later member whose
+ * first bytes are damaged, so the length must match `journalBytes` too. A
+ * thread written before that field existed has one member and no length.
+ */
 function decodePiContinuation(
   continuation: PiContinuation | undefined,
 ): DecodedPiContinuation | undefined {
   if (!continuation) {
     return undefined;
   }
+  const { resume, journalGz, journalBytes } = continuation;
   try {
-    return {
-      resume: continuation.resume,
-      journal: gunzipFromBase64(continuation.journalGz),
-    };
+    const journal = gunzipFromBase64(journalGz);
+    return journalBytes === undefined || journal.length === journalBytes
+      ? { resume, journal }
+      : undefined;
   } catch {
     return undefined;
   }
@@ -2177,6 +2234,7 @@ async function createPiSettings(
   config: Omit<ResolvedAgentConfig, 'credentials'> & {
     credentials: SessionCredentials;
   },
+  providerEnv: Record<string, string>,
   runThinkingLevel?: PiThinkingLevel,
   providerRequestGate?: PiProviderRequestGate,
   conversationId?: string,
@@ -2271,7 +2329,7 @@ async function createPiSettings(
 
   switch (credentials.mode) {
     case 'env':
-      return { ...base, auth: { customEnv: collectProviderEnv(process.env) } };
+      return { ...base, auth: { customEnv: providerEnv } };
 
     case 'apiKeys':
       return { ...base, auth: { apiKeys: credentials.keys } };

@@ -187,9 +187,8 @@ function openaiResponse(reply: Reply, id: number): Response {
 }
 
 /** Runs on one shared filesystem, as with a reused container. */
-function sharedFilesystemProvider(
-  fs = new IndexedInMemoryFs(),
-): SandboxProvider {
+function sharedFilesystemProvider(): SandboxProvider {
+  const fs = new IndexedInMemoryFs();
   return {
     specificationVersion: 'harness-sandbox-v1',
     providerId: 'shared-filesystem',
@@ -295,8 +294,11 @@ const host = (dir = rootDir): SandboxOption => ({
   isolation: 'external',
 });
 
-/** The fake Vercel API: every sandbox starts from one snapshot. */
-function useVercel(snapshot?: Record<string, string>): SandboxOption {
+/** The fake Vercel API: every sandbox starts with the files of `snapshot`. */
+function useVercel(
+  snapshot?: Record<string, string>,
+  settings: object = { source: { type: 'snapshot', snapshotId: 'snap_1' } },
+): SandboxOption {
   const create = async () => {
     const fs = new IndexedInMemoryFs();
     for (const [file, content] of Object.entries(snapshot ?? {})) {
@@ -309,7 +311,7 @@ function useVercel(snapshot?: Record<string, string>): SandboxOption {
   vercel.resume.mockImplementation(create);
   return {
     type: 'vercel',
-    ...(snapshot ? { source: { type: 'snapshot', snapshotId: 'snap_1' } } : {}),
+    ...(snapshot ? settings : {}),
   };
 }
 
@@ -641,6 +643,35 @@ describe('leftovers', { timeout: 60_000 }, () => {
     const { text: listing } = await agent.run({ prompt: 'one' });
     expect(listing).not.toContain('old.txt');
     expect(statedCwd(sent[0])).not.toBe(old);
+  });
+});
+
+describe('sandboxes that can already have files', { timeout: 60_000 }, () => {
+  const old = { '/home/user/pi_workspace/old.txt': 'old' };
+
+  it.each<[string, () => SandboxOption]>([
+    [
+      'custom',
+      () => ({ type: 'custom', provider: sharedFilesystemProvider() }),
+    ],
+    ['vercel snapshot', () => useVercel(old)],
+    ['vercel template', () => useVercel(old, { template: { identity: 't' } })],
+    ['vercel image of the caller', () => useVercel(old, { image: 'repo:v1' })],
+  ])('get a new directory per run: %s', async (_name, sandbox) => {
+    const agent = agentFor(sandbox());
+    script = request =>
+      request.messages.length === 1
+        ? { tool: 'bash', input: { command: 'ls -A' } }
+        : { text: lastText(request) };
+    const files = [{ path: 'own.txt', text: 'own' }];
+    const first = await agent.run({ prompt: 'one', files });
+    const second = await agent.run({ prompt: 'two' });
+    expect(first.text).toBe('own.txt');
+    expect(second.text).not.toContain('.txt');
+    const [one, , two] = sent.map(statedCwd);
+    expect(one).toMatch(UUID_DIR);
+    expect(two).toMatch(UUID_DIR);
+    expect(two).not.toBe(one);
   });
 });
 

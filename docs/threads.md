@@ -73,16 +73,17 @@ independently. This also applies to two `threadFromJSON()` copies of one stored
 thread, for example when a chat client sends twice.
 
 A thread keeps the name of its workspace directory on the virtual sandbox, on
-`host`, and on `vercel` without `source` or `mounts`. There, branches that run
-one after the other share the provider's prompt cache for their common history.
-When two branches run at the same time in one process, one of them gets a new
-name. Its first turn after the split can miss the cache.
+`host`, and on a `vercel` sandbox that
+[starts empty](./sandboxes.md#workspace-directory-names). There, branches that
+run one after the other share the provider's prompt cache for their common
+history. When two branches run at the same time in one process, one of them gets
+a new name. Its first turn after the split can miss the cache.
 
-On `custom` sandboxes, and on `vercel` with `source` or `mounts`, a run without
-a `sessionId` or a sandbox handle gets a new workspace directory. runcell states
-its path at the end of the prompt that it sends to the model, not in the system
-prompt, so these runs share the prompt cache too. `thread.messages` keeps your
-text as it is. Two kinds of Pi extension lose this gain:
+On `custom` and other `vercel` sandboxes, a run without a `sessionId` or a
+sandbox handle gets a new workspace directory. runcell states its path at the
+end of the prompt that it sends to the model, not in the system prompt, so these
+runs share the prompt cache too. `thread.messages` keeps your text as it is.
+Two kinds of Pi extension lose this gain:
 
 - One that returns `systemPrompt` from `before_agent_start`, also if it only
   appends to it. Add an entry to `systemPromptOptions.sections` instead.

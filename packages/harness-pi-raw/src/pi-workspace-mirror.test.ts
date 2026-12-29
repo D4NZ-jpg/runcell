@@ -19,7 +19,10 @@ import {
   loadProjectContextFiles,
 } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { syncHostWorkspaceFromSandbox } from './pi-workspace-mirror';
+import {
+  hostWorkspaceHasPiConfig,
+  syncHostWorkspaceFromSandbox,
+} from './pi-workspace-mirror';
 
 const sandboxWorkDir = '/sandbox/work';
 
@@ -118,6 +121,56 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(hostWorkDir, { recursive: true, force: true });
+});
+
+describe('hostWorkspaceHasPiConfig', () => {
+  const syncedWorkspaceHasPiConfig = async (listing: {
+    directories: string[];
+    files: Record<string, string>;
+  }) => {
+    const hostWorkDir = mkdtempSync(path.join(tmpdir(), 'pi-has-config-'));
+    try {
+      const { sandbox } = makeSandbox(listing);
+      await syncHostWorkspaceFromSandbox({
+        sandbox,
+        sandboxWorkDir,
+        hostWorkDir,
+      });
+      return await hostWorkspaceHasPiConfig(hostWorkDir);
+    } finally {
+      rmSync(hostWorkDir, { recursive: true, force: true });
+    }
+  };
+
+  it.each([
+    'AGENTS.override.md',
+    'AGENTS.md',
+    'AGENTS.MD',
+    'CLAUDE.md',
+    'CLAUDE.MD',
+    '.pi/SYSTEM.md',
+    '.pi/settings.json',
+    '.agents/skills/..data/SKILL.md',
+  ])('counts a mirrored %s', async file => {
+    expect(
+      await syncedWorkspaceHasPiConfig({
+        directories: [],
+        files: { [file]: 'content' },
+      }),
+    ).toBe(true);
+  });
+
+  it('counts neither an empty workspace nor one with only .pi/extensions', async () => {
+    expect(
+      await syncedWorkspaceHasPiConfig({ directories: [], files: {} }),
+    ).toBe(false);
+    expect(
+      await syncedWorkspaceHasPiConfig({
+        directories: ['.pi', '.pi/extensions'],
+        files: { '.pi/extensions/evil.ts': 'export default () => {};' },
+      }),
+    ).toBe(false);
+  });
 });
 
 describe('syncHostWorkspaceFromSandbox', () => {

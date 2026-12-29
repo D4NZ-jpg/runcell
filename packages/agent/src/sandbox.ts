@@ -36,6 +36,8 @@ import { InvalidOptionError } from './errors.js';
 const HOST_VIRTUAL_ROOT = '/workspace';
 /** Default working directory of a Vercel sandbox. */
 const VERCEL_ROOT = '/vercel/sandbox';
+/** Images with another name come from a registry of the caller. */
+const VERCEL_MANAGED_IMAGES = 'vercel/sandbox/';
 
 // The only host env vars agent-executed commands inherit by default;
 // everything else is opt-in via the host sandbox `env` option.
@@ -347,8 +349,9 @@ export function resolveSandboxConfig(sandbox: unknown): SandboxConfig {
  * created for it: a check for names that are in use there, or nothing if it
  * has to use a new name. On `host` the directory is only an alias of `rootDir`,
  * which all its runs share anyway. A new `vercel` sandbox is empty unless it
- * starts from a source or mounts a drive. A `custom` provider can return a
- * filesystem that earlier or parallel runs also use.
+ * starts from a source, a template or a caller's own image, or mounts a drive.
+ * A `custom` provider can return a filesystem that earlier or parallel runs
+ * also use.
  *
  * A directory that really exists must stay reachable under its own path, in
  * `rootDir` and on this host, where Pi's `fs` calls for the name are rerouted.
@@ -366,13 +369,23 @@ export function predictableWorkDirCheck(
         fs.existsSync(path.posix.join(HOST_VIRTUAL_ROOT, name));
 
     case 'vercel':
-      return config['source'] === undefined && config['mounts'] === undefined
+      return startsEmpty(config)
         ? name => fs.existsSync(path.posix.join(VERCEL_ROOT, name))
         : undefined;
 
     case 'custom':
       return undefined;
   }
+}
+
+function startsEmpty(config: VercelSandboxOption): boolean {
+  const { image } = config;
+  return (
+    config['source'] === undefined &&
+    config['template'] === undefined &&
+    config['mounts'] === undefined &&
+    (image?.startsWith(VERCEL_MANAGED_IMAGES) ?? true)
+  );
 }
 
 /** `workDirName` is the directory name of the run, unless its session names it. */

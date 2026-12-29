@@ -42,7 +42,8 @@ export interface PiRemoteOps {
     command: string,
     cwd: string,
     input: {
-      onData: (data: Buffer) => void;
+      /** Called with all of stdout, then all of stderr, unless empty. */
+      onData: (data: Buffer, stream: 'stdout' | 'stderr') => void;
       signal?: AbortSignal;
       timeout?: number;
     },
@@ -52,7 +53,7 @@ export interface PiRemoteOps {
 interface RunShellInput {
   cwd?: string;
   signal?: AbortSignal;
-  onData?: (data: Buffer) => void;
+  onData?: (data: Buffer, stream: 'stdout' | 'stderr') => void;
 }
 
 interface RunShellResult {
@@ -103,17 +104,19 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       ...(input.signal ? { abortSignal: input.signal } : {}),
     });
 
-    const combined = `${result.stdout}${result.stderr}`;
-    const output = Buffer.from(combined, 'utf8');
-    if (output.length > 0) {
-      input.onData?.(output);
+    // The contract requires both, but a custom sandbox may leave one out.
+    const output: Partial<typeof result> = result;
+    const stdout = output.stdout ?? '';
+    const stderr = output.stderr ?? '';
+    for (const [stream, text] of [
+      ['stdout', stdout],
+      ['stderr', stderr],
+    ] as const) {
+      const data = Buffer.from(text, 'utf8');
+      if (data.length > 0) input.onData?.(data, stream);
     }
 
-    return {
-      exitCode: result.exitCode,
-      stdout: result.stdout,
-      stderr: result.stderr,
-    };
+    return { exitCode: result.exitCode, stdout, stderr };
   };
 
   const readBuffer = async (inputPath: string): Promise<Buffer> => {

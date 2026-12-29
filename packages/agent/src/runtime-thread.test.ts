@@ -188,6 +188,7 @@ vi.doMock('@local/harness-pi-raw', () => ({
   PI_SILENT_TURN_ABORT_REASON: Symbol.for('runcell.pi.silent-turn-abort'),
   createPi: (settings: unknown) => ({ settings }),
   getPiSessionUsageTotals: () => undefined,
+  getUnfinishedPiTurn: () => undefined,
   loadPiCodingAgent: () => import('@earendil-works/pi-coding-agent'),
 }));
 vi.doMock('@earendil-works/pi-coding-agent', () => ({
@@ -447,6 +448,61 @@ describe('thread continuation lifecycle', () => {
       gunzipSync(Buffer.from(refreshed?.journalGz ?? '', 'base64')),
     ).toEqual(Buffer.from(journalAfter(1)));
   });
+
+  it.each([
+    {
+      damage: 'cut exactly between two gzip members',
+      damageStream: (stream: Buffer, lastMember: number) =>
+        stream.subarray(0, lastMember),
+    },
+    {
+      damage: 'damaged in the first bytes of a later gzip member',
+      damageStream: (stream: Buffer, lastMember: number) => {
+        const damaged = Buffer.from(stream);
+        damaged.fill(0, lastMember, lastMember + 2);
+        return damaged;
+      },
+    },
+  ])(
+    'replays messages when the saved journal is $damage',
+    async ({ damageStream }) => {
+      const thread = createThread({ id: 'chat' });
+      state.scripts = [okScript('one'), okScript('two'), okScript('three')];
+      await defaultRuntime.run(makeInput('first', { thread }));
+      const lastMember = Buffer.from(
+        thread.toJSON().continuation?.journalGz ?? '',
+        'base64',
+      ).length;
+      await defaultRuntime.run(makeInput('second', { thread }));
+      const saved = thread.toJSON();
+      if (!saved.continuation) throw new Error('expected a continuation');
+      expect(saved.continuation.journalMembers).toBe(2);
+
+      const journalGz = damageStream(
+        Buffer.from(saved.continuation.journalGz, 'base64'),
+        lastMember,
+      ).toString('base64');
+      // gunzip accepts the damaged stream and returns only the first turn.
+      expect(gunzipBase64(journalGz)).toEqual(Buffer.from(journalAfter(1)));
+
+      const damaged = threadFromJSON({
+        ...saved,
+        continuation: { ...saved.continuation, journalGz },
+      });
+      await defaultRuntime.run(makeInput('third', { thread: damaged }));
+
+      const third = state.instances[2];
+      expect(third?.createSessionCalls[0]?.resumeFrom).toBeUndefined();
+      expect(third?.streamCalls[0]?.prompt).toContain('Conversation so far:');
+      expect(third?.streamCalls[0]?.prompt).toContain('User: second');
+      // The damaged stream is not extended: the capture is a full gzip.
+      const refreshed = damaged.toJSON().continuation;
+      expect(refreshed?.journalMembers).toBe(1);
+      expect(gunzipBase64(refreshed?.journalGz)).toEqual(
+        Buffer.from(journalAfter(1)),
+      );
+    },
+  );
 
   it('appends the interrupted turn to the capture and keeps extending it', async () => {
     const thread = createThread({ id: 'chat' });

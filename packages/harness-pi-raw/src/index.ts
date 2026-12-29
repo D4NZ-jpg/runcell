@@ -4,6 +4,7 @@ export type { PiHarnessSettings } from './pi-harness';
 export {
   PI_SILENT_TURN_ABORT_REASON,
   getPiSessionUsageTotals,
+  getUnfinishedPiTurn,
   loadPiCodingAgent,
 } from './pi-session';
 export type {
