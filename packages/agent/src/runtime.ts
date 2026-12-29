@@ -75,8 +75,10 @@ import { assertSafeWorkspacePath } from './paths.js';
 import {
   createSandboxProvider,
   fileCallLimitsFor,
+  predictableWorkDirCheck,
   resolveSandboxConfig,
   type FileCallLimits,
+  type SandboxConfig,
   type SandboxProvider,
 } from './sandbox.js';
 import {
@@ -553,7 +555,8 @@ function loadHarnessAgent(): Promise<HarnessAgentModule> {
 async function runWithHarness(
   input: RuntimeRunInput & AttemptInput,
 ): Promise<RunResult<unknown>> {
-  if (!canUseStableWorkDir(input)) {
+  const isTaken = stableWorkDirCheck(input);
+  if (!isTaken) {
     return runAttemptInWorkDir(input);
   }
   // Released here, after the attempt has disposed its session and sandbox, so
@@ -562,8 +565,11 @@ async function runWithHarness(
   // stays leased until the tool returns.
   const { thread, conversationId } = input.runOptions;
   const lease = thread
-    ? leaseThreadWorkDir(getThreadInternals(thread)?.continuation?.workDir)
-    : leaseWorkDir(conversationId);
+    ? leaseThreadWorkDir(
+        getThreadInternals(thread)?.continuation?.workDir,
+        isTaken,
+      )
+    : leaseWorkDir(conversationId, isTaken);
   let adapterSession: object | undefined;
   try {
     return await runAttemptInWorkDir({
@@ -585,23 +591,21 @@ async function runWithHarness(
 }
 
 /**
- * Whether a run can use a predictable working directory. Only the built-in
- * virtual sandbox guarantees a new, empty filesystem for each run. A `host`
- * root is shared, a `vercel` sandbox can start from a snapshot that already
- * contains the directory, and a `custom` provider can do either. Explicit
- * session ids keep the directory named after their session.
+ * The check for names a run cannot use as its predictable working directory,
+ * or nothing if it needs a directory of its own. Explicit session ids and
+ * sandbox handles keep the directory named after their session.
  */
-function canUseStableWorkDir({ config, runOptions }: RuntimeRunInput): boolean {
-  if (runOptions.sessionId !== undefined) {
-    return false;
+function stableWorkDirCheck({
+  config,
+  runOptions,
+}: RuntimeRunInput): ((name: string) => boolean) | undefined {
+  if (
+    runOptions.sessionId !== undefined ||
+    getSandboxInternals(runOptions.sandbox)
+  ) {
+    return undefined;
   }
-  const sandbox: unknown = runOptions.sandbox ?? config.sandbox;
-  return (
-    sandbox === 'virtual' ||
-    (typeof sandbox === 'object' &&
-      sandbox !== null &&
-      (sandbox as { type?: unknown }).type === 'virtual')
-  );
+  return predictableWorkDirCheck(runSandboxConfig({ config, runOptions }));
 }
 
 async function runAttemptInWorkDir({
@@ -738,7 +742,7 @@ async function runAttemptInWorkDir({
     outlivesRun,
     fileCallLimits,
     stopGrepEarly,
-  } = resolveRunSandbox({ config, runOptions });
+  } = resolveRunSandbox({ config, runOptions, workDirName });
 
   // A thread carries its own compressed journal, so it can resume the exact
   // conversation in any sandbox. Without one, or with one whose bytes no
@@ -1739,9 +1743,11 @@ function gunzipFromBase64(data: string): Uint8Array {
 export function resolveRunSandbox({
   config,
   runOptions,
+  workDirName,
 }: {
   config: ResolvedAgentConfig;
   runOptions: RuntimeRunOptions;
+  workDirName?: string | undefined;
 }): {
   provider: SandboxProvider;
   sessionId: string | undefined;
@@ -1763,12 +1769,9 @@ export function resolveRunSandbox({
     };
   }
 
-  const sandboxConfig =
-    runOptions.sandbox !== undefined
-      ? resolveSandboxConfig(runOptions.sandbox)
-      : config.sandbox;
+  const sandboxConfig = runSandboxConfig({ config, runOptions });
   return {
-    provider: createSandboxProvider(sandboxConfig),
+    provider: createSandboxProvider(sandboxConfig, workDirName),
     sessionId: runOptions.sessionId,
     ownsSandbox: true,
     outlivesRun:
@@ -1776,6 +1779,15 @@ export function resolveRunSandbox({
     fileCallLimits: fileCallLimitsFor(sandboxConfig),
     stopGrepEarly: sandboxConfig.type === 'virtual',
   };
+}
+
+function runSandboxConfig({
+  config,
+  runOptions,
+}: Pick<RuntimeRunInput, 'config' | 'runOptions'>): SandboxConfig {
+  return runOptions.sandbox !== undefined
+    ? resolveSandboxConfig(runOptions.sandbox)
+    : config.sandbox;
 }
 
 function recordThreadTurn(
