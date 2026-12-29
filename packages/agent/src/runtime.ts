@@ -739,6 +739,8 @@ async function runAttemptInWorkDir({
         session => {
           adapterSession = session;
         },
+        // Neither a leased name nor a pinned id: the directory is new per run.
+        workDirName === undefined && pinnedSessionId === undefined,
       ),
     ),
     permissionMode: 'allow-all',
@@ -2168,6 +2170,7 @@ async function createPiSettings(
   onProviderResponse?: CredentialLease['onResponse'],
   onAnswered?: () => void,
   onSessionStart?: PiHarnessSettings['onSessionStart'],
+  cwdInUserMessages?: boolean,
 ): Promise<PiHarnessSettings> {
   const { credentials, model, systemPrompt, extensions } = config;
   const thinkingLevel = runThinkingLevel ?? config.thinkingLevel;
@@ -2228,6 +2231,7 @@ async function createPiSettings(
         }
       : {}),
     ...(onSessionStart ? { onSessionStart } : {}),
+    ...(cwdInUserMessages ? { cwdInUserMessages } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(transport ? { transport } : {}),
     ...(config.httpIdleTimeoutMs !== undefined

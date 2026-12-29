@@ -1,0 +1,118 @@
+import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
+
+type PiContext = Parameters<ModelRuntime['streamSimple']>[1];
+type PiMessage = PiContext['messages'][number];
+type PiSystemMessage = Extract<PiMessage, { role: 'system' }>;
+type PiUserMessage = Extract<PiMessage, { role: 'user' }>;
+
+/** Replaces the path in Pi's `cwd` section. It must be the same for every run. */
+const CWD_SECTION = `<cwd>
+The last <cwd> block in the user messages states the absolute path of the current working directory. Relative paths resolve against it.
+</cwd>`;
+
+/** Pi's `cwd` section, as `buildSystemPromptSections` renders it. */
+const PI_CWD_SECTION = /^<cwd>\n(\/[^\n]*)\n<\/cwd>$/;
+
+/**
+ * Move the working directory from the system prompt to the user messages.
+ *
+ * A directory that is new on every run changes the system prompt, and with it
+ * everything a provider could have read from its prompt cache. Pi records the
+ * `cwd` section in the journal before the prompt of the turn that changed it,
+ * so the path can go to the end of that prompt instead. The result depends
+ * only on the messages up to there: a later turn sends the same text again.
+ *
+ * Paths inside the directory (skills, project files) become relative. Only
+ * the request changes; the journal and what extensions see stay the same. A
+ * prompt an extension replaced has no sections and is sent as it is.
+ */
+export function moveCwdToUserMessages(messages: PiMessage[]): PiMessage[] {
+  const out: PiMessage[] = [];
+  const sent = new Map<string, string | null>();
+  let cwd: string | undefined;
+  let unstated: string | undefined;
+
+  for (const message of messages) {
+    if (message.role === 'user' && unstated !== undefined) {
+      out.push(withCwd(message, unstated));
+      unstated = undefined;
+      continue;
+    }
+    if (message.role !== 'system' || !message.sections) {
+      out.push(message);
+      continue;
+    }
+    const stated = PI_CWD_SECTION.exec(message.sections['cwd'] ?? '')?.[1];
+    if (stated !== undefined) {
+      cwd = stated;
+      unstated = stated;
+    }
+    const stable = withStableSections(message, cwd, sent);
+    if (stable) out.push(stable);
+  }
+  return out;
+}
+
+/** The message without `cwd`, or nothing if it then repeats what was sent. */
+function withStableSections(
+  message: PiSystemMessage,
+  cwd: string | undefined,
+  sent: Map<string, string | null>,
+): PiSystemMessage | undefined {
+  const sections: Record<string, string | null> = {};
+  for (const [name, section] of Object.entries(message.sections ?? {})) {
+    const stable =
+      section === null || cwd === undefined
+        ? section
+        : name === 'cwd'
+          ? CWD_SECTION
+          : section.replaceAll(`${cwd}/`, '');
+    if (sent.get(name) === stable) continue;
+    sent.set(name, stable);
+    sections[name] = stable;
+  }
+  const { sections: _sections, ...rest } = message;
+  if (Object.keys(sections).length > 0) return { ...rest, sections };
+  return message.content.length > 0 ||
+    message.toolsAdded?.length ||
+    message.toolsRemoved?.length
+    ? rest
+    : undefined;
+}
+
+/** Apply {@link moveCwdToUserMessages} to every request of a session's runtime. */
+export function installCwdInUserMessages(runtime: ModelRuntime): void {
+  for (const method of ['streamSimple', 'stream'] as const) {
+    const inner = runtime[method].bind(runtime) as ModelRuntime['streamSimple'];
+    Object.defineProperty(runtime, method, {
+      value: ((model, context, options) =>
+        inner(
+          model,
+          { ...context, messages: moveCwdToUserMessages(context.messages) },
+          options,
+        )) satisfies ModelRuntime['streamSimple'],
+      configurable: true,
+      writable: true,
+    });
+  }
+}
+
+function withCwd(message: PiUserMessage, cwd: string): PiUserMessage {
+  const statement = `<cwd>\n${cwd}\n</cwd>`;
+  if (typeof message.content === 'string') {
+    return { ...message, content: `${message.content}\n\n${statement}` };
+  }
+  // Extend the last text, so the message keeps its number of blocks.
+  const last = message.content.map(part => part.type).lastIndexOf('text');
+  return {
+    ...message,
+    content:
+      last === -1
+        ? [...message.content, { type: 'text', text: statement }]
+        : message.content.map((part, index) =>
+            index === last && part.type === 'text'
+              ? { ...part, text: `${part.text}\n\n${statement}` }
+              : part,
+          ),
+  };
+}

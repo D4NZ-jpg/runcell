@@ -724,7 +724,12 @@ describe('thread working directory', { timeout: 60_000 }, () => {
     expect(resumed).not.toContain(ownedId);
     expect(destroyed).not.toContain(ownedId);
     expect((await sandbox.exec('echo alive')).stdout).toContain('alive');
-    expect(requests.at(-1)?.history).toEqual(['one', 're: one', 'two']);
+    // The second run's directory is new, so its messages state the directory.
+    expect(
+      requests
+        .at(-1)
+        ?.history.map(text => text.replace(/\n\n<cwd>[^<]*<\/cwd>$/, '')),
+    ).toEqual(['one', 're: one', 'two']);
     await sandbox.destroy();
   });
 

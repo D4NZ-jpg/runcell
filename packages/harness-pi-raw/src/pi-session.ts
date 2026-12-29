@@ -31,6 +31,7 @@ import {
   type PiProviderRequestEvent,
   type PiProviderResponse,
 } from './pi-provider-gate';
+import { installCwdInUserMessages } from './pi-cwd-prompt';
 import {
   emitObservation,
   engineObservation,
@@ -368,6 +369,13 @@ export interface PiSessionSettings {
 
   /** Replaces the sections Pi appends to its system prompt; none by default. */
   readonly appendSystemPromptOverride?: (sections: string[]) => string[];
+
+  /**
+   * State the working directory in the user messages instead of the system
+   * prompt. For sessions whose directory is new every time, which would
+   * otherwise miss the provider's prompt cache on every request.
+   */
+  readonly cwdInUserMessages?: boolean;
 
   readonly extensionFactories?: ReadonlyArray<ExtensionFactory>;
 
@@ -709,6 +717,9 @@ export async function createPiSession(
         () => gateHolder.current,
         () => gateHolder.onRequest,
       );
+    }
+    if (input.settings.cwdInUserMessages) {
+      installCwdInUserMessages(modelRuntime);
     }
     const settingsManager = SettingsManager.inMemory();
     if (input.settings.providerRequestGate) {

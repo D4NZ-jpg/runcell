@@ -142,17 +142,20 @@ function fakeProvider(
   };
 }
 
+/** User texts, without the directory a prompt states when it is new per run. */
 function userTurns(
   messages: readonly { role: string; content: unknown }[],
 ): string[] {
-  return messages.flatMap(({ role, content }) => {
-    if (role !== 'user') return [];
-    return typeof content === 'string'
-      ? [content]
-      : (content as { type: string; text?: string }[])
-          .filter(part => part.type === 'text')
-          .map(part => part.text ?? '');
-  });
+  return messages
+    .flatMap(({ role, content }) => {
+      if (role !== 'user') return [];
+      return typeof content === 'string'
+        ? [content]
+        : (content as { type: string; text?: string }[])
+            .filter(part => part.type === 'text')
+            .map(part => part.text ?? '');
+    })
+    .map(text => text.replace(/\n\n<cwd>[^<]*<\/cwd>$/, ''));
 }
 
 function until(condition: () => boolean): Promise<void> {
