@@ -260,12 +260,15 @@ in a process therefore still waits, and so does every run with a `sessionId`.
 It has these effects:
 
 - If the sandbox does not start, runcell stops the turn and the run rejects
-  with a `TurnError` whose `cause` is the sandbox error. One model request may
-  already have been sent. A run that waited rejects with the sandbox error
-  itself, before any request.
+  with a `TurnError` whose `cause` is the sandbox error. By then the first model
+  request may have been sent, and tools that do not use the sandbox may have
+  run. A run that waited rejects with the sandbox error itself, before any
+  request.
 - An answer that finished before the sandbox failed is still returned. With a
   `thread`, the next run then continues from the messages, without the details
   of the tool calls.
+- A run without a `thread` that ends before any tool needed the sandbox does not
+  finish writing its `files`. Nothing could read them any more.
 - After an abort or `timeoutMs`, the run does not wait for a creation that is
   still running. runcell destroys that sandbox as soon as it exists, so keep the
   process alive until then. Text that the model sent before the sandbox was

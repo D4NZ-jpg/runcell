@@ -26,6 +26,8 @@ export interface VercelApiBehavior {
   callMs: number;
   /** The default working directory of new sandboxes. */
   cwd: string;
+  /** Answer a call only when the returned promise resolves. */
+  hold?: ((call: string) => Promise<unknown> | undefined) | undefined;
   /** Answer the creation with this error. */
   failCreate?: { status: number; message: string } | undefined;
   /** Drop the connection of calls for which this returns true. */
@@ -262,9 +264,19 @@ export function createFakeVercelApi(
       .replace(/cmd\d+/, '*')
       .replace(/ai-sdk-harness-session-[^/]+/, '*')}`;
     calls.push(call);
+    const { signal } = init;
     await sleep(isCreation ? behavior.createMs : behavior.callMs, undefined, {
-      ...(init.signal ? { signal: init.signal } : {}),
+      ...(signal ? { signal } : {}),
     });
+    const held = behavior.hold?.(call);
+    if (held) {
+      const aborted = new Promise<never>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          reject(signal.reason as Error);
+        });
+      });
+      await Promise.race([held, aborted]);
+    }
     if (behavior.dropConnection?.(call)) {
       throw new TypeError('fetch failed', {
         cause: new Error('read ECONNRESET'),

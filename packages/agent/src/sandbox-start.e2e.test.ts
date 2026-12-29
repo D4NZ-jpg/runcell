@@ -30,8 +30,20 @@ const ENDLESS = Symbol('endless');
 
 type TestRunOptions = RunOptionsBase & { prompt: string; schema?: AgentSchema };
 
+/** No answer until the client leaves. */
+const SILENCE = Symbol('silence');
+
 /** One answer of the model. */
-type Answer = string | ToolCall[] | typeof ENDLESS;
+type Answer = string | ToolCall[] | typeof ENDLESS | typeof SILENCE;
+
+/** A promise that the test resolves when something has happened. */
+function createSignal() {
+  let send!: () => void;
+  const sent = new Promise<void>(resolve => {
+    send = resolve;
+  });
+  return { send, sent };
+}
 
 const bash = (command: string): ToolCall[] => [
   { name: 'bash', arguments: { command } },
@@ -47,10 +59,9 @@ afterEach(async () => {
 });
 
 async function startProvider() {
-  const requests: { at: number; body: string }[] = [];
-  const script: { answers: Answer[]; delayMs: number } = {
+  const requests: { body: string }[] = [];
+  const script: { answers: Answer[]; onRequest?: (() => void) | undefined } = {
     answers: [],
-    delayMs: 0,
   };
   const chunk = (delta: object, finishReason: string | null = null) =>
     `data: ${JSON.stringify({
@@ -66,7 +77,7 @@ async function startProvider() {
         : {}),
     })}\n\n`;
   const send = async (res: ServerResponse, answer: Answer, id: number) => {
-    await sleep(script.delayMs);
+    if (answer === SILENCE) return;
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     if (answer === ENDLESS) {
       for (let i = 0; i < 200 && !res.destroyed; i += 1) {
@@ -101,10 +112,8 @@ async function startProvider() {
     const chunks: Buffer[] = [];
     req.on('data', (data: Buffer) => chunks.push(data));
     req.on('end', () => {
-      requests.push({
-        at: performance.now(),
-        body: Buffer.concat(chunks).toString('utf8'),
-      });
+      requests.push({ body: Buffer.concat(chunks).toString('utf8') });
+      script.onRequest?.();
       void send(res, script.answers.shift() ?? 'done', requests.length);
     });
   });
@@ -170,7 +179,7 @@ function createTestAgent(options: Partial<AgentOptions> = {}) {
   });
 }
 
-/** Learn the working directory with a first run, then slow the service down. */
+/** Learn the working directory with a first run, then change the service. */
 async function warmUp(behavior: Partial<VercelApiBehavior> = {}) {
   await createTestAgent().run({ prompt: 'first' });
   Object.assign(api.behavior, behavior);
@@ -178,21 +187,21 @@ async function warmUp(behavior: Partial<VercelApiBehavior> = {}) {
   provider.requests.length = 0;
 }
 
-/** Run and report what the caller and the services saw. */
+/** Let the creation of the next sandboxes wait for the returned signal. */
+function holdCreation() {
+  const signal = createSignal();
+  api.behavior.hold = call => (call === CREATE ? signal.sent : undefined);
+  return signal;
+}
+
 async function observe(
   agent: ReturnType<typeof createTestAgent>,
   options: TestRunOptions,
 ) {
-  const start = performance.now();
-  const outcome = await agent.run(options).then(
+  return agent.run(options).then(
     result => ({ result, error: undefined }),
     (error: unknown) => ({ result: undefined, error }),
   );
-  return {
-    ...outcome,
-    ms: performance.now() - start,
-    firstRequestMs: (provider.requests[0]?.at ?? Infinity) - start,
-  };
 }
 
 /** Request bodies without the ids that are random in every run. */
@@ -208,21 +217,28 @@ const comparableBodies = () =>
 describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
   it('sends the first request without waiting for the sandbox', async () => {
     const agent = createTestAgent();
-    api.behavior.createMs = 1_000;
-    const first = await observe(agent, { prompt: 'one' });
-    provider.requests.length = 0;
-    const second = await observe(agent, { prompt: 'two' });
-
-    expect(first.error).toBeUndefined();
-    expect(second.error).toBeUndefined();
+    const requestsAtCreation: number[] = [];
+    api.behavior.createMs = 100;
+    api.behavior.hold = call => {
+      if (call === CREATE) requestsAtCreation.push(provider.requests.length);
+      return undefined;
+    };
+    await agent.run({ prompt: 'one' });
     // Nothing knows the working directory before the first sandbox reports it.
-    expect(first.firstRequestMs).toBeGreaterThan(950);
-    expect(second.firstRequestMs).toBeLessThan(700);
+    expect(requestsAtCreation).toEqual([0]);
+
+    // This sandbox is created only once the model has the request.
+    const creation = holdCreation();
+    provider.script.onRequest = creation.send;
+    const { result } = await observe(agent, { prompt: 'two' });
+    expect(result?.text).toBe('done');
+    expect(api.createdCount()).toBe(2);
     expect(api.sandboxes.size).toBe(0);
   });
 
   it('runs tools in the real sandbox, after its setup', async () => {
-    await warmUp({ createMs: 400, callMs: 10 });
+    await warmUp({ callMs: 10 });
+    provider.script.onRequest = holdCreation().send;
     provider.script.answers = [
       bash('pwd; cat data/a.txt; echo new > out.txt'),
       [{ name: 'read', arguments: { file_path: 'data/a.txt' } }],
@@ -312,32 +328,29 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     },
   );
 
-  it('resumes a thread with the same request bodies', async () => {
-    const agent = createTestAgent();
+  it('continues a thread in a new sandbox for each turn', async () => {
     await warmUp({ createMs: 100 });
-    const bodies: string[][] = [];
-    // The virtual sandbox gives the reference: it never starts late.
-    for (const sandbox of ['virtual', settings] as const) {
-      const thread = createThread();
-      provider.requests.length = 0;
-      provider.script.answers = [bash('echo one'), 'first', 'second', 'third'];
-      await agent.run({ prompt: 'one', thread, sandbox });
-      await agent.run({ prompt: 'two', thread, sandbox });
-      await agent.run({ prompt: 'three', thread, sandbox });
-      bodies.push(
-        comparableBodies().map(body =>
-          JSON.stringify(
-            (
-              JSON.parse(body) as { messages: { role: string }[] }
-            ).messages.filter(message => message.role !== 'system'),
-          ),
-        ),
-      );
+    const agent = createTestAgent();
+    const thread = createThread();
+    provider.script.answers = [bash('echo one'), 'first', 'second', 'third'];
+    for (const prompt of ['one', 'two', 'three']) {
+      const { error } = await observe(agent, { prompt, thread });
+      expect(error).toBeUndefined();
     }
 
-    expect(bodies[1]).toHaveLength(4);
-    expect(bodies[1]).toEqual(bodies[0]);
-    expect(bodies[1]?.[3]).toContain('echo one');
+    // Every request repeats the messages of the one before it.
+    const histories = provider.requests.map(({ body }) =>
+      (JSON.parse(body) as { messages: { role: string }[] }).messages.filter(
+        message => message.role !== 'system',
+      ),
+    );
+    expect(histories.map(messages => messages.length)).toEqual([1, 3, 5, 7]);
+    for (const [index, messages] of histories.slice(1).entries()) {
+      const previous = histories[index] ?? [];
+      expect(messages.slice(0, previous.length)).toEqual(previous);
+    }
+    expect(JSON.stringify(histories[3])).toContain('echo one');
+    expect(api.createdCount()).toBe(4);
     expect(api.sandboxes.size).toBe(0);
   });
 
@@ -351,6 +364,8 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       };
       pi.on('session_start', record);
       pi.on('before_agent_start', record);
+      pi.on('agent_end', record);
+      pi.on('session_shutdown', record);
     };
     const agent = createTestAgent({ pi: { extensions: [look] } });
     const files = [{ path: 'AGENTS.md', text: 'Be brief.' }];
@@ -360,6 +375,7 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     await agent.run({ prompt: 'two', files });
 
     expect(waited).toContain('before_agent_start: Be brief.');
+    expect(waited).toContain('agent_end: Be brief.');
     expect(seen).toEqual(waited);
   });
 
@@ -367,11 +383,12 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     const quota = { status: 400, message: 'quota exceeded' };
 
     it('ends the turn, and the model never sees the error', async () => {
-      await warmUp({ createMs: 300, failCreate: quota });
+      await warmUp({ failCreate: quota });
       provider.script.answers = [bash('echo ok'), 'never asked for'];
       const onError = vi.fn();
+      const onToolCall = holdCreation().send;
       const { error } = await observe(
-        createTestAgent({ events: { onError } }),
+        createTestAgent({ events: { onError, onToolCall } }),
         { prompt: 'go' },
       );
 
@@ -380,50 +397,80 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       expect((error as TurnError).cause).toBeInstanceOf(Error);
       expect((error as TurnError).usage?.totalTokens).toBe(10);
       expect(onError.mock.calls).toEqual([[error]]);
-      // The price of a failed start: one request that today is not sent.
+      // The price of a failed start: a run that waits sends no request.
       expect(provider.requests).toHaveLength(1);
     });
 
+    it('fails after a tool that did not need the sandbox', async () => {
+      await warmUp({ failCreate: quota });
+      provider.script.answers = [[{ name: 'note', arguments: {} }], SILENCE];
+      const creation = holdCreation();
+      provider.script.onRequest = () => {
+        if (provider.requests.length === 2) creation.send();
+      };
+      const execute = vi.fn(() => 'noted');
+      const onError = vi.fn();
+      const { error } = await observe(
+        createTestAgent({
+          tools: {
+            note: { description: 'note', schema: z.object({}), execute },
+          },
+          events: { onError },
+        }),
+        { prompt: 'go' },
+      );
+
+      expect(error).toBeInstanceOf(TurnError);
+      expect((error as TurnError).message).toMatch(/sandbox did not start/);
+      expect(onError.mock.calls).toEqual([[error]]);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(provider.requests).toHaveLength(2);
+    });
+
     it('stops an answer that has begun', async () => {
-      await warmUp({ createMs: 400, failCreate: quota });
+      await warmUp({ failCreate: quota });
       provider.script.answers = [ENDLESS];
-      const texts: string[] = [];
-      const { error, ms } = await observe(createTestAgent(), {
+      const onFinish = vi.fn();
+      const { error } = await observe(createTestAgent(), {
         prompt: 'go',
-        events: { onText: text => texts.push(text) },
+        events: { onText: holdCreation().send, onFinish },
       });
 
       expect(error).toBeInstanceOf(TurnError);
       expect((error as TurnError).message).toMatch(/sandbox did not start/);
-      expect(texts.length).toBeGreaterThan(0);
-      expect(ms).toBeLessThan(3_000);
+      expect(onFinish).not.toHaveBeenCalled();
     });
 
     it('keeps a finished answer and an accepted submission', async () => {
-      await warmUp({ createMs: 800, failCreate: quota });
+      await warmUp({ failCreate: quota });
       const thread = createThread();
-      const text = await observe(createTestAgent(), { prompt: 'go', thread });
+      const text = await observe(createTestAgent(), {
+        prompt: 'go',
+        thread,
+        events: { onFinish: holdCreation().send },
+      });
       expect(text.result?.text).toBe('done');
 
       provider.script.answers = [
         [{ name: 'submitResult', arguments: { a: 'x' } }],
       ];
-      const schema = z.object({ a: z.string() });
-      const submitted = await createTestAgent().run({ prompt: 'go', schema });
+      const submitted = await createTestAgent().run({
+        prompt: 'go',
+        schema: z.object({ a: z.string() }),
+        events: { onFinish: holdCreation().send },
+      });
       expect(submitted.data).toEqual({ a: 'x' });
 
       // The journal had no sandbox to go through, so the messages are replayed.
-      api.behavior.failCreate = undefined;
+      Object.assign(api.behavior, { failCreate: undefined, hold: undefined });
       provider.requests.length = 0;
       await createTestAgent().run({ prompt: 'and then?', thread });
       expect(provider.requests[0]?.body).toContain('done');
     });
 
     it('fails when a seeded file cannot be written', async () => {
-      await warmUp({
-        createMs: 50,
-        dropConnection: call => call.endsWith('/fs/write'),
-      });
+      await warmUp({ dropConnection: call => call.endsWith('/fs/write') });
+      provider.script.onRequest = holdCreation().send;
       provider.script.answers = [ENDLESS];
       const { error } = await observe(createTestAgent(), {
         prompt: 'go',
@@ -437,7 +484,8 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     });
 
     it('fails when the connection to Vercel drops', async () => {
-      await warmUp({ createMs: 50, dropConnection: call => call === CREATE });
+      await warmUp({ dropConnection: call => call === CREATE });
+      provider.script.onRequest = holdCreation().send;
       provider.script.answers = [bash('echo ok')];
       const { error } = await observe(createTestAgent(), { prompt: 'go' });
 
@@ -453,11 +501,11 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     it.each(['before the first request', 'after the first request'])(
       'does not try the next model login, %s',
       async when => {
-        if (when.startsWith('after')) await warmUp();
-        Object.assign(api.behavior, {
-          createMs: 200,
-          failCreate: unauthorized,
-        });
+        if (when.startsWith('after')) {
+          await warmUp();
+          provider.script.onRequest = holdCreation().send;
+        }
+        api.behavior.failCreate = unauthorized;
         api.calls.length = 0;
         provider.script.answers = [ENDLESS];
         const onCredentialFallback = vi.fn();
@@ -502,46 +550,125 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
   });
 
   describe('when the run is cancelled', () => {
-    const phases: [string, number, Partial<VercelApiBehavior>, Answer][] = [
-      ['before the answer', 50, { createMs: 1_500 }, ENDLESS],
-      ['during the answer', 400, { createMs: 1_500 }, ENDLESS],
-      ['while a tool waits', 600, { createMs: 1_500 }, bash('echo ok')],
-      ['during the setup', 500, { createMs: 200, callMs: 200 }, ENDLESS],
-      ['after the answer', 700, { createMs: 1_500 }, 'done'],
-    ];
-
-    it.each(phases)('ends on time %s', async (when, ms, behavior, answer) => {
-      await warmUp(behavior);
+    /** Cancel at `phase` while the creation, or a seed write, is stuck. */
+    async function cancelAt(
+      phase: 'request' | 'text' | 'tool call' | 'seed write' | 'teardown',
+      answer: Answer,
+    ) {
+      await warmUp();
       provider.script.answers = [answer];
-      const files = Array.from({ length: 10 }, (_, i) => ({
-        path: `f${i}.txt`,
-        text: 'x',
-      }));
-      const { error, result, ...observed } = await observe(createTestAgent(), {
-        prompt: 'go',
-        files,
-        timeoutMs: ms,
-      });
-
-      if (when === 'after the answer') {
-        expect(result?.text).toBe('done');
-      } else {
-        expect(error).toBeInstanceOf(TurnError);
-        expect((error as TurnError).cause).toMatchObject({
-          name: 'TimeoutError',
-        });
-      }
-      expect(observed.ms).toBeGreaterThan(ms - 20);
-      expect(observed.ms).toBeLessThan(ms + 700);
-      // A creation that was still running is cleaned up when it is done.
+      const controller = new AbortController();
+      const reason = new Error('caller cancelled');
+      const cancelIf = (reached: string) => () => {
+        if (phase === reached) controller.abort(reason);
+      };
+      provider.script.onRequest = cancelIf('request');
+      const stuck = createSignal();
+      api.behavior.hold = call => {
+        if (phase !== 'seed write') {
+          return call === CREATE ? stuck.sent : undefined;
+        }
+        if (!call.endsWith('/fs/write')) return undefined;
+        controller.abort(reason);
+        return stuck.sent;
+      };
+      const teardown: ExtensionFactory = pi => {
+        pi.on('session_shutdown', cancelIf('teardown'));
+      };
+      // Settles although nothing is released yet.
+      const outcome = await observe(
+        createTestAgent({ pi: { extensions: [teardown] } }),
+        {
+          prompt: 'go',
+          files: [{ path: 'a.txt', text: 'a' }],
+          signal: controller.signal,
+          events: {
+            onText: cancelIf('text'),
+            onToolCall: cancelIf('tool call'),
+          },
+        },
+      );
+      stuck.send();
       await vi.waitFor(
         () => {
           expect(api.calls.at(-1)).toBe(DELETE);
           expect(api.sandboxes.size).toBe(0);
         },
-        { timeout: 3_000 },
+        { timeout: 5_000 },
       );
       expect(api.createdCount()).toBe(2);
+      return { ...outcome, reason };
+    }
+
+    it.each([
+      ['request', SILENCE],
+      ['text', ENDLESS],
+      ['tool call', bash('echo ok')],
+      ['seed write', SILENCE],
+    ] as const)('ends at once at the first %s', async (phase, answer) => {
+      const { error, reason } = await cancelAt(phase, answer);
+      expect(error).toBeInstanceOf(TurnError);
+      expect((error as TurnError).cause).toBe(reason);
+    });
+
+    it('returns a finished answer without its sandbox', async () => {
+      const { result } = await cancelAt('teardown', 'done');
+      expect(result?.text).toBe('done');
+    });
+
+    it('ends when timeoutMs is over', async () => {
+      await warmUp();
+      const creation = holdCreation();
+      provider.script.answers = [bash('echo ok')];
+      const { error } = await observe(createTestAgent(), {
+        prompt: 'go',
+        timeoutMs: 500,
+      });
+      expect((error as TurnError).cause).toMatchObject({
+        name: 'TimeoutError',
+      });
+      creation.send();
+      await vi.waitFor(
+        () => {
+          expect(api.calls.at(-1)).toBe(DELETE);
+        },
+        { timeout: 5_000 },
+      );
+      expect(api.sandboxes.size).toBe(0);
+    });
+
+    it('leaves a thread as it was before the turn', async () => {
+      await warmUp();
+      const agent = createTestAgent();
+      const thread = createThread();
+      provider.script.answers = [bash('echo one'), 'first'];
+      await agent.run({ prompt: 'one', thread });
+
+      const creation = holdCreation();
+      const controller = new AbortController();
+      provider.script.answers = [SILENCE];
+      provider.script.onRequest = () => {
+        controller.abort(new Error('caller cancelled'));
+      };
+      // Settles although the sandbox does not exist yet.
+      const { error } = await observe(agent, {
+        prompt: 'two',
+        thread,
+        signal: controller.signal,
+      });
+      expect(error).toBeInstanceOf(TurnError);
+      creation.send();
+
+      Object.assign(provider.script, { answers: [], onRequest: undefined });
+      provider.requests.length = 0;
+      await agent.run({ prompt: 'three', thread });
+      const body = provider.requests[0]?.body ?? '';
+      expect(body).toContain('echo one');
+      expect(body).toContain('first');
+      expect(body).toContain('three');
+      await vi.waitFor(() => {
+        expect(api.sandboxes.size).toBe(0);
+      });
     });
 
     it('creates no sandbox for a run that is already cancelled', async () => {
@@ -560,9 +687,9 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
 
   describe('with another working directory than before', () => {
     it('starts the run again with the right one', async () => {
-      await warmUp({ createMs: 200, cwd: '/home/ubuntu' });
-      provider.script.delayMs = 400;
-      provider.script.answers = ['never delivered', bash('pwd'), 'done'];
+      await warmUp({ cwd: '/home/ubuntu' });
+      provider.script.onRequest = holdCreation().send;
+      provider.script.answers = [SILENCE, bash('pwd'), 'done'];
       const onError = vi.fn();
       const agent = createTestAgent({ events: { onError } });
       const { result, error } = await observe(agent, { prompt: 'go' });
@@ -586,9 +713,12 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     });
 
     it('fails a run whose text the caller already has', async () => {
-      await warmUp({ createMs: 400, cwd: '/home/ubuntu' });
+      await warmUp({ cwd: '/home/ubuntu' });
       provider.script.answers = [ENDLESS];
-      const { error } = await observe(createTestAgent(), { prompt: 'go' });
+      const { error } = await observe(createTestAgent(), {
+        prompt: 'go',
+        events: { onText: holdCreation().send },
+      });
 
       expect(error).toBeInstanceOf(TurnError);
       expect((error as TurnError).message).toMatch(
@@ -599,14 +729,15 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
   });
 
   it('still waits when the caller names the session', async () => {
-    await warmUp({ createMs: 600 });
-    const { error, firstRequestMs } = await observe(createTestAgent(), {
-      prompt: 'go',
-      sessionId: 'mine',
-    });
+    await warmUp({ createMs: 100 });
+    const requestsAtCreation: number[] = [];
+    api.behavior.hold = call => {
+      if (call === CREATE) requestsAtCreation.push(provider.requests.length);
+      return undefined;
+    };
+    await createTestAgent().run({ prompt: 'go', sessionId: 'mine' });
 
-    expect(error).toBeUndefined();
-    expect(firstRequestMs).toBeGreaterThan(550);
+    expect(requestsAtCreation).toEqual([0]);
   });
 
   it('starts many sandboxes at once and leaves none', async () => {
