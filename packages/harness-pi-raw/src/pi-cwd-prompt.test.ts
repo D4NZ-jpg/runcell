@@ -126,4 +126,43 @@ describe('moveCwdToUserMessages', () => {
     moveCwdToUserMessages(secondTurn);
     expect(secondTurn).toEqual(before);
   });
+
+  it('sends the prompt as it is when an extension changed the cwd section', () => {
+    // The last directory stated must never be the one of an earlier run.
+    const edited: Messages = [
+      ...firstTurn,
+      system({ cwd: `<cwd>\n${DIR_2}\nBranch: main\n</cwd>` }),
+      user('two'),
+    ];
+    expect(moveCwdToUserMessages(edited)).toEqual(edited);
+  });
+
+  it('keeps every text of an extension that names the directory', () => {
+    const sections = {
+      root: `<root>\nRoot: ${DIR_1}/\n</root>`,
+      guidelines: `<guidelines>\nRun ${DIR_1}/run.sh\n</guidelines>`,
+      link: `<link>\nfile://${DIR_1}/a\n</link>`,
+      project_context: `Read ${DIR_1}/notes.md first.`,
+      skills: `Skills are in ${DIR_1}/skills.`,
+    };
+    const [prompt] = moveCwdToUserMessages([
+      system({ ...sections, cwd: cwdSection(DIR_1) }),
+      user('one'),
+    ]);
+    expect(prompt).toMatchObject({ sections });
+  });
+
+  it('finds skills in a directory whose name Pi escapes', () => {
+    const dir = "/work/a&b's/pi-1";
+    const [prompt] = moveCwdToUserMessages([
+      system({
+        skills: "    <location>/work/a&amp;b&apos;s/pi-1/demo/SKILL.md</location>",
+        cwd: cwdSection(dir),
+      }),
+      user('one'),
+    ]);
+    expect(prompt).toMatchObject({
+      sections: { skills: '    <location>demo/SKILL.md</location>' },
+    });
+  });
 });

@@ -7,7 +7,7 @@ type PiUserMessage = Extract<PiMessage, { role: 'user' }>;
 
 /** Replaces the path in Pi's `cwd` section. It must be the same for every run. */
 const CWD_SECTION = `<cwd>
-The last <cwd> block in the user messages states the absolute path of the current working directory. Relative paths resolve against it.
+The last <cwd> block in the user messages states the absolute path of the current working directory. Relative paths resolve against it, also the paths of project files and skills in this prompt.
 </cwd>`;
 
 /** Pi's `cwd` section, as `buildSystemPromptSections` renders it. */
@@ -22,9 +22,11 @@ const PI_CWD_SECTION = /^<cwd>\n(\/[^\n]*)\n<\/cwd>$/;
  * so the path can go to the end of that prompt instead. The result depends
  * only on the messages up to there: a later turn sends the same text again.
  *
- * Paths inside the directory (skills, project files) become relative. Only
- * the request changes; the journal and the session's messages stay the same. A
- * prompt an extension replaced has no sections and is sent as it is.
+ * The paths Pi gives for skills and project files in the directory become
+ * relative; other text can come from an extension and stays as it is. Only the
+ * request changes; the journal and the session's messages stay the same. A
+ * prompt an extension replaced has no sections and is sent as it is, and so is
+ * a history in which an extension changed the `cwd` section.
  */
 export function moveCwdToUserMessages(messages: PiMessage[]): PiMessage[] {
   const out: PiMessage[] = [];
@@ -42,8 +44,10 @@ export function moveCwdToUserMessages(messages: PiMessage[]): PiMessage[] {
       out.push(message);
       continue;
     }
-    const stated = PI_CWD_SECTION.exec(message.sections['cwd'] ?? '')?.[1];
-    if (stated !== undefined) {
+    const cwdSection = message.sections['cwd'];
+    if (cwdSection != null) {
+      const stated = PI_CWD_SECTION.exec(cwdSection)?.[1];
+      if (stated === undefined) return messages;
       cwd = stated;
       unstated = stated;
     }
@@ -67,7 +71,7 @@ function withStableSections(
         ? section
         : name === 'cwd'
           ? CWD_SECTION
-          : section.replaceAll(`${cwd}/`, '');
+          : withRelativePaths(name, section, cwd);
     if (sent.get(name) === stable) continue;
     sent.set(name, stable);
     sections[name] = stable;
@@ -79,6 +83,34 @@ function withStableSections(
     message.toolsRemoved?.length
     ? rest
     : undefined;
+}
+
+/** Shorten the paths in the two sections where Pi itself writes the directory. */
+function withRelativePaths(name: string, section: string, cwd: string): string {
+  switch (name) {
+    case 'project_context':
+      return section.replaceAll(
+        `<project_instructions path="${cwd}/`,
+        '<project_instructions path="',
+      );
+    case 'skills':
+      return section.replaceAll(
+        `<location>${escapeXml(cwd)}/`,
+        '<location>',
+      );
+    default:
+      return section;
+  }
+}
+
+/** Escapes as Pi does for skill locations. */
+function escapeXml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
 }
 
 /** Apply {@link moveCwdToUserMessages} to every request of a session's runtime. */
