@@ -7,6 +7,7 @@ import type {
   ResourceLoader,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
+import { randomUUID } from 'node:crypto';
 import { mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -610,13 +611,23 @@ export async function createPiSession(
   const hostAgentDir = input.settings.agentDir
     ? path.resolve(input.settings.agentDir)
     : path.join(hostRoot, 'agent');
-  const hostSessionDir = path.join(hostRoot, 'sessions');
+  // Live sessions can share `hostRoot` and continue copies of one journal, so
+  // each one appends to its own.
+  const liveSessionId = randomUUID();
+  const hostSessionDir = path.join(hostRoot, 'sessions', liveSessionId);
   const {
     state: hostRootState,
     ready: hostRootReady,
     release: releaseHostRoot,
   } =
     acquireHostRootLease(hostRoot);
+  const releaseHostDirs = async () => {
+    try {
+      await rm(hostSessionDir, { recursive: true, force: true });
+    } finally {
+      await releaseHostRoot();
+    }
+  };
   // Read per request: a parked session can be handed a new run's gate.
   const gateHolder = {
     current: input.settings.providerRequestGate,
@@ -856,7 +867,7 @@ export async function createPiSession(
     // patches or host tmpdir behind. A caller-supplied `agentDir` outside
     // `hostRoot` is intentionally left in place.
     workspaceVfs.unmount();
-    await releaseHostRoot().catch(() => {});
+    await releaseHostDirs().catch(() => {});
     throw error;
   }
   const {
@@ -883,6 +894,8 @@ export async function createPiSession(
    * a new one, so the loader must reload before the next build.
    */
   let boundExtensionRuntime: object | undefined;
+  /** The journal Pi appends to, and the name of its copy in the sandbox. */
+  let hostSessionFile: string | undefined;
   let sessionFileName: string | undefined;
   let stopped = false;
   /*
@@ -984,11 +997,11 @@ export async function createPiSession(
   }
 
   async function persistSessionFile(): Promise<void> {
-    if (!sessionFileName) return;
+    if (!hostSessionFile || !sessionFileName) return;
     await persistSessionFileToSandbox({
       sandbox,
       sessionWorkDir: input.sessionWorkDir,
-      hostSessionDir,
+      hostSessionFile,
       sessionFileName,
     });
   }
@@ -1012,7 +1025,7 @@ export async function createPiSession(
         // mount point, so a failed dispose must not leave it mounted.
         piSession = undefined;
         workspaceVfs.unmount();
-        await releaseHostRoot();
+        await releaseHostDirs();
       }
     })();
     return localTeardown;
@@ -1145,10 +1158,10 @@ export async function createPiSession(
 
     // SessionManager: open the resumed file on the first build of a resumed
     // session; create fresh otherwise.
-    const sessionManager =
-      isFirstBuild && resumeSessionFilePath
+    const resumedSessionFile = isFirstBuild ? resumeSessionFilePath : undefined;
+    const sessionManager = resumedSessionFile
         ? SessionManager.open(
-            resumeSessionFilePath,
+            resumedSessionFile,
             hostSessionDir,
             sessionWorkDir,
           )
@@ -1185,13 +1198,15 @@ export async function createPiSession(
     }
     piSession = session;
 
-    // Pick up the actual session file path so doStop can persist it. Pi
-    // 0.77 emits `.jsonl` files; older builds used `.json`. Persist the
-    // basename verbatim — including the extension — so the resume path can
-    // round-trip it without guessing the extension.
-    const candidatePath = sessionManager.getSessionFile();
-    if (candidatePath) {
-      sessionFileName = path.basename(candidatePath);
+    // Pick up the actual session file path so doStop can persist it. A resumed
+    // session keeps its name verbatim, including the extension. Pi names a new
+    // file by time and session id, which two sessions of one conversation can
+    // share, so a new session gets a unique name in the sandbox.
+    hostSessionFile = sessionManager.getSessionFile();
+    if (hostSessionFile) {
+      sessionFileName = resumedSessionFile
+        ? path.basename(hostSessionFile)
+        : `${liveSessionId}.jsonl`;
     }
 
     translatorState = createPiTranslatorState({
