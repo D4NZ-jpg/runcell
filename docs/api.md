@@ -99,7 +99,7 @@ run(options: RunOptionsBase): Promise<RunResult<undefined>>;
 | `thread`             | `Thread`                              | Conversation to continue. A successful or aborted run mutates it in place; see [Threads](./threads.md#failed-and-aborted-runs).                                                               |
 | `events`             | `AgentEvents`                         | Per-run lifecycle callbacks, invoked in addition to the agent-level ones.                                                                                                                     |
 | `pi`                 | `{ thinkingLevel?: PiThinkingLevel }` | Per-run thinking-level override. The only accepted key is `thinkingLevel`. It wins for this run only.                                                                                         |
-| `sessionId`          | `string`                              | Resume a previous session by id.                                                                                                                                                              |
+| `sessionId`          | `string`                              | Id for this run's session and sandbox. With a `thread` that has a stored continuation, runcell resumes the sandbox with this id, which must still exist. Use one id for one run at a time.    |
 | `signal`             | `AbortSignal`                         | Cancels the run.                                                                                                                                                                              |
 | `timeoutMs`          | `number`                              | Total run budget in milliseconds. The run aborts at the end of the budget. Time spent waiting for a concurrency slot counts against it. Children stay within their parent's remaining budget. |
 | `concurrency`        | `RunConcurrencyOptions`               | Per-run `{ workload?, metadata? }`. The agent's limiter sets the type of `workload`. Needs a limiter on the agent or the parent run. See [Concurrency limits](./concurrency.md).              |
@@ -327,6 +327,17 @@ uses it to order the edits of concurrent runs with one `sessionId`; with a new
 `maxConcurrentFileCalls` (default `1`) is the most file reads or writes that
 runcell itself starts at once on a session. See
 [Custom sandboxes](./sandboxes.md#custom) for when to raise it.
+
+runcell calls `resumeSession` only when you pass a `sessionId` and a thread that
+has a stored continuation. The sandbox with that id must still exist, and
+runcell deletes it after the run. Use one `sessionId` for one run at a time:
+when two runs share a sandbox, the first one to finish deletes it. Every other
+run calls `createSession`.
+
+If your provider keeps a sandbox and its `resumeSession` returns that sandbox
+for any id, pass a stable `sessionId` on every turn or use a handle from
+`createSandbox()`. Without either, each turn calls `createSession` and does not
+get the kept files.
 
 The `@ai-sdk/sandbox-*` packages deprecate their provider objects in favor of
 session factories. Wrap a factory to build a provider:

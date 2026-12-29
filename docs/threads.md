@@ -97,6 +97,12 @@ await agent.run({ prompt, thread });
 await agent.run({ prompt, thread, sandbox });
 ```
 
+With `sandbox: { type: 'vercel' }`, each turn also runs in a new sandbox, which
+is deleted after the turn. The files that earlier turns wrote are gone, although
+the conversation still mentions them. To keep the files, create the sandbox with
+[`createSandbox()`](./sandboxes.md#sharing-one-sandbox-across-runs) and pass the
+handle to every turn.
+
 A thread's continuation is portable across sandboxes. You can resume a
 conversation in a new sandbox, from a restored snapshot, or on another
 machine.

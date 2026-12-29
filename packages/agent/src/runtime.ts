@@ -833,7 +833,9 @@ async function runAttemptInWorkDir({
   const sessionId = pinnedSessionId ?? randomUUID();
   const sandboxSession = await acquireSandboxSession(sandboxProvider, {
     sessionId,
-    resume: resumeFrom !== undefined,
+    // Only an id from the caller can name a sandbox that already exists. The
+    // thread brings its own journal, so its turns do not need the old sandbox.
+    resume: pinnedSessionId !== undefined && resumeFrom !== undefined,
     ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
   });
   // Later runs and the caller can see the files of a sandbox that outlives this
@@ -1707,8 +1709,8 @@ function hashJournalPrefix(bytes: Uint8Array, length: number): string {
 }
 
 /**
- * Get the sandbox session for a run. A resumed conversation reattaches to its
- * sandbox when the provider supports it, otherwise it starts a fresh one.
+ * Get the sandbox session for a run: reattach to the sandbox `sessionId` names
+ * when `resume` is set and the provider supports it, otherwise create one.
  */
 async function acquireSandboxSession(
   provider: SandboxProvider,
