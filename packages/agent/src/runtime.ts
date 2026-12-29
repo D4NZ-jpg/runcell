@@ -855,8 +855,9 @@ async function runAttemptInWorkDir({
       onSession: async ({ session, sessionWorkDir }) => {
         sandboxContext = { session, workDir: sessionWorkDir };
         const write = async (abortSignal: AbortSignal | undefined) => {
-          // Re-materialize the journal so a fresh sandbox resumes.
-          if (continuation) {
+          // Re-materialize the journal so a fresh sandbox resumes. A run that
+          // starts before its sandbox has read the journal already.
+          if (continuation && !startingSandbox) {
             await writeJournal({
               session,
               workDir: sessionWorkDir,
@@ -1171,7 +1172,13 @@ async function runAttemptInWorkDir({
     if (account) withAccount(failure, account);
     // A credential failure that the chain will retry on the next source is
     // reported through onCredentialFallback instead of onError.
-    const restarts = mayRestart && canRestart(failure, runAttempt.progress);
+    const { progress } = runAttempt;
+    const restarts = mayRestart && canRestart(failure, progress);
+    // runcell stopped the turn itself, so a thread keeps its tool calls as after
+    // an abort. Without any, it stays as it was before the run.
+    if (progress.sandboxFailed && progress.toolExecuted && !restarts) {
+      interrupted = true;
+    }
     if (!restarts && !(await runAttempt.willRetry(failure))) {
       safeEmit(events?.onError, failure);
     }

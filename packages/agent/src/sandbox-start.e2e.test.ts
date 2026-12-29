@@ -53,6 +53,7 @@ const bash = (command: string): ToolCall[] => [
 
 const CREATE = 'POST /v3/sandboxes';
 const DELETE = 'DELETE /v2/sandboxes/*';
+const COMMAND = 'POST /v2/sandboxes/sessions/*/cmd';
 
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -400,6 +401,25 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     expect(api.sandboxes.size).toBe(0);
   });
 
+  it('does not upload the journal of a thread that no sandbox reads', async () => {
+    await warmUp();
+    const agent = createTestAgent();
+    const thread = createThread();
+    provider.script.answers = [bash('echo one'), 'first'];
+    await agent.run({ prompt: 'one', thread });
+    const firstTurn = [...api.calls];
+
+    api.calls.length = 0;
+    provider.requests.length = 0;
+    provider.script.answers = [bash('echo two'), 'second'];
+    await agent.run({ prompt: 'two', thread });
+
+    expect(provider.requests[1]?.body).toContain('echo one');
+    expect(provider.requests[1]?.body).toContain('two\\n');
+    expect(api.calls).toEqual(firstTurn);
+    expect(api.calls.filter(call => call.endsWith('/fs/write'))).toEqual([]);
+  });
+
   it('shows extension hooks the same workspace', async () => {
     const seen: string[] = [];
     const look: ExtensionFactory = pi => {
@@ -471,6 +491,64 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       expect(onError.mock.calls).toEqual([[error]]);
       expect(execute).toHaveBeenCalledTimes(1);
       expect(provider.requests).toHaveLength(2);
+    });
+
+    it('keeps the finished tool calls of a thread', async () => {
+      await warmUp({ failCreate: quota });
+      // The command still waits for the sandbox when its start fails.
+      provider.script.answers = [
+        [{ name: 'send', arguments: {} }],
+        bash('echo waiting'),
+      ];
+      const creation = holdCreation();
+      const send = {
+        description: 'send',
+        schema: z.object({}),
+        execute: () => 'mail-4711 sent',
+      };
+      const thread = createThread();
+      const { error } = await observe(
+        createTestAgent({
+          tools: { send },
+          events: {
+            onToolCall: ({ name }) => {
+              if (name === 'bash') creation.send();
+            },
+          },
+        }),
+        { prompt: 'one', thread },
+      );
+      expect((error as TurnError).message).toMatch(/sandbox did not start/);
+
+      Object.assign(api.behavior, { failCreate: undefined, hold: undefined });
+      provider.requests.length = 0;
+      const saved = threadFromJSON(
+        JSON.parse(JSON.stringify(thread)) as ThreadState,
+      );
+      for (const prompt of ['two', 'three']) {
+        const { error: later } = await observe(createTestAgent(), {
+          prompt,
+          thread: saved,
+        });
+        expect(later).toBeUndefined();
+        expect(provider.requests.at(-1)?.body).toContain('mail-4711 sent');
+        expect(provider.requests.at(-1)?.body).toContain('echo waiting');
+      }
+    });
+
+    it('leaves a thread as it was when no tool was called', async () => {
+      await warmUp({ failCreate: quota });
+      provider.script.answers = [SILENCE];
+      provider.script.onRequest = holdCreation().send;
+      const thread = createThread();
+      const before = JSON.stringify(thread);
+      const { error } = await observe(createTestAgent(), {
+        prompt: 'one',
+        thread,
+      });
+
+      expect((error as TurnError).message).toMatch(/sandbox did not start/);
+      expect(JSON.stringify(thread)).toBe(before);
     });
 
     /** Start agents from tools, and fail the creation once all of them run. */
@@ -813,6 +891,53 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       expect((error as TurnError).cause).toBe(reason);
     });
 
+    /** Cancel a run whose sandbox exists and still makes its work directory. */
+    async function cancelDuringMkdir() {
+      await warmUp();
+      const mkdir = createSignal();
+      const controller = new AbortController();
+      api.behavior.hold = call => {
+        if (call !== COMMAND) return undefined;
+        controller.abort(new Error('caller cancelled'));
+        return mkdir.sent;
+      };
+      provider.script.answers = [SILENCE];
+      // Settles although the command does not end.
+      const { error } = await observe(createTestAgent(), {
+        prompt: 'go',
+        signal: controller.signal,
+      });
+      expect(error).toBeInstanceOf(TurnError);
+      expect(api.calls.filter(call => call === COMMAND)).toHaveLength(1);
+      return mkdir;
+    }
+
+    // Vercel starts a stopped sandbox again for a command that it interrupts.
+    it('lets the work directory finish before it stops the sandbox', async () => {
+      const mkdir = await cancelDuringMkdir();
+      await sleep(300);
+      expect(api.calls.at(-1)).toBe(COMMAND);
+      expect(api.sandboxes.size).toBe(1);
+
+      mkdir.send();
+      await vi.waitFor(() => {
+        expect(api.sandboxes.size).toBe(0);
+      });
+      expect(api.calls.filter(call => call === CREATE)).toHaveLength(1);
+      expect(api.calls.some(call => call.includes('resume'))).toBe(false);
+    });
+
+    it('deletes a sandbox whose setup never ends', async () => {
+      const mkdir = await cancelDuringMkdir();
+      await vi.waitFor(
+        () => {
+          expect(api.sandboxes.size).toBe(0);
+        },
+        { timeout: 10_000, interval: 100 },
+      );
+      mkdir.send();
+    });
+
     it('returns a finished answer without its sandbox', async () => {
       const { result } = await cancelAt('teardown', 'done');
       expect(result?.text).toBe('done');
@@ -1000,7 +1125,12 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       provider.script.answers = [calls, bash('pwd'), 'done'];
       const creation = holdCreation();
       const onError = vi.fn();
-      const { result, error } = await observe(createTestAgent(), {
+      const hook = vi.fn(() => undefined);
+      const watch: ExtensionFactory = pi => {
+        pi.on('tool_call', hook);
+      };
+      const agent = createTestAgent({ pi: { extensions: [watch] } });
+      const { result, error } = await observe(agent, {
         prompt: 'go',
         events: {
           onError,
@@ -1012,6 +1142,8 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       expect(error).toBeUndefined();
       expect(result?.text).toBe('done');
       expect(onError).not.toHaveBeenCalled();
+      // Hooks see the calls of both starts.
+      expect(hook).toHaveBeenCalledTimes(3);
       expect(provider.requests).toHaveLength(3);
       expect(provider.requests[2]?.body).toMatch(/\/home\/ubuntu\/pi[\w-]+\\n/);
       expect(api.sandboxes.size).toBe(0);

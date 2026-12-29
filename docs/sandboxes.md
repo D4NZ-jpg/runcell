@@ -264,21 +264,26 @@ run with a `sessionId`. It has these effects:
   a `TurnError` whose `cause` is the sandbox error. By then the first model
   request may have been sent, and tools that do not use the sandbox may have
   run. Tools that are still running get an aborted `abortSignal`, and agents
-  that they started are cancelled. A run that waited rejects with the sandbox
-  error itself, before any request.
+  that they started are cancelled. A `thread` keeps the prompt and the tool
+  calls with their results, so a retry on it knows what has run. Without any
+  tool call it stays as it was. A run that waited rejects with the sandbox error
+  itself, before any request.
 - An answer that finished before the sandbox failed is still returned, and a
   `thread` keeps the whole turn.
 - A run that ends before any tool needed the sandbox does not finish writing its
   `files`. Nothing could read them any more.
-- After an abort or `timeoutMs`, the run does not wait for a creation that is
-  still running. runcell destroys that sandbox as soon as it exists, so keep the
-  process alive until then. A `thread` keeps the same as after an abort in a
+- After an abort or `timeoutMs`, the run does not wait for a sandbox that is
+  still being created or set up. runcell destroys it once it exists and its work
+  directory is made, or at most 5 seconds after it exists. Keep the process
+  alive until then. A `thread` keeps the same as after an abort in a
   running sandbox: the prompt and the tool calls with their results. A call that
   still waited for the sandbox is kept as failed. The unfinished text of the
   answer is not sent to the model again.
 - If a sandbox reports another working directory than the one before it, runcell
   starts the run again in a new sandbox. Tool calls that waited for the first
-  sandbox did not run, but `onToolCall` has reported them. If the run already
+  sandbox did not run, but `onToolCall` has reported them and `tool_call` hooks
+  of Pi extensions have seen them. Both can happen again after the restart, so a
+  hook with side effects must expect two calls. If the run already
   produced text or ran another tool, it rejects with a `TurnError` instead.
 
 ### Custom

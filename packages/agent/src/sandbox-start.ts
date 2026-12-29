@@ -34,6 +34,9 @@ const UNRELATED_VERCEL_SETTINGS = new Set([
 
 const MAX_WORKING_DIRECTORIES = 100;
 
+/** How long a sandbox waits for its setup to end before it is destroyed. */
+const SETUP_END_LIMIT_MS = 5_000;
+
 /**
  * Only the service knows the default working directory of a sandbox: it depends
  * on the image, and the SDK has no constant for it. Every created sandbox
@@ -86,8 +89,8 @@ export interface StartingSandbox {
    */
   settled(abortSignal: AbortSignal | undefined): Promise<void>;
   /**
-   * Destroy the sandbox. After an abort this does not wait for a creation that
-   * is still running: the sandbox is then destroyed when it is ready.
+   * Destroy the sandbox. After an abort this does not wait for a creation or a
+   * setup that is still running: the sandbox is destroyed once they end.
    */
   dispose(): Promise<void>;
 }
@@ -121,7 +124,7 @@ export function startSandbox({
     : runEnd.signal;
   let failure: { error: unknown } | undefined;
   let isSetUp = false;
-  let prepared: Promise<void> = Promise.resolve();
+  let prepared: Promise<unknown> = Promise.resolve();
 
   const fail = (error: unknown) => {
     if (failure || setupSignal.aborted) return;
@@ -131,6 +134,7 @@ export function startSandbox({
 
   const created = (async () => provider.createSession({ sessionId }))();
   let isCreating = true;
+  let isPreparing = false;
   // Also observes a failed creation that nothing waits for.
   created.then(
     () => (isCreating = false),
@@ -164,11 +168,13 @@ export function startSandbox({
     prepare(session) {
       // The harness has no call for this. A cancelled command waits for the
       // setup like any other and is then rejected without a request.
+      isPreparing = true;
       prepared = Promise.resolve(
         session.run({ command: 'true', abortSignal: AbortSignal.abort() }),
       ).then(
-        () => undefined,
+        () => (isPreparing = false),
         (error: unknown) => {
+          isPreparing = false;
           if (!isSetUp) fail(error);
         },
       );
@@ -183,17 +189,23 @@ export function startSandbox({
         throw error;
       }
     },
-    settled: abortSignal =>
-      abortSignal ? unlessAborted(prepared, abortSignal) : prepared,
+    async settled(abortSignal) {
+      await (abortSignal ? unlessAborted(prepared, abortSignal) : prepared);
+    },
     async dispose() {
       runEnd.abort(new Error('The run is over.'));
       const stopWaiting = abortSignal ?? new AbortController().signal;
-      const destroyed = created.then(async session => {
-        await unlessAborted(prepared, stopWaiting).catch(() => undefined);
-        await disposeSandboxSession(session);
+      const started = created.then(async () => {
+        // The harness makes the work directory without a signal, and Vercel
+        // starts a stopped sandbox again for a command that it interrupts.
+        const limit = AbortSignal.timeout(SETUP_END_LIMIT_MS);
+        await unlessAborted(prepared, limit).catch(() => undefined);
+      });
+      const destroyed = started.then(async () => {
+        await disposeSandboxSession(await created);
       });
       destroyed.catch(() => undefined);
-      if (isCreating) await unlessAborted(created, stopWaiting);
+      if (isCreating || isPreparing) await unlessAborted(started, stopWaiting);
       await destroyed;
     },
   };
