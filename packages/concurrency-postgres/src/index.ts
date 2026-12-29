@@ -67,13 +67,17 @@ export interface PostgresConcurrencyLimiterOptions<
    * a request runs. Defaults to 30000.
    */
   leaseTtlMs?: number;
-  /** How often a waiting request checks for a slot, in milliseconds. Defaults to 100. */
+  /**
+   * How often a worker checks for slots for its waiting requests, in
+   * milliseconds. One check covers all requests that wait on this limiter
+   * object. Defaults to 100.
+   */
   pollIntervalMs?: number;
   /**
    * How long a waiting request stays in the queue without a check, in
-   * milliseconds. After this time, the limiter removes the queue entries of
-   * a crashed worker. Defaults to 15000. Must be more than twice
-   * `pollIntervalMs`.
+   * milliseconds. The limiter removes the queue entries of a crashed worker
+   * after at most 1.1 times this value. Defaults to 15000. Must be more
+   * than twice `pollIntervalMs`.
    */
   queueEntryTtlMs?: number;
   /**
@@ -145,6 +149,9 @@ function tables(prefix: string) {
 
 const DEFAULT_PREFIX = 'runcell_concurrency';
 
+/** How long the cancellation after an unanswered wait waits for a lock. */
+const CANCEL_LOCK_TIMEOUT_MS = 250;
+
 /**
  * The limiter's schema, as statements to apply in order. Use it as a
  * migration when `ensureSchema` is `false`. Every statement is idempotent.
@@ -177,6 +184,22 @@ export function postgresConcurrencySchemaSql(
   ];
 }
 
+/** What a check found for a request that no longer waits. */
+interface QueueCheck {
+  /** `performance.now()` before the grant that `row` can hold. */
+  started: number;
+  /** Undefined when the queue entry is gone. */
+  row: Record<string, unknown> | undefined;
+}
+
+interface Waiter {
+  waitMs: number;
+  /** When to stop without an answer from the database. */
+  giveUpAt: number;
+  resolve(check: QueueCheck): void;
+  reject(error: Error): void;
+}
+
 const ms = (param: string) => `(${param}::float8 * interval '1 millisecond')`;
 const WAIT_MS = `(extract(epoch from (now() - enqueued_at)) * 1000)::float8`;
 
@@ -201,7 +224,8 @@ const WAIT_MS = `(extract(epoch from (now() - enqueued_at)) * 1000)::float8`;
  * The limiter holds no transaction or
  * connection while a request waits or while a provider request runs. It
  * uses no session state, so transaction-mode poolers (PgBouncer) work. A
- * database error rejects the operation. RunCell then fails the run closed.
+ * database error rejects the operation; a waiting request rejects when two
+ * checks in a row fail. RunCell then fails the run closed.
  */
 export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   options: PostgresConcurrencyLimiterOptions<W>,
@@ -345,8 +369,15 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     return true;
   };
 
-  /** Purge, expire, and grant. Requires the limiter's row lock. */
-  const allocate = async (client: PostgresClient): Promise<string[]> => {
+  /**
+   * Purge, expire, and grant. Requires the limiter's row lock. `newId` is the
+   * request that this transaction adds. It is still present, so it can take a
+   * free slot even if its wait limit passed before the allocation.
+   */
+  const allocate = async (
+    client: PostgresClient,
+    newId?: string,
+  ): Promise<string[]> => {
     await client.query(
       `DELETE FROM ${t.entries} WHERE limiter = $1 AND state = 'granted' AND lease_expires_at <= now()`,
       [name],
@@ -356,9 +387,11 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       `DELETE FROM ${t.entries} WHERE limiter = $1 AND state IN ('waiting', 'expired') AND heartbeat_expires_at <= now()`,
       [name],
     );
+    // `clock_timestamp()`: after a long wait for the row lock, `now()` can be
+    // earlier than the deadline of a request that has already left.
     await client.query(
-      `UPDATE ${t.entries} SET state = 'expired' WHERE limiter = $1 AND state = 'waiting' AND wait_deadline <= now()`,
-      [name],
+      `UPDATE ${t.entries} SET state = 'expired' WHERE limiter = $1 AND state = 'waiting' AND wait_deadline <= clock_timestamp() AND id IS DISTINCT FROM $2`,
+      [name, newId ?? null],
     );
 
     const counts = await client.query(
@@ -429,20 +462,227 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     };
   };
 
-  // Remove a queue entry, or return a grant that raced the cancellation.
+  // The waiting requests of this limiter object, by entry id. One poller
+  // checks all of them, so the load does not grow with their number.
+  const waiting = new Map<string, Waiter>();
+  let hasPoller = false;
+  // The checks that may be in flight at the same time: one for each request
+  // that waited since the last time that no check was in flight. A check that
+  // hangs keeps its connection, also after the requests it checked left.
+  let maxChecks = 0;
+  // How long to wait for the database before the poller goes on without an
+  // answer. A slot must not expire before the next check can find it.
+  const hangMs = Math.min(queueEntryTtlMs, leaseTtlMs) / 3;
+  let endPause: (() => void) | undefined;
+
+  const takeWaiter = (id: string): Waiter | undefined => {
+    const waiter = waiting.get(id);
+    waiting.delete(id);
+    if (waiting.size === 0) {
+      endPause?.();
+    }
+    return waiter;
+  };
+
+  /** Allocate, keep the queue entries alive, and settle those that changed. */
+  const checkEntries = async (ids: string[]): Promise<void> => {
+    const started = performance.now();
+    const rows = await transaction(async client => {
+      // One worker allocates at a time; the rest only check their entries.
+      const granted = (await lockForAllocation(client, true))
+        ? await allocate(client)
+        : [];
+      // An allocator can wait for these rows, so never wait for a row here:
+      // `SKIP LOCKED` rules out a deadlock. A heartbeat is written when less
+      // than the TTL is left and adds a tenth, so most checks write nothing
+      // and no entry expires sooner than the TTL after a check.
+      //
+      // Only a grant must survive a database crash. All other checks commit
+      // without a wait for the disk (`synchronous_commit`), so a slow disk
+      // does not extend their locks, which other workers wait for.
+      const checked = await client.query(
+        `WITH heartbeat AS (
+           UPDATE ${t.entries} SET heartbeat_expires_at = now() + ${ms('$2')} * 1.1
+           WHERE id IN (
+             SELECT id FROM ${t.entries}
+             WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb))
+               AND state = 'waiting' AND heartbeat_expires_at < now() + ${ms('$2')}
+             FOR UPDATE SKIP LOCKED
+           )
+         ), commit_mode AS (
+           SELECT set_config('synchronous_commit',
+             CASE WHEN $3::boolean THEN current_setting('synchronous_commit') ELSE 'off' END, true)
+         )
+         SELECT id, state, (extract(epoch from (lease_expires_at - now())) * 1000)::float8 AS ttl_ms, ${WAIT_MS} AS wait_ms
+         FROM commit_mode, ${t.entries} WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb))`,
+        [JSON.stringify(ids), queueEntryTtlMs, granted.length > 0],
+      );
+      const expired = checked.rows
+        .filter(row => row.state === 'expired')
+        .map(row => row.id);
+      if (expired.length > 0) {
+        await client.query(
+          `DELETE FROM ${t.entries} WHERE id IN (
+             SELECT id FROM ${t.entries}
+             WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb))
+             FOR UPDATE SKIP LOCKED
+           )`,
+          [JSON.stringify(expired)],
+        );
+      }
+      return checked.rows;
+    });
+    const byId = new Map(rows.map(row => [String(row.id), row]));
+    for (const id of ids) {
+      const row = byId.get(id);
+      if (row?.state !== 'waiting') {
+        takeWaiter(id)?.resolve({ started, row });
+      }
+    }
+  };
+
+  /** Settle the requests whose wait limit passed without a check. */
+  const expireLocally = (): void => {
+    const now = performance.now();
+    const left: string[] = [];
+    for (const [id, { giveUpAt, waitMs }] of waiting) {
+      if (now >= giveUpAt) {
+        takeWaiter(id)?.resolve({
+          started: now,
+          row: { state: 'expired', wait_ms: waitMs },
+        });
+        left.push(id);
+      }
+    }
+    if (left.length > 0) {
+      // Not awaited: the database may not answer. If a stopped worker holds
+      // the row lock, give the connection back. The deadline of these entries
+      // has passed, so the next allocation expires them. A slot that one of
+      // them already has expires after its lease TTL.
+      void cancelEntries(left, CANCEL_LOCK_TIMEOUT_MS).catch(() => undefined);
+    }
+  };
+
+  /** Ends after `delay` ms, when `work` ends, or when no request waits. */
+  const pause = (delay: number, work?: Promise<void>): Promise<void> =>
+    new Promise(resolve => {
+      const end = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(end, delay);
+      endPause = end;
+      void work?.then(end);
+    });
+
+  /** Check the waiting requests at each interval until none is left. */
+  const runPoller = async (): Promise<void> => {
+    let inFlight = 0;
+    let checks = 0;
+    let lastWorked = 0;
+    let hasFailed = false;
+    const poll = async () => {
+      const ids = [...waiting.keys()];
+      const check = (checks += 1);
+      inFlight += 1;
+      try {
+        await checkEntries(ids);
+        lastWorked = Math.max(lastWorked, check);
+        hasFailed = false;
+      } catch (error) {
+        // A later check worked, so this failure says nothing new.
+        if (check < lastWorked) return;
+        // All requests share the check, so one lost connection must not fail
+        // them: only the second failure in a row does.
+        if (hasFailed || error instanceof ConcurrencyConfigError) {
+          for (const id of ids) {
+            takeWaiter(id)?.reject(error as Error);
+          }
+        }
+        hasFailed = true;
+      } finally {
+        inFlight -= 1;
+      }
+    };
+    while (waiting.size > 0) {
+      await pause(jitter(pollIntervalMs));
+      if (inFlight === 0) {
+        maxChecks = waiting.size;
+      }
+      // Do not wait forever for a check on a connection that hangs.
+      if (waiting.size > 0 && inFlight < maxChecks) {
+        await pause(hangMs, poll());
+      }
+      expireLocally();
+    }
+    hasPoller = false;
+  };
+
+  /** Resolves when a check or a release changed the state of the entry. */
+  const waitForChange = (
+    id: string,
+    signal: AbortSignal,
+    waitMs = Infinity,
+  ): Promise<QueueCheck> =>
+    new Promise((resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason as Error);
+        return;
+      }
+      const onAbort = () => {
+        takeWaiter(id)?.reject(signal.reason as Error);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      maxChecks += 1;
+      waiting.set(id, {
+        waitMs,
+        giveUpAt: performance.now() + waitMs + hangMs,
+        resolve(check) {
+          signal.removeEventListener('abort', onAbort);
+          resolve(check);
+        },
+        reject(error) {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      });
+      if (!hasPoller) {
+        hasPoller = true;
+        void runPoller();
+      }
+    });
+
+  // Remove queue entries, or return grants that raced the cancellation.
   // Works with replaced limits too, but then leaves allocation to the
   // workers that have the current ones.
-  const cancelEntry = (id: string) =>
+  const cancelEntries = (ids: string[], lockTimeoutMs?: number) =>
     transaction(async client => {
+      if (lockTimeoutMs !== undefined) {
+        await client.query(`SET LOCAL lock_timeout = ${lockTimeoutMs}`);
+      }
       const hasCurrentLimits = await lockLimiter(client);
       const { rows } = await client.query(
-        `DELETE FROM ${t.entries} WHERE id = $1 RETURNING state`,
-        [id],
+        `DELETE FROM ${t.entries} WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb)) RETURNING state`,
+        [JSON.stringify(ids)],
       );
-      if (hasCurrentLimits && rows[0]?.state === 'granted') {
+      if (hasCurrentLimits && rows.some(row => row.state === 'granted')) {
         await allocate(client);
       }
     });
+
+  const cancelEntry = (id: string) => cancelEntries([id]);
+
+  /** Cancel, but do not wait long for a database that does not answer. */
+  const leaveQueue = async (id: string): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      cancelEntry(id).catch(() => undefined),
+      new Promise(resolve => {
+        timer = setTimeout(resolve, hangMs);
+      }),
+    ]);
+    clearTimeout(timer);
+  };
 
   const expiredError = () =>
     new Error(
@@ -477,12 +717,13 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     let started = performance.now();
     const first = await transaction(async client => {
       await lockForAllocation(client);
+      // The entry's TTL starts now, after the wait for the row lock.
       await client.query(
         `INSERT INTO ${t.entries}
            (id, limiter, workload, state, wait_deadline, heartbeat_expires_at, request_id, run_id, root_run_id)
          VALUES ($1, $2, $3, 'waiting',
            CASE WHEN $4::float8 IS NULL THEN NULL ELSE now() + ${ms('$4')} END,
-           now() + ${ms('$5')}, $6, $7, $8)`,
+           clock_timestamp() + ${ms('$5')}, $6, $7, $8)`,
         [
           id,
           name,
@@ -496,7 +737,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       );
       // The lease starts at the grant, after the wait for the row lock.
       started = performance.now();
-      if ((await allocate(client)).includes(id)) {
+      if ((await allocate(client, id)).includes(id)) {
         return 'granted' as const;
       }
       const { rows } = await client.query(
@@ -536,59 +777,40 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     }
 
     try {
-      for (;;) {
-        await sleep(jitter(pollIntervalMs), signal);
-        started = performance.now();
-        const status = await transaction(async client => {
-          // One worker allocates at a time; the rest only check their entry.
-          if (await lockForAllocation(client, true)) {
-            await allocate(client);
-          }
-          const { rows } = await client.query(
-            `UPDATE ${t.entries} SET heartbeat_expires_at = now() + ${ms('$2')}
-             WHERE id = $1
-             RETURNING state, (extract(epoch from (lease_expires_at - now())) * 1000)::float8 AS ttl_ms, ${WAIT_MS} AS wait_ms`,
-            [id, queueEntryTtlMs],
-          );
-          const row = rows[0];
-          if (row?.state === 'expired') {
-            await client.query(`DELETE FROM ${t.entries} WHERE id = $1`, [id]);
-          }
-          return row;
-        });
-        const state = status?.state;
-        if (state === 'granted') {
-          const result = lease(
-            id,
-            workload,
-            Number(status?.ttl_ms),
-            performance.now() - started,
-          );
-          if (isAborted(signal)) {
-            throw signal.reason;
-          }
-          if (result === undefined) {
-            throw expiredError();
-          }
-          return result;
+      const { started: checkStarted, row } = await waitForChange(
+        id,
+        signal,
+        waitMs,
+      );
+      if (row?.state === 'granted') {
+        const result = lease(
+          id,
+          workload,
+          Number(row.ttl_ms),
+          performance.now() - checkStarted,
+        );
+        if (isAborted(signal)) {
+          throw signal.reason;
         }
-        if (state === 'expired') {
-          throw new ConcurrencyTimeoutError(
-            `No "${name}" concurrency slot was free after ${Math.round(
-              Number(status?.wait_ms),
-            )} ms.`,
-            { limiter: name, workload },
-          );
+        if (result === undefined) {
+          throw expiredError();
         }
-        if (state !== 'waiting') {
-          throw new Error(
-            `Queue entry on concurrency limiter "${name}" disappeared (expired without a heartbeat).`,
-          );
-        }
+        return result;
       }
+      if (row?.state === 'expired') {
+        throw new ConcurrencyTimeoutError(
+          `No "${name}" concurrency slot was free after ${Math.round(
+            Number(row.wait_ms),
+          )} ms.`,
+          { limiter: name, workload },
+        );
+      }
+      throw new Error(
+        `Queue entry on concurrency limiter "${name}" disappeared (expired without a heartbeat).`,
+      );
     } catch (error) {
       if (isAborted(signal)) {
-        await cancelEntry(id).catch(() => undefined);
+        await leaveQueue(id);
         throw signal.reason;
       }
       if (
@@ -597,7 +819,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       ) {
         // Best effort: do not leave a queue entry behind on a database
         // error or when another worker replaced the limits.
-        await cancelEntry(id).catch(() => undefined);
+        await leaveQueue(id);
       }
       throw error;
     }
@@ -642,16 +864,23 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     },
 
     async release(current) {
-      await transaction(async client => {
+      let started = 0;
+      const granted = await transaction(async client => {
         const hasCurrentLimits = await lockLimiter(client);
         await client.query(
           `DELETE FROM ${t.entries} WHERE id = $1 AND limiter = $2 AND state = 'granted'`,
           [current.id, name],
         );
-        if (hasCurrentLimits) {
-          await allocate(client);
-        }
+        started = performance.now();
+        return hasCurrentLimits ? allocate(client) : [];
       });
+      // Requests of this limiter object need not wait for the next check.
+      for (const id of granted) {
+        takeWaiter(id)?.resolve({
+          started,
+          row: { state: 'granted', ttl_ms: leaseTtlMs },
+        });
+      }
     },
 
     async stats() {
@@ -721,22 +950,4 @@ function jitter(base: number): number {
 
 function asError(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value));
-}
-
-function sleep(delay: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason as Error);
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason as Error);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, delay);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
 }

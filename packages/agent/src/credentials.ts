@@ -34,6 +34,17 @@ export interface CredentialStore {
       current: AuthBlob | undefined,
     ) => Promise<{ result: T; next?: AuthBlob }>,
   ): Promise<T>;
+
+  /**
+   * Optional: return the current blob without keeping other readers out, so
+   * that parallel runs do not queue for one login. It must still wait for a
+   * `withLock` call in progress for the key, in any process: a provider may
+   * refuse the old token as soon as a refresh starts. Return `undefined` when
+   * nothing is stored; runcell then reads again with `withLock`. Without this
+   * method, and in a run with a concurrency limiter, runcell reads with
+   * `withLock` only.
+   */
+  readShared?(key: string): Promise<AuthBlob | undefined>;
 }
 
 /**

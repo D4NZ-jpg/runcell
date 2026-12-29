@@ -201,6 +201,12 @@ const agent = createAgent({
 | `onCredentialFallback` | a credentials chain moves to its next source, or a pool moves the run to another login, with `from`, `to`, and `cause`                                     |
 | `onCredentialSelected` | a credential pool lends a login to the run, with `runId`, `parentRunId`, `provider`, `attempt`, `account`, and for a move the `previous` account and cause |
 
+`onFileChange` fires before the `onToolResult` of the `write` or `edit` that
+changed the file, and before `onFinish`. On a `vercel` sandbox, or a `custom` one
+with `maxConcurrentFileCalls` above 1, runcell reads changed files back while the
+model goes on. There, `onFileChange` and the tool results after it can arrive
+later than the text and tool calls that follow them.
+
 ### Output limits of the builtin tools
 
 The builtin `read` and `bash` tools return at most 2000 lines or 50 KB per call,

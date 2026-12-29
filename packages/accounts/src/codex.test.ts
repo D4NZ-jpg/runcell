@@ -168,6 +168,17 @@ describe('codexAccounts', () => {
     expect(requests[0]?.headers.get('chatgpt-account-id')).toBe('acc');
   });
 
+  it('reports the status of a 429, so that check() slows down', async () => {
+    const busy = () => new Response('{}', { status: 429 });
+    stubFetch({ [TOKEN]: busy, [USAGE]: busy });
+    await expect(codex.refresh(login('acc'), signal)).rejects.toMatchObject({
+      status: 429,
+    });
+    await expect(codex.readQuota(login('acc'), signal)).rejects.toMatchObject({
+      status: 429,
+    });
+  });
+
   it('separates a refused refresh from a failed one', async () => {
     let status = 401;
     stubFetch({

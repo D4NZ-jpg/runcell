@@ -111,7 +111,10 @@ export function codexAccounts(): AccountProvider {
         throw new LoginRejectedError('Codex refused the access token.');
       }
       if (!response.ok) {
-        throw new Error(`Codex usage request failed (${response.status}).`);
+        throw Object.assign(
+          new Error(`Codex usage request failed (${response.status}).`),
+          { status: response.status },
+        );
       }
       const body = await readObject(response);
       const limit = object(body.rate_limit);
@@ -238,7 +241,7 @@ async function requestToken(
     const message = `Codex token request failed (${response.status}, ${errorCode(body) ?? 'no code'}).`;
     throw response.status === 400 || response.status === 401
       ? new LoginRejectedError(message)
-      : new Error(message);
+      : Object.assign(new Error(message), { status: response.status });
   }
   const access = text(body.access_token);
   const refresh = text(body.refresh_token);
