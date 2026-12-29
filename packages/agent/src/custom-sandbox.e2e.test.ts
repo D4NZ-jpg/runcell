@@ -6,7 +6,7 @@
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createAgent } from './create-agent.js';
 import { TurnError } from './errors.js';
@@ -969,6 +969,68 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
       expect(result.files.map(file => file.path)).toEqual(['kept.txt']);
       expect(finished).toHaveLength(1);
     });
+
+    it.each([1, 16])(
+      'reports and reads nothing after the grace period of a submission with maxConcurrentFileCalls %i',
+      async maxConcurrentFileCalls => {
+        let accepted = false;
+        let started = 0;
+        let answer!: () => void;
+        const answered = new Promise<void>(resolve => {
+          answer = resolve;
+        });
+        const abort = new AbortController();
+        const reported: string[] = [];
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+          const run = createReadBackAgent(
+            [
+              // More files than the limit, so that some reads are queued.
+              writes.slice(0, 20),
+              { name: 'submitResult', arguments: { answer: 42 } },
+            ],
+            // Ignores the signal and answers after the run.
+            async () => {
+              started += 1;
+              await answered;
+              return new Uint8Array([1]);
+            },
+            { maxConcurrentFileCalls },
+          ).run({
+            prompt: 'go',
+            signal: abort.signal,
+            schema: z.object({ answer: z.number() }).refine(() => {
+              accepted = true;
+              return true;
+            }),
+            events: {
+              onFileChange: file => reported.push(file.path),
+              onToolResult: result => reported.push(result.name),
+              onFinish: () => reported.push('finish'),
+            },
+          });
+          await vi.waitFor(() => {
+            expect({ accepted, started }).toEqual({
+              accepted: true,
+              started: maxConcurrentFileCalls,
+            });
+          }, 20_000);
+          abort.abort(new Error('caller left'));
+          await vi.advanceTimersByTimeAsync(10_000);
+          const { data, files } = await run;
+          expect(data).toEqual({ answer: 42 });
+          expect(files).toEqual([]);
+
+          answer();
+          await vi.advanceTimersByTimeAsync(100);
+          await new Promise(resolve => setImmediate(resolve));
+          expect(reported).toEqual(['finish']);
+          expect(started).toBe(maxConcurrentFileCalls);
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
 
     it('reports what the sandbox stored after several writes to one file', async () => {
       const seen: string[] = [];

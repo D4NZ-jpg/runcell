@@ -649,6 +649,7 @@ async function runAttemptInWorkDir({
   const threadInternals = getThreadInternals(runOptions.thread);
   const outcome = { succeeded: false };
   let interrupted = false;
+  let graceEnded = false;
   // The failure this run raised itself keeps its identity; every other
   // thrown value is wrapped.
   let ownFailure: TurnError | IncompleteResultError | undefined;
@@ -734,6 +735,7 @@ async function runAttemptInWorkDir({
     provider: sandboxProvider,
     sessionId: pinnedSessionId,
     ownsSandbox,
+    outlivesRun,
     fileCallLimits,
   } = resolveRunSandbox({ config, runOptions });
 
@@ -741,7 +743,11 @@ async function runAttemptInWorkDir({
   // conversation in any sandbox. Without one, or with one whose bytes no
   // longer decode, fall back to neutral replay.
   const storedContinuation = readPiContinuation(threadInternals?.continuation);
-  const continuation = decodePiContinuation(storedContinuation);
+  const decoded = decodePiContinuation(storedContinuation);
+  const continuation = decoded && {
+    ...decoded,
+    resume: withOwnJournalFile(decoded.resume),
+  };
   const resumeFrom = continuation?.resume;
   const threadContext =
     threadInternals && continuation === undefined
@@ -828,6 +834,19 @@ async function runAttemptInWorkDir({
     resume: resumeFrom !== undefined,
     ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
   });
+  // Later runs and the caller can see the files of a sandbox that outlives this
+  // run, so the thread's journal is there only while it is handed over.
+  const removeJournal = async (
+    resume: Promise<HarnessAgentResumeSessionState>,
+  ) => {
+    if (!outlivesRun || !sandboxContext) return;
+    const { session: sandbox, workDir } = sandboxContext;
+    const removal = resume.then(async state => {
+      const file = journalPath(workDir, state);
+      if (file) await sandbox.run({ command: `rm -f -- ${shellQuote(file)}` });
+    });
+    await bestEffort(() => withTimeout(removal, REMOVE_JOURNAL_TIMEOUT_MS));
+  };
   // The harness never stops or destroys a sandbox it was handed, so runcell
   // disposes the sandboxes it owns.
   const disposeOwnedSandbox = async () => {
@@ -845,6 +864,7 @@ async function runAttemptInWorkDir({
     }
   };
   let session: Awaited<ReturnType<typeof harnessAgent.createSession>>;
+  let resumedJournalRemoval: Promise<void> | undefined;
   try {
     session = await harnessAgent.createSession({
       sessionId,
@@ -852,8 +872,13 @@ async function runAttemptInWorkDir({
       ...(resumeFrom ? { resumeFrom } : {}),
       ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
     });
+    // Pi has read the journal by now. The turn does not wait for the removal.
+    if (resumeFrom) {
+      resumedJournalRemoval = removeJournal(Promise.resolve(resumeFrom));
+    }
   } catch (error) {
     await concurrency?.dispose();
+    if (resumeFrom) await removeJournal(Promise.resolve(resumeFrom));
     await disposeOwnedSandbox();
     // An abort fails the run as during the turn. Pi reads the journal of a
     // resumed thread after `onSession`; an abort there throws the reason itself.
@@ -916,6 +941,27 @@ async function runAttemptInWorkDir({
         ? AbortSignal.any([runOptions.signal, turnAbortController.signal])
         : turnAbortController.signal;
       activeTurnAbortController = turnAbortController;
+      // An accepted submission makes the run succeed, so a later abort gives
+      // the other calls of its message, and the read-back of the files they
+      // changed, a grace period before the run returns without them.
+      const readBackAbortController = new AbortController();
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      let endGrace!: () => void;
+      const graceEnd = new Promise<never>((_resolve, reject) => {
+        endGrace = () => {
+          graceEnded = true;
+          readBackAbortController.abort(runOptions.signal?.reason);
+          reject(new Error('The grace period of the submission ended.'));
+        };
+      });
+      const onRunAbort = () => {
+        if (submission.hasValue) {
+          graceTimer = setTimeout(endGrace, SUBMISSION_GRACE_MS);
+        } else {
+          readBackAbortController.abort(runOptions.signal?.reason);
+        }
+      };
+      runOptions.signal?.addEventListener('abort', onRunAbort, { once: true });
 
       let streamError: { cause: unknown } | undefined;
       let streamThrown: unknown;
@@ -929,7 +975,8 @@ async function runAttemptInWorkDir({
         sandboxContext,
         changedFiles,
         maxConcurrentReads: fileCallLimits.reads,
-        abortSignal: runOptions.signal,
+        abortSignal: readBackAbortController.signal,
+        isRunOver: () => graceEnded,
         mayFail: () => submission.hasValue,
         onFileChange: events?.onFileChange,
         onFailure(error) {
@@ -952,7 +999,7 @@ async function runAttemptInWorkDir({
         });
 
         for await (const part of result.stream) {
-          if (readBack.failed) break;
+          if (graceEnded || readBack.failed) break;
           if (isSyntheticCompactionPart(part)) {
             continue;
           }
@@ -980,6 +1027,10 @@ async function runAttemptInWorkDir({
             markToolExecuted() {
               runAttempt.progress.toolExecuted = true;
             },
+          }).catch((error: unknown) => {
+            // Leaving the loop would end the session and drop the edits that
+            // still wait, although the run succeeds.
+            if (!submission.hasValue) throw error;
           });
         }
       };
@@ -987,14 +1038,19 @@ async function runAttemptInWorkDir({
         // The run needs every changed file. A failed read ended the turn, so it
         // replaces whatever the stream threw after it. It also ends the run when
         // the stream does not end, because a tool in Pi ignores the abort.
+        // One race for the whole loop: a race per part would keep every part
+        // in memory until `graceEnd` settles.
         await Promise.race([
           readStream().finally(() => fileChanges.settled()),
           readBackFailure,
+          graceEnd,
         ]);
       } catch (error) {
         streamThrown = error;
         didStreamThrow = true;
       } finally {
+        runOptions.signal?.removeEventListener('abort', onRunAbort);
+        clearTimeout(graceTimer);
         // Do not let a callback from this completed attempt cancel a repair.
         if (activeTurnAbortController === turnAbortController) {
           activeTurnAbortController = undefined;
@@ -1083,6 +1139,8 @@ async function runAttemptInWorkDir({
     throw failure;
   } finally {
     await concurrency?.dispose();
+    // The capture writes a resumed journal under the same name again.
+    await resumedJournalRemoval;
     // An interrupted turn is kept too, so the next run on the thread picks
     // the conversation up where the caller stopped it.
     if ((outcome.succeeded || interrupted) && threadInternals) {
@@ -1092,9 +1150,10 @@ async function runAttemptInWorkDir({
         captureContinuation({
           session,
           sandboxContext,
-          interrupted,
+          interrupted: interrupted || graceEnded,
           // A stored journal that did not decode must not be extended.
           previous: continuation && storedContinuation,
+          removeJournal,
         }),
       );
       if (captured) {
@@ -1239,6 +1298,14 @@ function appendCredentialGuidance(message: string): string {
 }
 
 const INTERRUPTED_CAPTURE_TIMEOUT_MS = 10_000;
+/** How long a run waits for each removal of its journal from the sandbox. */
+const REMOVE_JOURNAL_TIMEOUT_MS = 5_000;
+
+/**
+ * How long an aborted run still waits for the message of its accepted
+ * submission: as long as an interrupted run waits for its sandbox.
+ */
+const SUBMISSION_GRACE_MS = INTERRUPTED_CAPTURE_TIMEOUT_MS;
 
 /**
  * Flush Pi's journal into the sandbox (leaves it running) and return it as
@@ -1253,6 +1320,7 @@ async function captureContinuation({
   sandboxContext,
   interrupted,
   previous,
+  removeJournal,
 }: {
   session: {
     hasUnfinishedTurn(): boolean;
@@ -1262,18 +1330,26 @@ async function captureContinuation({
   interrupted: boolean;
   /** The capture this run resumed from; only its new bytes are compressed. */
   previous: PiContinuation | undefined;
+  removeJournal: (
+    resume: Promise<HarnessAgentResumeSessionState>,
+  ) => Promise<void>;
 }): Promise<PiContinuation | undefined> {
   if (interrupted && session.hasUnfinishedTurn()) {
     return undefined;
   }
-  const capture = (async () => {
-    const resume = await session.detach();
+  const detached = session.detach();
+  const capture = detached.then(async resume => {
     const journal = await readJournal(sandboxContext, resume, previous);
     return journal ? { engine: 'pi' as const, resume, ...journal } : undefined;
-  })();
-  return interrupted
-    ? withTimeout(capture, INTERRUPTED_CAPTURE_TIMEOUT_MS)
-    : capture;
+  });
+  try {
+    return await (interrupted
+      ? withTimeout(capture, INTERRUPTED_CAPTURE_TIMEOUT_MS)
+      : capture);
+  } finally {
+    // Outside the capture timeout, so a slow removal does not lose a capture.
+    await removeJournal(detached);
+  }
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -1479,6 +1555,22 @@ function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
+/**
+ * Copies of a thread store the same journal file name and can run at the same
+ * time in one workspace, so every run reads and writes its own file.
+ */
+function withOwnJournalFile(
+  resume: HarnessAgentResumeSessionState,
+): HarnessAgentResumeSessionState {
+  const data = resume.data as { sessionFileName?: unknown } | undefined;
+  return typeof data?.sessionFileName === 'string'
+    ? {
+        ...resume,
+        data: { ...data, sessionFileName: `${randomUUID()}.jsonl` },
+      }
+    : resume;
+}
+
 function journalPath(
   workDir: string,
   resume: HarnessAgentResumeSessionState,
@@ -1650,6 +1742,8 @@ export function resolveRunSandbox({
   provider: SandboxProvider;
   sessionId: string | undefined;
   ownsSandbox: boolean;
+  /** Whether the workspace files can still exist after the run. */
+  outlivesRun: boolean;
   fileCallLimits: FileCallLimits;
 } {
   const reused = getSandboxInternals(runOptions.sandbox);
@@ -1658,6 +1752,7 @@ export function resolveRunSandbox({
       provider: createReusedSandboxProvider(reused),
       sessionId: reused.sessionToken,
       ownsSandbox: false,
+      outlivesRun: true,
       fileCallLimits: reused.fileCallLimits,
     };
   }
@@ -1670,6 +1765,8 @@ export function resolveRunSandbox({
     provider: createSandboxProvider(sandboxConfig),
     sessionId: runOptions.sessionId,
     ownsSandbox: true,
+    outlivesRun:
+      sandboxConfig.type === 'host' || sandboxConfig.type === 'custom',
     fileCallLimits: fileCallLimitsFor(sandboxConfig),
   };
 }
@@ -2243,6 +2340,7 @@ function createFileChangeReader({
   changedFiles,
   maxConcurrentReads,
   abortSignal,
+  isRunOver,
   mayFail,
   onFileChange,
   onFailure,
@@ -2251,6 +2349,8 @@ function createFileChangeReader({
   changedFiles: Map<string, ChangedFile>;
   maxConcurrentReads: number;
   abortSignal?: AbortSignal;
+  /** Whether the run returned while a file was read. */
+  isRunOver: () => boolean;
   /** Whether the run succeeds without a file that cannot be read. */
   mayFail: () => boolean;
   onFileChange?: (file: ChangedFile) => void;
@@ -2259,7 +2359,8 @@ function createFileChangeReader({
   const read = async (
     change: FileChangePayload,
   ): Promise<Uint8Array | null> => {
-    if (!sandboxContext || change.event === 'delete') {
+    // `isRunOver`: a queued read must not start on a sandbox that the run left.
+    if (!sandboxContext || change.event === 'delete' || isRunOver()) {
       return null;
     }
     return sandboxContext.session.readBinaryFile({
@@ -2292,7 +2393,8 @@ function createFileChangeReader({
   if (maxConcurrentReads === 1) {
     return {
       async add(change) {
-        record(await read(change), change);
+        const bytes = await read(change);
+        if (!isRunOver()) record(bytes, change);
       },
       reportAfterChanges(report) {
         report();
@@ -2315,6 +2417,7 @@ function createFileChangeReader({
         throw error;
       }),
     consume: (bytes, pending) => {
+      if (isRunOver()) return;
       record(bytes, pending.change);
       if (latest === pending) latest = undefined;
       for (const report of pending.reports) report();
@@ -2330,7 +2433,11 @@ function createFileChangeReader({
       if (latest) latest.reports.push(report);
       else report();
     },
-    settled: () => reads.settled(),
+    async settled() {
+      await reads.settled();
+      // The run already reported `onFinish`.
+      if (isRunOver()) throw new Error('The run is over.');
+    },
   };
 }
 
