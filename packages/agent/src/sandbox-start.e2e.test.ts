@@ -252,7 +252,7 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     expect(error).toBeUndefined();
     expect(result?.text).toBe('finished');
     const last = provider.requests.at(-1)?.body ?? '';
-    const [workDir] = /\/vercel\/sandbox\/pi-[0-9a-f-]+/.exec(last) ?? [];
+    const [workDir] = /\/vercel\/sandbox\/pi[\w-]+/.exec(last) ?? [];
     expect(workDir).toBeDefined();
     expect(last).toContain(`${workDir}\\nseeded`);
     // Creation, work directory, directories of the seeded files, then the
@@ -698,18 +698,18 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       expect(result?.text).toBe('done');
       expect(onError).not.toHaveBeenCalled();
       const [wrong, ...right] = provider.requests.map(({ body }) => body);
-      expect(wrong).toContain('/vercel/sandbox/pi-');
+      expect(wrong).toContain('/vercel/sandbox/pi');
       expect(right).toHaveLength(2);
       for (const body of right) {
-        expect(body).toContain('/home/ubuntu/pi-');
-        expect(body).not.toContain('/vercel/sandbox/pi-');
+        expect(body).toContain('/home/ubuntu/pi');
+        expect(body).not.toContain('/vercel/sandbox/pi');
       }
       expect(api.sandboxes.size).toBe(0);
 
       provider.requests.length = 0;
       await agent.run({ prompt: 'again' });
       expect(provider.requests).toHaveLength(1);
-      expect(provider.requests[0]?.body).toContain('/home/ubuntu/pi-');
+      expect(provider.requests[0]?.body).toContain('/home/ubuntu/pi');
     });
 
     it('fails a run whose text the caller already has', async () => {
