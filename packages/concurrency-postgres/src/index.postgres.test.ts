@@ -60,6 +60,42 @@ function observed(
   };
 }
 
+/**
+ * A pool that takes one statement per query, as drivers that prepare every
+ * statement do. Each statement is then a point where a test can stop.
+ */
+function oneByOne(pool: PostgresPool): PostgresPool {
+  return observed(pool, sql => {
+    if (sql.includes(';\n')) {
+      throw Object.assign(new Error('cannot insert multiple commands'), {
+        code: '42601',
+      });
+    }
+  });
+}
+
+/** A pool whose answers wait for `afterQuery`. */
+function answering(
+  pool: PostgresPool,
+  afterQuery: (sql: string) => Promise<void> | void,
+): PostgresPool {
+  return {
+    async connect() {
+      const client = await pool.connect();
+      return {
+        async query(sql, params) {
+          const result = await client.query(sql, params);
+          await afterQuery(sql);
+          return result;
+        },
+        release: error => {
+          client.release(error);
+        },
+      };
+    },
+  };
+}
+
 /** Only the check of the waiting requests skips a locked limiter row. */
 const isCheck = (sql: string) => /_limiters" .*SKIP LOCKED/.test(sql);
 
@@ -113,7 +149,7 @@ describe.runIf(Boolean(pgUrl))(
         const options = { name: 'shared', tablePrefix, maxConcurrent: 1 };
         const a = createPostgresConcurrencyLimiter({
           ...options,
-          db: observed(repeatableRead, sql => {
+          db: observed(oneByOne(repeatableRead), sql => {
             if (holdCommit && sql === 'COMMIT') {
               reachedCommit();
               return commitReleased;
@@ -122,7 +158,7 @@ describe.runIf(Boolean(pgUrl))(
         });
         const b = createPostgresConcurrencyLimiter({
           ...options,
-          db: observed(repeatableRead, sql => {
+          db: observed(oneByOne(repeatableRead), sql => {
             if (sql.includes('FOR UPDATE')) requestedLock();
           }),
         });
@@ -146,6 +182,232 @@ describe.runIf(Boolean(pgUrl))(
       } finally {
         await repeatableRead.end();
       }
+    }, 30_000);
+
+    it('sees the grants that were committed while it waited for the row lock', async () => {
+      const { default: pg } = await import('pg');
+      const repeatableRead = new pg.Pool({
+        connectionString: pgUrl,
+        max: 4,
+        options: '-c default_transaction_isolation=repeatable\\ read',
+      });
+      const blocker = await db.connect();
+      try {
+        const tablePrefix = freshPrefix();
+        const worker = createPostgresConcurrencyLimiter({
+          db: repeatableRead,
+          name: 'shared',
+          tablePrefix,
+          maxConcurrent: 1,
+          pollIntervalMs: 20,
+        });
+        await worker.release(await worker.acquire(request()));
+        // Another worker grants the only slot while this one waits.
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT fingerprint FROM "${tablePrefix}_limiters" FOR UPDATE`,
+        );
+        const pending = Promise.allSettled([worker.acquire(request(500))]);
+        await expect
+          .poll(
+            async () =>
+              (
+                await db.query(
+                  `SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                   WHERE NOT l.granted AND a.query LIKE $1`,
+                  [`%"${tablePrefix}_limiters"%`],
+                )
+              ).rows.length,
+            { timeout: 10_000, interval: 20 },
+          )
+          .toBeGreaterThan(0);
+        await blocker.query(
+          `INSERT INTO "${tablePrefix}_entries" (id, limiter, workload, state, heartbeat_expires_at, lease_expires_at, request_id, run_id, root_run_id)
+           VALUES ('other', 'shared', 'default', 'granted', now(), now() + interval '1 minute', 'r', 'r', 'r')`,
+        );
+        await blocker.query('COMMIT');
+        expect(await pending).toMatchObject([
+          { reason: expect.any(ConcurrencyTimeoutError) as unknown },
+        ]);
+      } finally {
+        blocker.release(true);
+        await repeatableRead.end();
+      }
+    }, 30_000);
+
+    /** Counts the messages, and waits `delayMs` for each one. */
+    function counting(pool: PostgresPool, delayMs = 0) {
+      const messages: string[] = [];
+      return {
+        messages,
+        pool: observed(pool, async sql => {
+          messages.push(sql);
+          if (delayMs > 0) {
+            await new Promise(resolve => setTimeout(resolve, delayMs));
+          }
+        }),
+      };
+    }
+
+    const signal = () => new AbortController().signal;
+
+    it('sends one message for each operation', async () => {
+      const { messages, pool } = counting(db);
+      const worker = createPostgresConcurrencyLimiter({
+        db: pool,
+        name: 'shared',
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 2,
+      });
+      await worker.stats(); // Creates the tables.
+      const count = async <T>(operation: Promise<T>) => {
+        messages.length = 0;
+        return [await operation, messages.length] as const;
+      };
+      const [lease, acquired] = await count(worker.acquire(request()));
+      const [, renewed] = await count(
+        worker.renew(lease, { signal: signal() }),
+      );
+      const [, released] = await count(worker.release(lease));
+      expect([acquired, renewed, released]).toEqual([1, 1, 1]);
+    }, 30_000);
+
+    it.each([1, 2])(
+      'loses no slot when more runs than connections use a slow database, pool of %i',
+      async max => {
+        const { default: pg } = await import('pg');
+        const small = new pg.Pool({ connectionString: pgUrl, max });
+        try {
+          const worker = createPostgresConcurrencyLimiter({
+            db: counting(small, 20).pool,
+            name: 'shared',
+            tablePrefix: freshPrefix(),
+            maxConcurrent: 1_000,
+            leaseTtlMs: 1_500,
+          });
+          const run = async () => {
+            for (let step = 0; step < 3; step += 1) {
+              let lease = await worker.acquire(request());
+              // Longer than the TTL, so every slot needs its renewals.
+              const end = performance.now() + 2_000;
+              while (performance.now() < end) {
+                await new Promise(resolve =>
+                  setTimeout(resolve, lease.ttlMs / 2),
+                );
+                const next = await worker.renew(lease, { signal: signal() });
+                if (!next) throw new Error('slot lost');
+                lease = next;
+              }
+              await worker.release(lease);
+            }
+          };
+          await Promise.all(Array.from({ length: 100 }, run));
+          expect(await worker.stats()).toMatchObject({ active: 0, queued: 0 });
+        } finally {
+          await small.end();
+        }
+      },
+      60_000,
+    );
+
+    it('finds the slot of a request whose answer was lost after the commit', async () => {
+      let loseNext = false;
+      const worker = createPostgresConcurrencyLimiter({
+        db: answering(db, sql => {
+          if (loseNext && sql.includes('INSERT INTO')) {
+            loseNext = false;
+            throw new Error('connection lost');
+          }
+        }),
+        name: 'shared',
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 3,
+      });
+      await worker.stats();
+      loseNext = true;
+      const leases = await Promise.all(
+        [1, 2, 3].map(() => worker.acquire(request())),
+      );
+      expect(loseNext).toBe(false);
+      expect(await worker.stats()).toMatchObject({ active: 3, queued: 0 });
+      loseNext = true;
+      await Promise.all(leases.map(lease => worker.release(lease)));
+      expect(await worker.stats()).toMatchObject({ active: 0, queued: 0 });
+    }, 30_000);
+
+    it('fails only the request with a value that PostgreSQL refuses', async () => {
+      const worker = createPostgresConcurrencyLimiter({
+        db,
+        name: `it's a "name" \\ \u{1f680}; --`,
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 10,
+      });
+      const results = await Promise.allSettled([
+        worker.acquire(request()),
+        worker.acquire({ ...request(), runId: 'a\u0000b' }),
+        worker.acquire({ ...request(), runId: `'); DROP TABLE x; --\\` }),
+      ]);
+      expect(results.map(({ status }) => status)).toEqual([
+        'fulfilled',
+        'rejected',
+        'fulfilled',
+      ]);
+      expect(await worker.stats()).toMatchObject({ active: 2, queued: 0 });
+    }, 30_000);
+
+    it('reports a full queue to the newest of several requests', async () => {
+      const worker = createPostgresConcurrencyLimiter({
+        db,
+        name: 'shared',
+        tablePrefix: freshPrefix(),
+        maxConcurrent: 2,
+        maxQueued: 3,
+      });
+      await worker.stats();
+      const order: number[] = [];
+      const results = await Promise.allSettled(
+        Array.from({ length: 8 }, async (_, i) => {
+          const lease = await worker.acquire(request());
+          order.push(i);
+          await worker.release(lease);
+        }),
+      );
+      expect(results.map(({ status }) => status)).toEqual([
+        ...Array<string>(5).fill('fulfilled'),
+        ...Array<string>(3).fill('rejected'),
+      ]);
+      expect(results[7]).toMatchObject({
+        reason: expect.any(ConcurrencyQueueFullError) as unknown,
+      });
+      expect(order).toEqual([0, 1, 2, 3, 4]);
+    }, 30_000);
+
+    it('does not report a slot as lost while another transaction holds its row', async () => {
+      const tablePrefix = freshPrefix();
+      const worker = createPostgresConcurrencyLimiter({
+        db,
+        name: 'shared',
+        tablePrefix,
+        maxConcurrent: 1,
+      });
+      const lease = await worker.acquire(request());
+      const blocker = await db.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT id FROM "${tablePrefix}_entries" FOR UPDATE`,
+        );
+        await expect(worker.renew(lease, { signal: signal() })).rejects.toThrow(
+          /in use by another transaction/,
+        );
+        await blocker.query('COMMIT');
+      } finally {
+        blocker.release(true);
+      }
+      expect(await worker.renew(lease, { signal: signal() })).toMatchObject({
+        id: lease.id,
+      });
+      await worker.release(lease);
     }, 30_000);
 
     it('does not return a slot that expired while waiting for the row lock', async () => {
@@ -262,7 +524,7 @@ describe.runIf(Boolean(pgUrl))(
       const { free, rejections } = await startWaiters(
         40,
         observed(db, sql => {
-          if (sql === 'COMMIT') commits += 1;
+          if (sql.endsWith('COMMIT')) commits += 1;
         }),
         { pollIntervalMs: 100 },
       );
@@ -620,7 +882,7 @@ describe.runIf(Boolean(pgUrl))(
       const other = createPostgresConcurrencyLimiter({ ...shared, db });
       const worker = createPostgresConcurrencyLimiter({
         ...shared,
-        db: slow(),
+        db: oneByOne(slow()),
         pollIntervalMs: 1_000,
       });
       const held = await other.acquire(request());
@@ -693,26 +955,25 @@ describe.runIf(Boolean(pgUrl))(
 
     it('waits for the disk only when a check grants a slot', async () => {
       const commits: { grants: boolean; mode: unknown }[] = [];
+      type Results = { rows: Record<string, unknown>[] }[];
       const recording: PostgresPool = {
         async connect() {
           const client = await db.connect();
-          let isPoll = false;
-          let grants = false;
           return {
             async query(sql, params) {
-              if (sql.startsWith('BEGIN')) isPoll = grants = false;
-              if (isCheck(sql)) isPoll = true;
-              if (sql === 'COMMIT' && isPoll) {
-                const { rows } = await client.query<{
-                  synchronous_commit: string;
-                }>('SHOW synchronous_commit');
-                commits.push({ grants, mode: rows[0]?.synchronous_commit });
-              }
-              const result = await client.query(sql, params as unknown[]);
-              if (sql.includes("SET state = 'granted'")) {
-                grants = result.rows.length > 0;
-              }
-              return result;
+              if (!isCheck(sql)) return client.query(sql, params as unknown[]);
+              // Read the mode just before the commit.
+              const results = (await client.query(
+                sql.replace(/COMMIT$/, 'SHOW synchronous_commit;\nCOMMIT'),
+              )) as unknown as Results;
+              const [mode] = results.splice(-2, 1);
+              // The grants are the result before the one of the check.
+              const grants = results.at(-3)?.rows ?? [];
+              commits.push({
+                grants: grants.some(row => row.id !== null),
+                mode: mode?.rows[0]?.synchronous_commit,
+              });
+              return results as unknown as Results[number];
             },
             release: error => {
               client.release(error);
@@ -800,8 +1061,8 @@ describe.runIf(Boolean(pgUrl))(
       const { tablePrefix, worker, other, free, rejections } =
         await startWaiters(
           1,
-          observed(db, sql => {
-            if (holdNext && sql === 'COMMIT') {
+          answering(db, sql => {
+            if (holdNext && isCheck(sql)) {
               holdNext = false;
               isHeld = true;
               return hold;
