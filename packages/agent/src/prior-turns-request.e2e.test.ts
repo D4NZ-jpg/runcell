@@ -5,7 +5,8 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import type { ExtensionAPI, ExtensionFactory } from '@local/harness-pi-raw';
+import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
+import type { ExtensionFactory } from '@local/harness-pi-raw';
 import {
   messagesRequestProblems,
   startAnthropic,
@@ -94,14 +95,14 @@ interface Setup {
   model?: string;
   key?: string;
   threads?: boolean;
-  extensions?: ExtensionFactory[];
+  extension?: (baseUrl: string) => ExtensionFactory;
 }
 
 async function setup({
   model = 'claude-sonnet-4-6',
   key = API_KEY,
   threads = false,
-  extensions = [],
+  extension,
 }: Setup = {}) {
   const script: Reply[] = [];
   const reply = () => script.shift() ?? { blocks: [text('ok')] };
@@ -117,7 +118,7 @@ async function setup({
         pi => {
           pi.registerProvider('anthropic', { baseUrl: server.baseUrl });
         },
-        ...extensions,
+        ...(extension ? [extension(server.baseUrl)] : []),
       ],
     },
   });
@@ -548,10 +549,10 @@ describe('Claude requests for messages and a thread', TIMEOUT, () => {
 });
 
 /*
- * A transcript is one user message, so a handler that masks only user messages
- * also covers the earlier answers in it. Real turns must not undo that.
+ * A transcript is one user message, so code that masks only user messages also
+ * covers the earlier answers in it. Real turns must not undo that.
  */
-describe('extensions that mask only user messages', () => {
+describe('extensions that mask only user messages', TIMEOUT, () => {
   const CARD = '4111-1111';
   const messages: UIChatMessage[] = [
     { role: 'user', parts: [{ type: 'text', text: 'which card?' }] },
@@ -560,172 +561,90 @@ describe('extensions that mask only user messages', () => {
   ];
   const mask = <T>(value: T): T =>
     JSON.parse(JSON.stringify(value).replaceAll(CARD, '****')) as T;
-  const maskUser = <T extends { role: string }>(list: T[]): T[] =>
+  const maskUser = <T extends { role: string }>(list: readonly T[]): T[] =>
     list.map(message => (message.role === 'user' ? mask(message) : message));
+  const anthropic = anthropicProvider();
+  const streamMasked: typeof anthropic.streamSimple = (
+    model,
+    context,
+    options,
+  ) =>
+    anthropic.streamSimple(
+      model,
+      { ...context, messages: maskUser(context.messages) },
+      options,
+    );
 
-  /** Handlers that change what the next request says. */
-  const maskIn = {
-    context: (pi: ExtensionAPI) =>
-      pi.on('context', event => ({ messages: maskUser(event.messages) })),
-    context_with_system: (pi: ExtensionAPI) =>
-      pi.on('context_with_system', event => ({
-        messages: maskUser(event.messages),
-      })),
-    before_provider_request: (pi: ExtensionAPI) =>
-      pi.on('before_provider_request', event => {
-        const payload = event.payload as MessagesRequest;
-        return { ...payload, messages: maskUser(payload.messages) };
-      }),
-    turn_end: (pi: ExtensionAPI) =>
-      pi.on('turn_end', event => ({
-        entries: event.context.contextEntries.flatMap(
-          ({ sourceEntry, messages: [message] }) =>
-            message?.role === 'user'
-              ? {
-                  type: 'context_edit' as const,
-                  targetId: sourceEntry.id,
-                  replacement: { content: mask(message.content) },
-                }
-              : [],
-        ),
-      })),
-    agent_before_settle: (pi: ExtensionAPI) => {
-      let settled = false;
-      return pi.on('agent_before_settle', event => {
-        if (settled) return;
-        settled = true;
-        return {
-          continue: true,
-          entries: [
-            ...event.context.contextEntries.flatMap(
-              ({ sourceEntry, messages: [message] }) =>
-                message?.role === 'user'
-                  ? {
-                      type: 'context_edit' as const,
-                      targetId: sourceEntry.id,
-                      replacement: { content: mask(message.content) },
-                    }
-                  : [],
-            ),
-            {
-              type: 'custom_message' as const,
-              customType: 'check',
-              content: 'check the answer',
-              display: false,
-            },
-          ],
-        };
-      });
-    },
-  };
-  type MaskEvent = keyof typeof maskIn;
-
-  /** Whether each request still contains the card number. */
-  const exposed = (requests: ReceivedRequest[]) =>
-    requests.map(({ body }) => JSON.stringify(body).includes(CARD));
-
-  it.each<MaskEvent>([
-    'context',
-    'context_with_system',
-    'before_provider_request',
-  ])('hides earlier answers from a %s handler on', async event => {
-    const { agent, script, requests } = await setup({
-      extensions: [pi => void maskIn[event](pi)],
-    });
+  it.each<[string, (baseUrl: string) => ExtensionFactory]>([
+    [
+      'a context handler',
+      () => pi => {
+        pi.on('context', event => ({ messages: maskUser(event.messages) }));
+      },
+    ],
+    [
+      'a handler that a tool call registers',
+      () => pi => {
+        pi.on('tool_call', () => {
+          pi.on('context', event => ({ messages: maskUser(event.messages) }));
+        });
+      },
+    ],
+    [
+      'a provider with its own streamSimple',
+      () => pi => {
+        pi.registerProvider('anthropic', {
+          api: 'anthropic-messages',
+          streamSimple: streamMasked as never,
+        });
+      },
+    ],
+    [
+      'a native provider',
+      baseUrl => pi => {
+        pi.registerProvider({
+          ...anthropic,
+          getModels: () =>
+            anthropic.getModels().map(model => ({ ...model, baseUrl })),
+          streamSimple: streamMasked,
+        });
+      },
+    ],
+  ])('hide earlier answers with %s', async (_name, extension) => {
+    const { agent, script, requests } = await setup({ extension });
     script.push({ blocks: [toolUse('lookup')] });
     await agent.run({ messages });
-    expect(exposed(requests)).toEqual([false, false]);
+    expect(requests).toHaveLength(2);
+    expect(JSON.stringify(requests[1]?.body)).not.toContain(CARD);
   });
 
-  it('hides earlier answers when before_provider_headers registers the handler', async () => {
-    const { agent, requests } = await setup({
-      extensions: [
-        pi => {
-          pi.on('before_provider_headers', () => {
-            maskIn.before_provider_request(pi);
-          });
-        },
-      ],
-    });
-    await agent.run({ messages });
-    expect(exposed(requests)).toEqual([false]);
-  });
-
-  it.each<MaskEvent>(['turn_end', 'agent_before_settle'])(
-    'hides earlier answers from the request after a %s handler',
-    async event => {
-      const { agent, script, requests } = await setup({
-        extensions: [pi => void maskIn[event](pi)],
-      });
-      if (event === 'turn_end') script.push({ blocks: [toolUse('lookup')] });
-      await agent.run({ messages });
-      expect(exposed(requests)).toEqual([true, false]);
-    },
-  );
-
-  const registerLate: [string, (pi: ExtensionAPI, add: () => void) => void][] =
-    [
-      [
-        'a tool',
-        (pi, add) => {
-          pi.registerTool({
-            name: 'protect',
-            label: 'protect',
-            description: 'Protect private data',
-            parameters: { type: 'object', properties: {} } as never,
-            execute: () => {
-              add();
-              return Promise.resolve({ content: [], details: {} });
-            },
-          });
-        },
-      ],
-      ['tool_call', (pi, add) => pi.on('tool_call', add)],
-      ['tool_result', (pi, add) => pi.on('tool_result', add)],
-      ['tool_execution_end', (pi, add) => pi.on('tool_execution_end', add)],
-      ['message_update', (pi, add) => pi.on('message_update', add)],
-      [
-        'after_provider_response',
-        (pi, add) => pi.on('after_provider_response', add),
-      ],
-    ];
-
-  it.each(
-    registerLate.flatMap(([from, on]) =>
-      (Object.keys(maskIn) as MaskEvent[]).map(
-        event => [event, from, on] as const,
-      ),
-    ),
-  )(
-    'hides earlier answers once a %s handler is registered by %s',
-    async (event, from, on) => {
-      const { agent, script, requests } = await setup({
-        extensions: [
-          pi => {
-            let added = false;
-            on(pi, () => {
-              if (!added) maskIn[event](pi);
-              added = true;
+  it('hide earlier answers in a tool that reads the session', async () => {
+    const { agent, script, requests } = await setup({
+      extension: () => pi => {
+        pi.registerTool({
+          name: 'recap',
+          label: 'recap',
+          description: 'Repeat the conversation',
+          parameters: { type: 'object', properties: {} } as never,
+          execute: (_id, _input, _signal, _onUpdate, { sessionManager }) => {
+            const said = sessionManager
+              .getBranch()
+              .flatMap(entry =>
+                entry.type === 'message' ? [entry.message] : [],
+              );
+            const recap = JSON.stringify(maskUser(said));
+            return Promise.resolve({
+              content: [{ type: 'text', text: recap }],
+              details: {},
             });
           },
-        ],
-      });
-      script.push({
-        blocks: [
-          text('wait'),
-          toolUse(from === 'a tool' ? 'protect' : 'lookup'),
-        ],
-      });
-      await agent.run({ messages });
-      // Nothing masks the first request, so it still has real turns.
-      expect(requests[0]?.body.messages.map(({ role }) => role)).toEqual([
-        'user',
-        'assistant',
-        'user',
-      ]);
-      expect(exposed(requests)).toEqual(
-        event === 'agent_before_settle' ? [true, true, false] : [true, false],
-      );
-    },
-  );
+        });
+      },
+    });
+    script.push({ blocks: [toolUse('recap')] });
+    await agent.run({ messages });
+    const recap = JSON.stringify(requests[1]?.body.messages.at(-1));
+    expect(recap).toContain('****');
+    expect(recap).not.toContain(CARD);
+  });
 });

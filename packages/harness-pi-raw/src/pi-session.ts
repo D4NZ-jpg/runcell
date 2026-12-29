@@ -53,7 +53,7 @@ import {
 } from './pi-translate';
 import {
   cachesWholeBlocks,
-  extensionsNeedTranscript,
+  extensionsOnlyConfigureProviders,
   insertPriorTurns,
   priorTurnsFit,
   type PiPriorTurns,
@@ -364,8 +364,8 @@ export interface PiSessionSettings {
    * fresh session. The caller's prompt text must also contain that history: it
    * is sent instead when real turns would not save prompt cache cost on the
    * session's model (see {@link cachesWholeBlocks}), the history is too long
-   * for it (see {@link priorTurnsFit}), or an extension needs the transcript (see
-   * {@link extensionsNeedTranscript}). Resumed sessions ignore this.
+   * for it (see {@link priorTurnsFit}), or an extension could miss text in them
+   * (see {@link extensionsOnlyConfigureProviders}). Resumed sessions ignore this.
    */
   readonly priorTurns?: PiPriorTurns;
 
@@ -1226,8 +1226,8 @@ export async function createPiSession(
     /** Runs right before the prompt, when model and extensions are known. */
     preparePrompt: (session: AgentSession) => {
       text: string;
-      /** Earlier turns, and the prompt that has them as a transcript instead. */
-      prior?: { turns: PiPriorTurns['turns']; transcript: string };
+      /** Turns to send before `text`, which then does not contain them. */
+      turns?: PiPriorTurns['turns'];
     };
     tools: ReadonlyArray<HarnessV1ToolSpec>;
     emit: (part: HarnessV1StreamPart) => void;
@@ -1295,12 +1295,12 @@ export async function createPiSession(
       nativeToCommon: NATIVE_TO_COMMON,
     });
 
-    const { text, prior } = turnOpts.preparePrompt(piSession!);
-
     turnOpts.emit({ type: 'stream-start' });
     for (const part of pendingCompactionParts.splice(0)) {
       turnOpts.emit(part);
     }
+    // After the parts above, whose receiver can still register a handler.
+    const { text, turns } = turnOpts.preparePrompt(piSession!);
     turnOpts.onPromptStart?.();
 
     const turnPromise = (async () => {
@@ -1417,8 +1417,8 @@ export async function createPiSession(
         });
       };
 
-      const stopInsertingPriorTurns = prior
-        ? insertPriorTurns(session, prior.turns, prior.transcript)
+      const stopInsertingPriorTurns = turns
+        ? insertPriorTurns(session, turns)
         : undefined;
 
       try {
@@ -1426,7 +1426,7 @@ export async function createPiSession(
         // does inside a transcript.
         await session.prompt(
           text,
-          prior ? { expandPromptTemplates: false } : undefined,
+          turns ? { expandPromptTemplates: false } : undefined,
         );
 
         // Pi can surface an abort or a provider error as a resolved prompt
@@ -1563,7 +1563,10 @@ export async function createPiSession(
             input.settings.priorTurns &&
             model &&
             cachesWholeBlocks(model) &&
-            !extensionsNeedTranscript(session) &&
+            extensionsOnlyConfigureProviders(
+              resourceLoader.getExtensions().extensions,
+              modelRuntime,
+            ) &&
             priorTurnsFit(
               input.settings.priorTurns,
               model.contextWindow,
@@ -1571,19 +1574,14 @@ export async function createPiSession(
             )
               ? input.settings.priorTurns
               : undefined;
-          const framed = (text: string) =>
-            !instructionsApplied && promptOpts.instructions
-              ? frameInstructions(promptOpts.instructions, text)
-              : text;
-          return priorTurns && priorTurns.turns.length > 0
-            ? {
-                text: framed(priorTurns.prompt),
-                prior: {
-                  turns: priorTurns.turns,
-                  transcript: framed(promptText),
-                },
-              }
-            : { text: framed(priorTurns?.prompt ?? promptText) };
+          const text = priorTurns?.prompt ?? promptText;
+          return {
+            text:
+              !instructionsApplied && promptOpts.instructions
+                ? frameInstructions(promptOpts.instructions, text)
+                : text,
+            ...(priorTurns?.turns.length ? { turns: priorTurns.turns } : {}),
+          };
         },
         tools: promptOpts.tools ?? [],
         emit: promptOpts.emit,

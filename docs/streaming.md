@@ -89,8 +89,7 @@ joined. This applies to Claude models on the Anthropic Messages API, on Amazon
 Bedrock, and on OpenAI-compatible APIs whose model entry sets
 `compat.cacheControlFormat` to `'anthropic'`. The format is chosen right before
 the prompt, for the model that the session has then, also after a
-[credential fallback](./credentials.md#fallback-chain). If an extension switches
-to another model later in the run, that model gets the same format.
+[credential fallback](./credentials.md#fallback-chain).
 
 The provider can reuse the history only if everything before it stays the same,
 including the workspace path in the system prompt. Today, only the built-in
@@ -102,13 +101,9 @@ the path is fixed, as with a
 
 Claude still receives the transcript when:
 
-- an extension handles one of these events, even if the handler only logs:
-  `input`, `before_agent_start`, `agent_start`, `turn_start`, `message_start`,
-  `message_end`, `turn_end`, `agent_end`, `agent_before_settle`, `context`,
-  `context_with_system`, `before_provider_request`, `before_provider_headers`, or
-  `session_before_compact`. In a transcript the earlier messages are part of one
-  user message. A handler that hides text there could miss it in real turns, for
-  example in an earlier answer if the handler masks only `user` messages
+- an extension registers anything except provider settings: a handler for any
+  event, a tool, a command, or a provider with its own code (`streamSimple`,
+  `oauth`, `refreshModels`, or a native provider object)
 - the history starts with an assistant message or contains a `system` message
 - the user message before the newest one has no text answer, because the
   assistant only used tools, the answer was aborted before any text, or the user
@@ -125,18 +120,21 @@ Claude still receives the transcript when:
 - the conversation is estimated to fill more than half of the context window that
   is left after Pi's compaction reserve (16,384 tokens by default)
 
-Extensions keep the savings if they only add tools, commands, or a provider
-configuration, or only handle other events, such as `tool_call`, `tool_result`,
-`tool_execution_start`, `message_update`, `after_provider_response`, or
-`session_shutdown`. If such an extension registers a handler for a listed event
-during the run, for example from a tool, the requests after that use the
-transcript, and the history is paid for in full once more. Two kinds of code are
-not detected, and must cover `assistant` messages themselves: a provider with its
-own `streamSimple`, and tools or handlers that read `ctx.sessionManager`.
+The extension rule exists because a transcript is one user message: code that
+hides text in user messages also covers earlier answers there, and would miss
+them in real turns. Provider settings such as `baseUrl`, `headers`, and `models`
+keep the savings, and so do tools from the `tools` option.
+
+runcell checks this once per session, before the first request. It does not
+notice code that acts later or elsewhere, which must cover `assistant` messages
+itself:
+
+- an extension that registers nothing at first, but keeps `pi` and adds a handler
+  during the run, for example from a timer or a host callback
+- a proxy behind `baseUrl` that rewrites requests
 
 A slash command such as `/skill:name args` is expanded only when it is the only
-message in the history. Otherwise it is sent as plain text. A skill that an
-extension's `input` handler chooses is always expanded.
+message in the history. Otherwise it is sent as plain text.
 
 **The client controls `messages`.** It can change or invent any message,
 including assistant messages, and those reach Claude as its own earlier turns. Do

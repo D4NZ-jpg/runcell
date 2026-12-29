@@ -34,6 +34,8 @@ export type ReplyBlock =
 export interface Reply {
   blocks: ReplyBlock[];
   hang?: boolean;
+  /** The size of the request that the reply reports. */
+  inputTokens?: number;
 }
 
 export interface ReceivedRequest {
@@ -48,7 +50,7 @@ function streamReply(
   res: ServerResponse,
   id: string,
   model: unknown,
-  { blocks, hang }: Reply,
+  { blocks, hang, inputTokens = 10 }: Reply,
 ): void {
   const send = (type: string, data: object) =>
     res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
@@ -61,7 +63,7 @@ function streamReply(
       model,
       content: [],
       stop_reason: null,
-      usage: { input_tokens: 10, output_tokens: 1 },
+      usage: { input_tokens: inputTokens, output_tokens: 1 },
     },
   });
   for (const [index, block] of blocks.entries()) {
@@ -116,7 +118,7 @@ function withoutCacheMarkers(messages: RequestMessage[]): RequestMessage[] {
  * id, as it does on the real endpoint, and does not send the history again.
  */
 export async function startAnthropic(
-  reply: (body: MessagesRequest) => Reply,
+  reply: (body: MessagesRequest) => Reply | { status: number },
   { threads = false }: { threads?: boolean } = {},
 ) {
   const requests: ReceivedRequest[] = [];
@@ -150,6 +152,10 @@ export async function startAnthropic(
       replies += 1;
       const id = `msg_${replies}`;
       const answer = reply(body);
+      if ('status' in answer) {
+        res.writeHead(answer.status).end();
+        return;
+      }
       if (thread !== undefined) {
         const kept = [
           ...body.messages,
