@@ -224,7 +224,7 @@ const config: ResolvedAgentConfig = {
   thinkingLevel: undefined,
   transport: undefined,
   httpIdleTimeoutMs: undefined,
-  keepCompactedToolResults: false,
+  keepCompactedToolResults: true,
 };
 
 function makeInput(

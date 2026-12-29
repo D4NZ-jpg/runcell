@@ -32,12 +32,10 @@ A thread has two parts:
   internal state rather than a summary. Do not inspect or edit it.
 
 When a conversation gets too long for the model, Pi compacts it: a summary
-takes the place of the older turns. If the agent has no Pi extensions, the
-continuation from then on holds a short marker instead of each large tool
-result (more than 2,048 characters) from those turns, so a long thread does not
-carry all its old tool output. This is permanent. `messages` do not change, and
-neither does what the model receives, unless an extension uses older entries.
-To choose for yourself whether the full results stay, see
+takes the place of the older turns. The continuation still keeps the full tool
+results from those turns, so a long thread with large results keeps growing. To
+permanently remove the large ones, set `pi.keepCompactedToolResults` to `false`;
+see
 [Old tool results after a compaction](./pi-extensions.md#old-tool-results-after-a-compaction).
 
 If a continuation is missing or unusable, such as after an engine upgrade,

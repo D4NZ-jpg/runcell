@@ -150,26 +150,27 @@ createAgent({ model: 'corporate-ai/coder', pi: { extensions: [corp] } });
 
 ## Old tool results after a compaction
 
-Extensions can read the whole conversation with `ctx.sessionManager`
-(`getEntries()`, `getBranch()`), also the part that a compaction replaced with
-a summary. An agent with `extensions` therefore keeps all tool results in its
-threads, and each run loads and stores all of them.
+When a conversation gets too long, Pi compacts it: a summary takes the place of
+the older turns. The model no longer gets the old tool results, but the thread
+keeps all of them, and each run loads and stores them again.
 
-If none of your extensions reads old tool results, for example because they
-only add a provider or a tool, turn this off. Long threads then stay much
-smaller:
+If you do not need them, you can have the large ones removed. Long threads then
+stay much smaller:
 
 ```ts
 const agent = createAgent({
-  model: 'corporate-ai/coder',
-  pi: { extensions: [corp], keepCompactedToolResults: false },
+  model: 'anthropic/claude-sonnet-5-6',
+  pi: { keepCompactedToolResults: false },
 });
 ```
 
-With `false`, which is the default for an agent without extensions, the tool
-results from before a compaction lose their content when the run ends, if they
-hold more than 2,048 characters of text and image data. Later runs see a marker
-instead:
+**This deletes data permanently.** Setting the option back to `true` does not
+bring the content back. The default, `true`, never removes anything.
+
+With `false`, the tool results from before a compaction lose their content when
+the run ends, if they hold more than 2,048 characters of text and image data.
+This includes threads that were compacted before you set the option. Later runs
+see a marker instead:
 
 ```text
 [runcell removed this tool result after compaction: 102400 characters of text, 0 images]
@@ -181,8 +182,9 @@ keep their content. A tool result also keeps it while another branch of the
 session still uses it.
 
 Pi itself does not send these tool results to the model after a compaction, so
-its requests stay the same. But every extension that reads entries from before
-a compaction gets the marker, and may pass it on to a model. This includes:
+its requests stay the same. But extensions can read the whole conversation with
+`ctx.sessionManager`. With `false`, every extension that reads entries from
+before a compaction gets the marker, and may pass it on to a model. This includes:
 
 - `getEntries()` and `getBranch()`, for example in a `context` handler;
 - `branchEntries` in `session_before_compact`, which holds the whole branch and
@@ -190,9 +192,8 @@ a compaction gets the marker, and may pass it on to a model. This includes:
 - a branch from an entry before the compaction, or a compaction with a
   `firstKeptEntryId` older than the previous one.
 
-The removal is permanent: `true` does not bring back content that is already
-gone. The agent that runs the turn decides, so use the same value for every
-agent that shares a thread.
+The agent that runs the turn decides, so use the same value for every agent that
+shares a thread.
 
 ## Versioning
 

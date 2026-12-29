@@ -24,9 +24,9 @@ const PI_SESSIONS_DIR = '.pi-sessions';
  * Copy the Pi session file from the host's local mirror to a stable location
  * inside the sandbox workspace. Called during resumable lifecycle methods so
  * the session survives a sandbox snapshot or a process handoff. Large tool
- * results that a compaction replaced are left out of the copy unless
- * `keepCompactedToolResults` is set; the host file, which a live session may
- * still append to, is not changed.
+ * results that a compaction replaced are left out of the copy only if
+ * `keepCompactedToolResults` is `false`; the host file, which a live session
+ * may still append to, is not changed.
  */
 export async function persistSessionFileToSandbox(args: {
   readonly sandbox: Experimental_SandboxSession;
@@ -37,9 +37,10 @@ export async function persistSessionFileToSandbox(args: {
 }): Promise<void> {
   const hostPath = path.join(args.hostSessionDir, args.sessionFileName);
   const journal = await readFile(hostPath);
-  const content = args.keepCompactedToolResults
-    ? journal
-    : trimCompactedToolResults(journal);
+  const content =
+    args.keepCompactedToolResults === false
+      ? trimCompactedToolResults(journal)
+      : journal;
   const remotePath = path.posix.join(
     args.sessionWorkDir,
     PI_SESSIONS_DIR,

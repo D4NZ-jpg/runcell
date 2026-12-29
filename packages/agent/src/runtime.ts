@@ -1522,7 +1522,7 @@ export function captureJournal(
  * on its first line. A truncation shrinks the file below `length`, and a
  * truncate-then-append changes the trailing window. Only a same-length
  * rewrite confined to the bytes between the two windows would go unnoticed,
- * and nothing in Pi writes the file that way. The harness does shorten old
+ * and nothing in Pi writes the file that way. The harness can shorten old
  * tool results in the sandbox copy after a compaction; `readJournal` compares
  * the bytes themselves and drops the previous capture then.
  */
@@ -2257,8 +2257,8 @@ async function createPiSettings(
       ? { httpIdleTimeoutMs: config.httpIdleTimeoutMs }
       : {}),
     ...(config.keepCompactedToolResults
-      ? { keepCompactedToolResults: true }
-      : {}),
+      ? {}
+      : { keepCompactedToolResults: false }),
     ...(systemPrompt
       ? {
           appendSystemPromptOverride: (sections: string[]) => [

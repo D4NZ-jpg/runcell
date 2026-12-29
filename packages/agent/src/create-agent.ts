@@ -188,8 +188,8 @@ export function resolveAgentConfig(
     thinkingLevel,
     transport,
     httpIdleTimeoutMs,
-    // Only an extension can read old tool results, and a trim is permanent.
-    keepCompactedToolResults: keepCompactedToolResults ?? extensions.length > 0,
+    // Removing old tool results is permanent, so it has to be asked for.
+    keepCompactedToolResults: keepCompactedToolResults ?? true,
   };
 }
 

@@ -4311,7 +4311,7 @@ function createRuntimeInput<TSchema extends AgentSchema>(
       transport: agentOptions.pi?.transport,
       httpIdleTimeoutMs: agentOptions.pi?.httpIdleTimeoutMs,
       keepCompactedToolResults:
-        agentOptions.pi?.keepCompactedToolResults ?? false,
+        agentOptions.pi?.keepCompactedToolResults ?? true,
       ...overrides.config,
     },
     runOptions: {

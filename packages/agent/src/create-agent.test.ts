@@ -23,7 +23,7 @@ describe('resolveAgentConfig', () => {
       thinkingLevel: undefined,
       transport: undefined,
       httpIdleTimeoutMs: undefined,
-      keepCompactedToolResults: false,
+      keepCompactedToolResults: true,
     });
   });
 
@@ -221,16 +221,17 @@ describe('resolveAgentConfig', () => {
     }
   });
 
-  it('keeps compacted tool results by default only for an agent with extensions', () => {
+  it('removes compacted tool results only when asked to', () => {
     const keeps = (pi?: PiOptions) =>
       resolveAgentConfig({ model: 'm', ...(pi ? { pi } : {}) })
         .keepCompactedToolResults;
     const extensions = [() => undefined];
 
-    expect(keeps()).toBe(false);
-    expect(keeps({ extensions: [] })).toBe(false);
+    expect(keeps()).toBe(true);
+    expect(keeps({ extensions: [] })).toBe(true);
     expect(keeps({ extensions })).toBe(true);
     expect(keeps({ keepCompactedToolResults: true })).toBe(true);
+    expect(keeps({ keepCompactedToolResults: false })).toBe(false);
     expect(keeps({ extensions, keepCompactedToolResults: false })).toBe(false);
   });
 

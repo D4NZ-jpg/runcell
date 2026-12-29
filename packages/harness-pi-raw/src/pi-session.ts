@@ -351,7 +351,7 @@ export interface PiSessionSettings {
   readonly httpIdleTimeoutMs?: number;
   /** Cache/session identity for fresh Pi journals only; resumes retain their id. */
   readonly providerSessionId?: string;
-  /** Keep the full text of tool results that a compaction replaced. */
+  /** `false` removes the text of tool results that a compaction replaced. */
   readonly keepCompactedToolResults?: boolean;
 
   /**
@@ -964,7 +964,7 @@ export async function createPiSession(
       sessionWorkDir: input.sessionWorkDir,
       hostSessionDir,
       sessionFileName,
-      keepCompactedToolResults: input.settings.keepCompactedToolResults ?? false,
+      keepCompactedToolResults: input.settings.keepCompactedToolResults,
     });
   }
 
