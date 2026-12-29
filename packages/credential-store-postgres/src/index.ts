@@ -155,7 +155,9 @@ export function postgresCredentialStoreSql(
  * Reading: `readShared` takes `SELECT ... FOR KEY SHARE`, which waits for a
  * `withLock` call in any process but not for other readers. Concurrent reads
  * of a key in one process share a query that starts after each of them asked,
- * so they hold one connection and never see an older blob.
+ * so they hold one connection and see every blob committed before they asked.
+ * The exception is an outage: the cache can hold an older blob than another
+ * process saved.
  *
  * Failed saves: a refresh consumes the old refresh token, so a rotated blob
  * that fails to save is kept in memory and saved again as long as the row
@@ -455,10 +457,25 @@ export function createPostgresCredentialStore(
     const cached = cache.get(key);
     try {
       const client = await pool.connect();
+      const select = async () => {
+        try {
+          return await client.query(sharedReadSql(quotedTable, lockTimeoutMs), [
+            key,
+          ]);
+        } catch (err) {
+          // The application may have returned the client inside a transaction.
+          await client.query('ROLLBACK').catch(() => undefined);
+          throw err;
+        }
+      };
       let rows: Record<string, unknown>[];
       try {
-        const sql = sharedReadSql(quotedTable, lockTimeoutMs);
-        ({ rows } = await client.query(sql, [key]));
+        ({ rows } = await select().catch((err: unknown) => {
+          // Under `REPEATABLE READ`, a read that waited for a refresh fails.
+          // The next one sees the new blob.
+          if ((err as { code?: unknown } | null)?.code !== '40001') throw err;
+          return select();
+        }));
       } finally {
         client.release();
       }

@@ -1212,6 +1212,27 @@ describe('readShared', () => {
     },
   );
 
+  it.each([
+    { times: 1, outcome: 'repeats a read' },
+    { times: 2, outcome: 'gives up on a read' },
+  ])('$outcome that fails with 40001 $times time(s)', async ({ times }) => {
+    const db = createFakeDb();
+    db.rows.set('k', blobA);
+    db.failure = { at: 'WITH', code: '40001', times };
+    const store = createPostgresCredentialStore({
+      pool: db.pool,
+      ensureTable: false,
+    });
+    const reads = Promise.all([read(store), read(store), read(store)]);
+    if (times === 1) {
+      await expect(reads).resolves.toEqual([blobA, blobA, blobA]);
+    } else {
+      await expect(reads).rejects.toMatchObject({ code: '40001' });
+    }
+    expect(sharedReads(db)).toBe(2);
+    expect(db.checkedOut).toBe(0);
+  });
+
   it('fails parallel reads together during an outage', async () => {
     const db = createFakeDb();
     db.rows.set('k', blobA);
@@ -1475,6 +1496,62 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
       }
     },
   );
+
+  it('repairs a client that was returned with an aborted transaction', async () => {
+    const { store, pool, close } = await openLogin('aborted', 1);
+    try {
+      const client = await pool.connect();
+      await client.query('BEGIN');
+      await expect(client.query('SELECT 1 / 0')).rejects.toMatchObject({
+        code: '22012',
+      });
+      client.release();
+      await expect(read(store)).rejects.toMatchObject({ code: '25P02' });
+      await expect(read(store)).resolves.toEqual(blobA);
+    } finally {
+      await close();
+    }
+  });
+
+  it.each(['repeatable read', 'serializable'])(
+    'reads the new login after a refresh elsewhere when the default is %s',
+    async isolation => {
+      const { store, refreshElsewhere, close } = await openLogin(
+        isolation.slice(0, 6),
+        4,
+        {
+          options: `-c default_transaction_isolation=${isolation.replace(' ', '\\ ')}`,
+        },
+      );
+      try {
+        const finish = await refreshElsewhere();
+        const reads = Promise.all(Array.from({ length: 5 }, () => read(store)));
+        const settled = reads.catch((error: unknown) => error);
+        await new Promise(resolve => setTimeout(resolve, 200));
+        await finish();
+        await expect(settled).resolves.toEqual(
+          Array.from({ length: 5 }, () => blobB),
+        );
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  it('does not hold the lock of a shared read until the commit is on disk', async () => {
+    // Every commit that waits for the disk takes at least 100 ms here. Readers
+    // that wait for it can keep a refresh out for many seconds.
+    const { store, close } = await openLogin('disk', 1, {
+      options: '-c commit_delay=100000 -c commit_siblings=0',
+    });
+    try {
+      const startedAt = performance.now();
+      for (let i = 0; i < 20; i += 1) await read(store);
+      expect(performance.now() - startedAt).toBeLessThan(2000);
+    } finally {
+      await close();
+    }
+  });
 
   it('ends a shared read with 55P03 and keeps the settings of the session', async () => {
     const { store, pool, refreshElsewhere, close } = await openLogin('to', 1, {
