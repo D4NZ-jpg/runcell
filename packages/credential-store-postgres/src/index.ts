@@ -206,9 +206,11 @@ export function createPostgresCredentialStore(
   const transaction = async <T>(
     timeoutMs: number,
     body: (client: PostgresClient) => Promise<T>,
+    onConnected?: () => void,
   ): Promise<T> => {
     await ensure();
     return withClient(pool, async client => {
+      onConnected?.();
       await client.query('BEGIN');
       if (timeoutMs > 0) {
         // `SET LOCAL` cannot take a parameter; the value is a validated
@@ -258,6 +260,7 @@ export function createPostgresCredentialStore(
     key: string,
     fn: CredentialUpdate<T>,
     timeoutMs = lockTimeoutMs,
+    onConnected?: () => void,
   ): Promise<T> => {
     const { result, snapshot, saved } = await transaction(
       timeoutMs,
@@ -290,6 +293,7 @@ export function createPostgresCredentialStore(
           saved: pending,
         };
       },
+      onConnected,
     );
     if (unsaved.get(key) === saved) unsaved.delete(key);
     cache.set(key, snapshot);
@@ -373,17 +377,27 @@ export function createPostgresCredentialStore(
   const attempt = async <T>(
     key: string,
     fn: CredentialUpdate<T>,
+    isRetry = false,
   ): Promise<T> => {
-    const call: { started: boolean; finished?: { result: T } } = {
-      started: false,
-    };
+    const call: {
+      connected: boolean;
+      started: boolean;
+      finished?: { result: T };
+    } = { connected: false, started: false };
     try {
-      return await locked(key, async current => {
-        call.started = true;
-        const update = await fn(current);
-        call.finished = update;
-        return update;
-      });
+      return await locked(
+        key,
+        async current => {
+          call.started = true;
+          const update = await fn(current);
+          call.finished = update;
+          return update;
+        },
+        lockTimeoutMs,
+        () => {
+          call.connected = true;
+        },
+      );
     } catch (err) {
       const outage = cacheFallback && isUnavailableError(err);
       if (call.finished !== undefined) {
@@ -392,6 +406,9 @@ export function createPostgresCredentialStore(
         throw err;
       }
       if (call.started || !outage || !cache.has(key)) throw err;
+      // Perhaps only this connection broke, and the process that holds the
+      // lock is using the cached refresh token. A new connection waits for it.
+      if (call.connected && !isRetry) return attempt(key, fn, true);
       return offline(key, fn);
     }
   };

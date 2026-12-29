@@ -722,6 +722,34 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
     }
   }, 30_000);
 
+  it('discards a client whose query timed out', async () => {
+    const { default: pg } = await import('pg');
+    const table = `accounts_query_timeout_${Date.now()}`;
+    const admin = new pg.Pool({ connectionString, max: 1 });
+    const pool = new pg.Pool({ connectionString, max: 1, query_timeout: 300 });
+    const accounts = createAccounts({
+      pool,
+      encryptionKey: 'secret',
+      table,
+      ensureSchema: false,
+    });
+    const blocker = await admin.connect();
+    try {
+      await blocker.query(`CREATE TABLE "${table}" ()`);
+      await blocker.query('BEGIN');
+      await blocker.query(`LOCK TABLE "${table}" IN ACCESS EXCLUSIVE MODE`);
+      await expect(accounts.stats()).rejects.toThrow('Query read timeout');
+      // It still waits for the lock, so the next call must not get it.
+      expect(pool.totalCount).toBe(0);
+    } finally {
+      await blocker.query('ROLLBACK');
+      await blocker.query(`DROP TABLE IF EXISTS "${table}"`);
+      blocker.release();
+      await pool.end();
+      await admin.end();
+    }
+  });
+
   it('keeps a client whose query failed, and leaves no listener on it', async () => {
     const { default: pg } = await import('pg');
     const table = `accounts_failed_query_${Date.now()}`;
