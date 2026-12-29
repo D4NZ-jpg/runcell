@@ -444,6 +444,10 @@ export interface UIMessageStreamOptions {
    * payloads and generic error text, so the UI shows which tool ran but
    * not its data; `false` hides tool activity entirely. A record applies a policy per tool name
    * (`true`, `'names-only'`, or `false`); unlisted tools default to `true`.
+   *
+   * The page images of the built-in `readPdfPages` tool are replaced by a
+   * short text, because chat clients post tool outputs back on every later
+   * turn. List the tool to send them: `{ readPdfPages: true }`.
    */
   sendTools?: boolean | 'names-only' | Record<string, boolean | 'names-only'>;
   /**

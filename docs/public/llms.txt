@@ -35,7 +35,8 @@
   `path` the prompt names, plus the original `filename`. Use it in tools to
   map a path from the model back to its file.
 - PDFs: install the optional peers `pdfjs-dist` and `@napi-rs/canvas` to
-  enable the built-in `readPdfPages` tool.
+  enable the built-in `readPdfPages` tool. UI message streams leave out its
+  page images; `sendTools: { readPdfPages: true }` sends them.
 
 ## Concurrency limits
 
