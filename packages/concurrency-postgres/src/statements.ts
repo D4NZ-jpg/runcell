@@ -11,20 +11,22 @@ const PLAIN = /^[ -&(-[\]-~]*$/;
 
 /** A text value. Anything but plain ASCII is sent as hexadecimal digits. */
 function text(value: string): string {
-  // Untyped callers can pass another type; test the string that is sent.
-  const string = `${value}`;
-  return PLAIN.test(string)
-    ? `'${string}'::text`
-    : `convert_from(decode('${Buffer.from(string).toString('hex')}', 'hex'), 'UTF8')`;
+  return PLAIN.test(value)
+    ? `'${value}'::text`
+    : `convert_from(decode('${Buffer.from(value).toString('hex')}', 'hex'), 'UTF8')`;
 }
 
-const number = (value: number | undefined): string =>
-  value === undefined ? 'NULL::float8' : `'${Number(value)}'::float8`;
+const number = (value: number): string => `'${value}'::float8`;
 
 const interval = (ms: number): string =>
   `(${number(ms)} * interval '1 millisecond')`;
 
-const list = (ids: readonly string[]): string => ids.map(text).join(', ');
+const json = (value: unknown): string =>
+  `${text(JSON.stringify(value))}::jsonb`;
+
+/** One value for all ids, so `pg_stat_statements` sees one statement. */
+const list = (ids: readonly string[]): string =>
+  `SELECT jsonb_array_elements_text(${json(ids)})`;
 
 /** `'current'` when this transaction holds the row lock of its own limits. */
 const LIMITS_SETTING = 'runcell_concurrency.limits';
@@ -114,16 +116,14 @@ export function limiterStatements(options: {
       if (added.length > 0) {
         // The TTL of an entry starts after the wait for the row lock. The
         // conflict is a repeated message whose first answer was lost.
-        const values = added.map(
-          (entry, i) =>
-            `(${i}, ${text(entry.id)}, ${text(entry.workload)}, ${number(entry.waitMs)}, ${text(entry.requestId)}, ${text(entry.runId)}, ${text(entry.rootRunId)})`,
-        );
         statements.push(
           `INSERT INTO ${entries}
              (id, limiter, workload, state, wait_deadline, heartbeat_expires_at, request_id, run_id, root_run_id)
-           SELECT id, ${name}, workload, 'waiting', now() + wait_ms * interval '1 millisecond',
-             clock_timestamp() + ${interval(queueEntryTtlMs)}, request_id, run_id, root_run_id
-           FROM (VALUES ${values.join(', ')}) AS added (position, id, workload, wait_ms, request_id, run_id, root_run_id)
+           SELECT entry->>'id', ${name}, entry->>'workload', 'waiting',
+             now() + (entry->>'waitMs')::float8 * interval '1 millisecond',
+             clock_timestamp() + ${interval(queueEntryTtlMs)},
+             entry->>'requestId', entry->>'runId', entry->>'rootRunId'
+           FROM jsonb_array_elements(${json(added)}) WITH ORDINALITY AS added (entry, position)
            WHERE ${HAS_CURRENT_LIMITS} ORDER BY position
            ON CONFLICT (id) DO NOTHING`,
         );
@@ -187,7 +187,7 @@ export function limiterStatements(options: {
     enforceMaxQueued: (ids: readonly string[], maxQueued: number) =>
       `DELETE FROM ${entries} WHERE id IN (
          SELECT id FROM ${entries} WHERE id IN (${list(ids)}) AND state = 'waiting' ORDER BY seq DESC
-         LIMIT greatest(0, (SELECT count(*) FROM ${entries} WHERE limiter = ${name} AND state = 'waiting') - ${Number(maxQueued)})
+         LIMIT greatest(0, (SELECT count(*) FROM ${entries} WHERE limiter = ${name} AND state = 'waiting') - ${maxQueued})
        )`,
 
     entries: (ids: readonly string[]) =>

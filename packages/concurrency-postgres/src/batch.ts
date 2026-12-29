@@ -1,13 +1,13 @@
 /** An operation that waits for its batch. */
 interface Pending<Item, Result> {
   item: Item;
-  resolve(result: Result): void;
-  reject(error: unknown): void;
+  resolve: (result: Result) => void;
+  reject: (error: unknown) => void;
 }
 
 export interface BatcherOptions<Item, Result> {
   /** Runs one batch. Returns one result for each item, in the same order. */
-  run(items: Item[]): Promise<Result[]>;
+  run: (items: Item[]) => Promise<Result[]>;
   maxSize: number;
   /** How long to wait for a batch before the next one starts. */
   hangMs: number;
@@ -15,7 +15,7 @@ export interface BatcherOptions<Item, Result> {
 
 export interface Batcher<Item, Result> {
   /** Urgent items go before the others that still wait for a batch. */
-  submit(item: Item, isUrgent?: boolean): Promise<Result>;
+  submit: (item: Item, isUrgent?: boolean) => Promise<Result>;
 }
 
 /**
@@ -87,8 +87,8 @@ export function createBatcher<Item, Result>({
   };
 }
 
-/** SQLSTATE class 22: PostgreSQL cannot store or convert a value. */
+/** SQLSTATE class 22 or 23: PostgreSQL cannot convert or store a value. */
 function isDataError(error: unknown): boolean {
   const code = (error as { code?: unknown } | undefined)?.code;
-  return typeof code === 'string' && code.startsWith('22');
+  return typeof code === 'string' && /^2[23]/.test(code);
 }
