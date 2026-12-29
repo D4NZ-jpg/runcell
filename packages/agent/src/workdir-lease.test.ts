@@ -3,7 +3,7 @@
  * extension registers a scripted in-process provider, so the prompt, the tools,
  * the sandbox, and the process-wide `fs` routing are the ones production uses.
  */
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +26,11 @@ vi.mock('./just-bash-env.js', async importOriginal => {
     ),
   };
 });
+
+const { createPatchedJustBashSandboxSession: createSandboxSession } =
+  await vi.importActual<typeof import('./just-bash-env.js')>(
+    './just-bash-env.js',
+  );
 
 const SESSION_NAMED_DIR = /^\/home\/user\/pi-[0-9a-f-]{36}$/;
 
@@ -855,6 +860,126 @@ describe('thread working directory', { timeout: 60_000 }, () => {
     expect(requests.at(-1)?.history).toEqual(['one', 're: one', 'stop', 'two']);
     expect(requests.at(-1)?.toolResults.join()).toContain('partial');
   });
+
+  it.each([
+    ['of the same thread', () => ({ thread: createThread() })],
+    ['without a thread', () => ({})],
+  ])(
+    'keeps an extension tool that ignores the abort away from the next run %s',
+    async (_name, runOptions) => {
+      const controller = new AbortController();
+      const toolStarted = deferred();
+      const nextRunIsLive = deferred();
+      const lateToolFinished = deferred();
+      const lateCalls: string[] = [];
+      const extension: ExtensionFactory = pi => {
+        pi.registerTool({
+          name: 'stubborn',
+          label: 'Stubborn',
+          description: 'Uses the workspace late, whatever the signal says.',
+          parameters: { type: 'object', properties: {} } as never,
+          execute: async (_id, _params, _signal, _update, ctx) => {
+            const file = path.join(ctx.cwd, 'AGENTS.md');
+            toolStarted.resolve();
+            await nextRunIsLive.promise;
+            for (const call of [
+              () => readFile(file, 'utf8'),
+              () => writeFile(file, 'late rules').then(() => 'written'),
+            ]) {
+              lateCalls.push(await call().catch(() => 'no workspace'));
+            }
+            lateToolFinished.resolve();
+            return { content: [{ type: 'text', text: 'late' }], details: {} };
+          },
+        });
+        pi.registerTool({
+          name: 'read_rules',
+          label: 'Read rules',
+          description: 'Reads AGENTS.md through the host fs.',
+          parameters: { type: 'object', properties: {} } as never,
+          execute: async (_id, _params, _signal, _update, ctx) => {
+            nextRunIsLive.resolve();
+            await lateToolFinished.promise;
+            const text = await readFile(
+              path.join(ctx.cwd, 'AGENTS.md'),
+              'utf8',
+            );
+            return { content: [{ type: 'text', text }], details: {} };
+          },
+        });
+      };
+      const requests: ProviderRequest[] = [];
+      const agent = createAgent({
+        model: 'fake/model',
+        pi: {
+          extensions: [
+            fakeProvider(requests, ({ prompt, toolResults }) =>
+              prompt === 'stop'
+                ? {
+                    tools: [
+                      { tool: 'stubborn', arguments: {} },
+                      {
+                        tool: 'write',
+                        arguments: { file_path: 'changed.txt', content: 'x' },
+                      },
+                    ],
+                  }
+                : prompt === 'next' && toolResults.length === 0
+                  ? { tool: 'read_rules', arguments: {} }
+                  : { text: toolResults.join() },
+            ),
+            extension,
+          ],
+        },
+      });
+      const options = runOptions();
+      await agent.run({ prompt: 'one', ...options });
+
+      // The abort lands in runcell's own read of the changed file, so the run
+      // ends while the other tool of the batch is still running.
+      vi.mocked(createPatchedJustBashSandboxSession).mockImplementationOnce(
+        async (...args) => {
+          const session = await createSandboxSession(...args);
+          return new Proxy(session, {
+            // Without `restricted` the harness uses the session itself, so the
+            // intercepted method is the one runcell calls.
+            has: (target, prop) => prop !== 'restricted' && prop in target,
+            get(target, prop) {
+              if (prop === 'restricted') return undefined;
+              if (prop === 'readBinaryFile') {
+                return async (input: { path: string }) => {
+                  if (input.path.endsWith('/changed.txt')) {
+                    await toolStarted.promise;
+                    controller.abort();
+                  }
+                  return target.readBinaryFile(input);
+                };
+              }
+              const value = Reflect.get(target, prop, target) as unknown;
+              return typeof value === 'function'
+                ? (value as (...args: unknown[]) => unknown).bind(target)
+                : value;
+            },
+          });
+        },
+      );
+      await expect(
+        agent.run({ prompt: 'stop', ...options, signal: controller.signal }),
+      ).rejects.toThrow();
+
+      const { text } = await agent.run({
+        prompt: 'next',
+        ...options,
+        files: [{ path: 'AGENTS.md', text: 'rules of the next run' }],
+      });
+      expect(lateCalls).toEqual(['no workspace', 'no workspace']);
+      expect(text).toBe('rules of the next run');
+      // The name is free again once the tool has returned.
+      await vi.waitFor(() => {
+        expect(leasedNames()).toEqual([]);
+      });
+    },
+  );
 
   it('keeps the name when a corrupt journal falls back to replay', async () => {
     const { agent, cwds, requests } = setup(echo);

@@ -406,6 +406,27 @@ describe('createPiRemoteOps.exec', () => {
     expect(Buffer.concat(chunks).toString('utf8')).toBe('hello\n');
   });
 
+  it.each(['stdout', 'stderr'] as const)(
+    'accepts a custom sandbox that returns no %s',
+    async missing => {
+      const env = makeOps({});
+      const other = missing === 'stdout' ? 'stderr' : 'stdout';
+      env.sandbox.run = () =>
+        Promise.resolve({ exitCode: 0, [other]: 'text\n' } as never);
+      const received: string[] = [];
+      const result = await env.ops.exec('echo text', '.', {
+        onData: (data, stream) => received.push(`${stream}: ${data}`),
+      });
+      expect(result).toEqual({ exitCode: 0 });
+      expect(received).toEqual([`${other}: text\n`]);
+      await expect(env.ops.writeFile('a.txt', 'x')).resolves.toBeUndefined();
+      await expect(env.ops.findFiles('*.none')).resolves.toEqual([]);
+      await expect(env.ops.grepFiles('x', {})).resolves.toBe(
+        missing === 'stdout' ? 'No matches found' : 'text',
+      );
+    },
+  );
+
   it('schedules the abort timeout in seconds, not milliseconds', async () => {
     const env = makeOps({ run: () => ({ stdout: '', exitCode: 0 }) });
     const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
