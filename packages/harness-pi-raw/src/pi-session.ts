@@ -39,6 +39,7 @@ import {
 import { getPiTerminalError, parseNativeEvent } from './pi-events';
 import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
+import type { PiFileMutations } from './pi-file-mutations';
 import { createPiPathMapper, isInsidePath } from './pi-paths';
 import { createPiRemoteOps, type PiRemoteOps } from './pi-remote-ops';
 import {
@@ -278,6 +279,13 @@ interface HostRootState {
 }
 const hostRootStates = new Map<string, HostRootState>();
 const hostRootRemovals = new Map<string, Promise<void>>();
+
+/*
+ * Orders the file edits of all sessions in this process. Not part of
+ * `HostRootState`: runs with one session id can use separate sandboxes, and a
+ * write in progress can outlive the last lease.
+ */
+const fileMutations: PiFileMutations = new Map();
 
 function acquireHostRootLease(hostRoot: string): {
   state: HostRootState;
@@ -896,7 +904,8 @@ export async function createPiSession(
    * `PI_SILENT_TURN_ABORT_REASON`. The structured-result tool raises it from
    * inside its own execute and the host submits that tool's result right
    * after, so waiting host tools must keep waiting instead of settling as
-   * aborted, or the journal records the submission as a failed call.
+   * aborted, or the journal records the submission as a failed call. Parking
+   * the session clears it: the run is over, so waiting edits must not start.
    */
   let silentAbort = false;
   /*
@@ -932,6 +941,11 @@ export async function createPiSession(
   const remoteOps = createPiRemoteOps({
     sandbox,
     paths,
+    fileMutations,
+    sandboxId:
+      'id' in input.sandboxSession ? input.sandboxSession.id : hostRoot,
+    settleOnAbort: () => !silentAbort,
+    isStopped: () => stopped,
     onFileChange: (event, relPath) => {
       currentEmit?.({ type: 'file-change', event, path: relPath });
     },
@@ -1607,6 +1621,7 @@ export async function createPiSession(
 
     doDetach: async (): Promise<HarnessV1ResumeSessionState> => {
       if (activeTurn != null || pendingToolResults.size > 0) {
+        silentAbort = false;
         parkPiSession(parkKey(input.sessionId, sessionFileName), sessionImpl);
         // The parked in-process session is the authoritative continuation path
         // while the live turn is waiting on host input. Persistence is only a
@@ -1627,6 +1642,7 @@ export async function createPiSession(
         throw new Error('Pi session has been stopped.');
       }
       if (activeTurn != null && pendingToolResults.size > 0) {
+        silentAbort = false;
         parkPiSession(parkKey(input.sessionId, sessionFileName), sessionImpl);
         // While waiting on host input, the live parked session is the
         // authoritative same-process continuation path. The sandbox copy
@@ -1969,8 +1985,12 @@ function buildBuiltinToolDefinition(input: {
           file_path: Type.String(),
           content: Type.String(),
         }),
-        async execute(_toolCallId, params) {
-          await input.remoteOps.writeFile(params.file_path, params.content);
+        async execute(_toolCallId, params, signal) {
+          await input.remoteOps.writeFile(
+            params.file_path,
+            params.content,
+            signal,
+          );
           return asPiToolResult(`Wrote ${params.file_path}`);
         },
       });
@@ -1984,11 +2004,12 @@ function buildBuiltinToolDefinition(input: {
           old_string: Type.String(),
           new_string: Type.String(),
         }),
-        async execute(_toolCallId, params) {
+        async execute(_toolCallId, params, signal) {
           await input.remoteOps.editFile(
             params.file_path,
             params.old_string,
             params.new_string,
+            signal,
           );
           return asPiToolResult(`Edited ${params.file_path}`);
         },

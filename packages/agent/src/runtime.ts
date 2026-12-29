@@ -645,6 +645,7 @@ async function runAttemptInWorkDir({
   const threadInternals = getThreadInternals(runOptions.thread);
   const outcome = { succeeded: false };
   let interrupted = false;
+  let graceEnded = false;
   // The failure this run raised itself keeps its identity; every other
   // thrown value is wrapped.
   let ownFailure: TurnError | IncompleteResultError | undefined;
@@ -904,11 +905,32 @@ async function runAttemptInWorkDir({
         ? AbortSignal.any([runOptions.signal, turnAbortController.signal])
         : turnAbortController.signal;
       activeTurnAbortController = turnAbortController;
+      // An accepted submission makes the run succeed, so a later abort gives
+      // the other calls of its message, and the read-back of the files they
+      // changed, a grace period before the run returns without them.
+      const readBackAbortController = new AbortController();
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      let endGrace!: () => void;
+      const graceEnd = new Promise<never>((_resolve, reject) => {
+        endGrace = () => {
+          graceEnded = true;
+          readBackAbortController.abort(runOptions.signal?.reason);
+          reject(new Error('The grace period of the submission ended.'));
+        };
+      });
+      const onRunAbort = () => {
+        if (submission.hasValue) {
+          graceTimer = setTimeout(endGrace, SUBMISSION_GRACE_MS);
+        } else {
+          readBackAbortController.abort(runOptions.signal?.reason);
+        }
+      };
+      runOptions.signal?.addEventListener('abort', onRunAbort, { once: true });
 
       let streamError: { cause: unknown } | undefined;
       let streamThrown: unknown;
       let didStreamThrow = false;
-      try {
+      const readStream = async () => {
         const result = await harnessAgent.stream({
           session,
           prompt:
@@ -919,6 +941,7 @@ async function runAttemptInWorkDir({
         });
 
         for await (const part of result.stream) {
+          if (graceEnded) break;
           if (isSyntheticCompactionPart(part)) {
             continue;
           }
@@ -928,7 +951,8 @@ async function runAttemptInWorkDir({
             events,
             sandboxContext,
             changedFiles,
-            abortSignal: runOptions.signal,
+            abortSignal: readBackAbortController.signal,
+            isRunOver: () => graceEnded,
             sessionId: session.sessionId,
             appendText(delta) {
               text += delta;
@@ -948,12 +972,23 @@ async function runAttemptInWorkDir({
             markToolExecuted() {
               runAttempt.progress.toolExecuted = true;
             },
+          }).catch((error: unknown) => {
+            // Leaving the loop would end the session and drop the edits that
+            // still wait, although the run succeeds.
+            if (!submission.hasValue) throw error;
           });
         }
+      };
+      try {
+        // One race for the whole loop: a race per part would keep every part
+        // in memory until `graceEnd` settles.
+        await Promise.race([readStream(), graceEnd]);
       } catch (error) {
         streamThrown = error;
         didStreamThrow = true;
       } finally {
+        runOptions.signal?.removeEventListener('abort', onRunAbort);
+        clearTimeout(graceTimer);
         // Do not let a callback from this completed attempt cancel a repair.
         if (activeTurnAbortController === turnAbortController) {
           activeTurnAbortController = undefined;
@@ -1051,7 +1086,7 @@ async function runAttemptInWorkDir({
         captureContinuation({
           session,
           sandboxContext,
-          interrupted,
+          interrupted: interrupted || graceEnded,
           // A stored journal that did not decode must not be extended.
           previous: continuation && storedContinuation,
         }),
@@ -1198,6 +1233,12 @@ function appendCredentialGuidance(message: string): string {
 }
 
 const INTERRUPTED_CAPTURE_TIMEOUT_MS = 10_000;
+
+/**
+ * How long an aborted run still waits for the message of its accepted
+ * submission: as long as an interrupted run waits for its sandbox.
+ */
+const SUBMISSION_GRACE_MS = INTERRUPTED_CAPTURE_TIMEOUT_MS;
 
 /**
  * Flush Pi's journal into the sandbox (leaves it running) and return it as
@@ -2072,6 +2113,7 @@ async function handleStreamPart({
   sandboxContext,
   changedFiles,
   abortSignal,
+  isRunOver,
   sessionId,
   appendText,
   setFinishReason,
@@ -2084,6 +2126,8 @@ async function handleStreamPart({
   sandboxContext: SandboxContext | undefined;
   changedFiles: Map<string, ChangedFile>;
   abortSignal?: AbortSignal;
+  /** Whether the run returned while this part was handled. */
+  isRunOver: () => boolean;
   sessionId: string;
   appendText: (delta: string) => void;
   setFinishReason: (reason: string) => void;
@@ -2129,6 +2173,7 @@ async function handleStreamPart({
           sandboxContext,
           changedFiles,
           abortSignal,
+          isRunOver,
           onFileChange: events?.onFileChange,
         });
         return;
@@ -2165,12 +2210,14 @@ async function recordFileChange({
   sandboxContext,
   changedFiles,
   abortSignal,
+  isRunOver,
   onFileChange,
 }: {
   payload: unknown;
   sandboxContext: SandboxContext | undefined;
   changedFiles: Map<string, ChangedFile>;
   abortSignal?: AbortSignal;
+  isRunOver: () => boolean;
   onFileChange?: (file: ChangedFile) => void;
 }): Promise<void> {
   if (!sandboxContext || !isFileChangePayload(payload)) {
@@ -2186,7 +2233,7 @@ async function recordFileChange({
     path: path.posix.join(sandboxContext.workDir, safePath),
     ...(abortSignal ? { abortSignal } : {}),
   });
-  if (bytes == null) {
+  if (bytes == null || isRunOver()) {
     return;
   }
 
