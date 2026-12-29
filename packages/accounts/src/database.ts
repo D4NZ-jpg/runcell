@@ -222,9 +222,8 @@ export function openDatabase({
   const oneAtATime = async <T>(
     name: string,
     body: (client: PostgresClient) => Promise<T>,
-  ): Promise<T> => {
-    const client = await pool.connect();
-    try {
+  ): Promise<T> =>
+    withClient(pool, async client => {
       await client.query('BEGIN');
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
         `runcell-accounts-${name}:${table}`,
@@ -232,13 +231,7 @@ export function openDatabase({
       const result = await body(client);
       await client.query('COMMIT');
       return result;
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      client.release();
-    }
-  };
+    });
 
   const ensure = () =>
     (ensured ??= (async () => {
@@ -302,12 +295,10 @@ export function openDatabase({
     params: readonly (string | number | null)[] = [],
   ) => {
     await ensure();
-    const client = await pool.connect();
-    try {
-      return (await client.query(sql, params)).rows;
-    } finally {
-      client.release();
-    }
+    const { rows } = await withClient(pool, client =>
+      client.query(sql, params),
+    );
+    return rows;
   };
 
   /** Update one account. Returns whether a row changed. */
@@ -795,6 +786,35 @@ export function openDatabase({
          WHERE key IN (SELECT 'account:' || id FROM abandoned)`,
       ),
   };
+}
+
+/**
+ * Run `run` on a client of the pool, and roll back when it fails. The pool
+ * does not listen for errors of a client that is checked out. Without a
+ * listener, a connection that breaks would end the process.
+ */
+async function withClient<T>(
+  pool: PostgresPool,
+  run: (client: PostgresClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  let broken: Error | undefined;
+  const onError = (error: Error) => {
+    broken ??= error;
+  };
+  // A listener that cannot be removed would stay on the pooled client.
+  if (client.removeListener) client.on?.('error', onError);
+  try {
+    return await run(client);
+  } catch (error) {
+    // Fails on a broken connection, also before the client reports the error.
+    await client.query('ROLLBACK').catch(onError);
+    throw error;
+  } finally {
+    client.removeListener?.('error', onError);
+    // With an error, the pool discards the client.
+    client.release(broken);
+  }
 }
 
 function toRow(row: Record<string, unknown>): AccountRow {
