@@ -89,7 +89,8 @@ joined. This applies to Claude models on the Anthropic Messages API, on Amazon
 Bedrock, and on OpenAI-compatible APIs whose model entry sets
 `compat.cacheControlFormat` to `'anthropic'`. The format is chosen right before
 the prompt, for the model that the session has then, also after a
-[credential fallback](./credentials.md#fallback-chain).
+[credential fallback](./credentials.md#fallback-chain). If an extension switches
+to another model later in the run, that model gets the same format.
 
 The provider can reuse the history only if everything before it stays the same,
 including the workspace path in the system prompt. Today, only the built-in
@@ -101,11 +102,14 @@ the path is fixed, as with a
 
 Claude still receives the transcript when:
 
-- an extension handles `input`, `before_agent_start`, `message_start`,
-  `message_end`, or `agent_end`. These events carry only the prompt, so with real
-  turns a handler that masks or blocks text would miss the earlier messages.
+- an extension handles `input`, `before_agent_start`, `agent_start`, `turn_start`,
+  `message_start`, `message_end`, or `agent_end`, even if the handler only logs.
+  With real turns, a handler that masks or blocks the text of the prompt would
+  miss the earlier messages. `agent_start` and `turn_start` carry no text, but
+  their handlers can still register such a handler or switch the model.
   `context` and `before_provider_request` handlers get the whole conversation in
-  either format
+  either format, but with real turns the earlier answers arrive as `assistant`
+  messages, so a handler that masks only `user` messages does not cover them
 - the history starts with an assistant message or contains a `system` message
 - the user message before the newest one has no text answer, because the
   assistant only used tools, the answer was aborted before any text, or the user
@@ -113,7 +117,9 @@ Claude still receives the transcript when:
   from the new message, but does not say what the tools did
 - an answer was stopped in the browser in the middle of its text. The AI SDK marks
   such a text part with `state: 'streaming'`. An answer that failed or was aborted
-  on the server has no such mark and is sent as a finished turn
+  on the server has no such mark and is sent as a finished turn. The same goes for
+  an answer stopped during a tool call after some text, because that text part
+  was already complete
 - a message consists only of characters that Claude would not receive as text,
   such as half of a split emoji
 - the run has a `schema`

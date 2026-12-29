@@ -5,7 +5,8 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
-import type { ExtensionFactory } from '@local/harness-pi-raw';
+import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionFactory } from '@local/harness-pi-raw';
 import { createAgent } from './create-agent.js';
 import type { UIChatMessage } from './types.js';
 
@@ -618,6 +619,27 @@ describe('a messages history with extensions that handle the prompt', () => {
     expect(conversation(requests[0])).toEqual(transcript('****'));
   });
 
+  it.each<[string, (pi: ExtensionAPI, register: () => void) => void]>([
+    ['agent_start', (pi, register) => pi.on('agent_start', register)],
+    ['turn_start', (pi, register) => pi.on('turn_start', register)],
+  ])(
+    'lets a message_end handler that %s registers mask earlier messages',
+    async (_name, on) => {
+      const { agent, requests } = setup(undefined, {
+        extensions: [
+          pi => {
+            on(pi, () => {
+              pi.on('message_end', event => ({ message: mask(event.message) }));
+            });
+          },
+        ],
+      });
+      await agent.run({ messages });
+      expect(requests).toHaveLength(1);
+      expect(conversation(requests[0])).toEqual(transcript('****'));
+    },
+  );
+
   it('lets an input handler block a run because of an earlier message', async () => {
     const { agent, requests } = setup(undefined, {
       extensions: [
@@ -691,37 +713,61 @@ describe('a messages history with extensions that handle the prompt', () => {
     for (const context of seen) expect(context).toContain(CARD);
   });
 
-  it('keeps the transcript when an extension switches away from Claude', async () => {
-    const requests: Turn[][] = [];
-    const other: Turn[][] = [];
-    const agent = createAgent({
-      model: 'fake/claude-model',
-      credentials: {
-        type: 'apiKeys',
-        keys: { fake: 'fake-key', other: 'fake-key' },
-      },
-      pi: {
-        extensions: [
-          fakeProvider(requests, () => ({ text: 'done' }), CONTEXT_WINDOW),
-          fakeProvider(other, () => ({ text: 'done' }), CONTEXT_WINDOW, {
-            provider: 'other',
-            id: 'gpt-model',
-            api: 'other-api',
-          }),
-          pi => {
-            pi.on('before_agent_start', async (_event, context) => {
-              const model = context.modelRegistry.find('other', 'gpt-model');
-              if (model) await pi.setModel(model);
-            });
-          },
-        ],
-      },
-    });
-    await agent.run({ messages });
-    expect(requests).toHaveLength(0);
-    expect(other).toHaveLength(1);
-    expect(conversation(other[0])).toEqual(transcript(CARD));
-  });
+  it.each<
+    [
+      string,
+      (
+        pi: ExtensionAPI,
+        change: (ctx: ExtensionContext) => Promise<void>,
+      ) => void,
+    ]
+  >([
+    [
+      'before_agent_start',
+      (pi, change) => pi.on('before_agent_start', (_, ctx) => change(ctx)),
+    ],
+    [
+      'agent_start',
+      (pi, change) => pi.on('agent_start', (_, ctx) => change(ctx)),
+    ],
+    [
+      'turn_start',
+      (pi, change) => pi.on('turn_start', (_, ctx) => change(ctx)),
+    ],
+  ])(
+    'keeps the transcript when %s switches away from Claude',
+    async (_name, on) => {
+      const requests: Turn[][] = [];
+      const other: Turn[][] = [];
+      const agent = createAgent({
+        model: 'fake/claude-model',
+        credentials: {
+          type: 'apiKeys',
+          keys: { fake: 'fake-key', other: 'fake-key' },
+        },
+        pi: {
+          extensions: [
+            fakeProvider(requests, () => ({ text: 'done' }), CONTEXT_WINDOW),
+            fakeProvider(other, () => ({ text: 'done' }), CONTEXT_WINDOW, {
+              provider: 'other',
+              id: 'gpt-model',
+              api: 'other-api',
+            }),
+            pi => {
+              on(pi, async context => {
+                const model = context.modelRegistry.find('other', 'gpt-model');
+                if (model) await pi.setModel(model);
+              });
+            },
+          ],
+        },
+      });
+      await agent.run({ messages });
+      expect(requests).toHaveLength(0);
+      expect(other).toHaveLength(1);
+      expect(conversation(other[0])).toEqual(transcript(CARD));
+    },
+  );
 });
 
 describe('the format of a messages history for each model', () => {

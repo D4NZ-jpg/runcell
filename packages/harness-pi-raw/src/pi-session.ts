@@ -53,7 +53,7 @@ import {
 } from './pi-translate';
 import {
   cachesWholeBlocks,
-  extensionsReadPrompt,
+  extensionsNeedTranscript,
   insertPriorTurns,
   priorTurnsFit,
   type PiPriorTurns,
@@ -364,8 +364,8 @@ export interface PiSessionSettings {
    * fresh session. The caller's prompt text must also contain that history: it
    * is sent instead when real turns would not save prompt cache cost on the
    * session's model (see {@link cachesWholeBlocks}), the history is too long
-   * for it (see {@link priorTurnsFit}), or an extension handles the prompt (see
-   * {@link extensionsReadPrompt}). Resumed sessions ignore this.
+   * for it (see {@link priorTurnsFit}), or an extension needs the transcript (see
+   * {@link extensionsNeedTranscript}). Resumed sessions ignore this.
    */
   readonly priorTurns?: PiPriorTurns;
 
@@ -1563,7 +1563,7 @@ export async function createPiSession(
             input.settings.priorTurns &&
             model &&
             cachesWholeBlocks(model) &&
-            !extensionsReadPrompt(session) &&
+            !extensionsNeedTranscript(session) &&
             priorTurnsFit(
               input.settings.priorTurns,
               model.contextWindow,

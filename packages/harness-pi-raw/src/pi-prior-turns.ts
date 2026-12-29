@@ -75,26 +75,32 @@ export function priorTurnsFit(
 }
 
 /**
- * Extension events that carry the new prompt but not the session journal. On a
- * transcript an extension can mask, block, or record the whole conversation in
- * them. Every other event has the journal or the request, or no text at all.
+ * Extension events whose handlers need the transcript. The first five carry the
+ * new prompt but not the session journal. On a transcript an extension can mask,
+ * block, or record the whole conversation in them. `agent_start` and
+ * `turn_start` carry no text, but Pi awaits them after the format is chosen and
+ * before the prompt's `message_start`, so their handlers can still register one
+ * of the others or switch the model. Every other event has the journal or the
+ * request, or comes too late to change the prompt.
  */
-const PROMPT_ONLY_EVENTS = [
+const TRANSCRIPT_EVENTS = [
   'input',
   'before_agent_start',
   'message_start',
   'message_end',
   'agent_end',
+  'agent_start',
+  'turn_start',
 ];
 
 /**
  * Whether an extension of this session would miss earlier turns that are not
- * part of the prompt.
+ * part of the prompt, or could still change how the prompt is handled.
  */
-export function extensionsReadPrompt(
+export function extensionsNeedTranscript(
   session: Pick<AgentSession, 'hasExtensionHandlers'>,
 ): boolean {
-  return PROMPT_ONLY_EVENTS.some(event => session.hasExtensionHandlers(event));
+  return TRANSCRIPT_EVENTS.some(event => session.hasExtensionHandlers(event));
 }
 
 /**
