@@ -154,6 +154,7 @@ interface PiProviderGateTarget {
     onRequest: PiSessionSettings['onProviderRequest'],
     onEngineEvent: PiSessionSettings['onEngineEvent'],
     onResponse: PiSessionSettings['onProviderResponse'],
+    onTextDropped: PiSessionSettings['onTextDropped'],
   ) => boolean;
 }
 
@@ -426,6 +427,14 @@ export interface PiSessionSettings {
    * not every transport reports responses.
    */
   readonly onProviderResponse?: (response: PiProviderResponse) => void;
+  /**
+   * Called when a request failed after it streamed text and Pi is about to
+   * repeat it, with the ids of the text parts it streamed. `replace` lets Pi
+   * go on: the host leaves these parts out, and the next answer takes their
+   * place. `fail` ends the turn with the error before another request.
+   * Defaults to `fail`.
+   */
+  readonly onTextDropped?: (textIds: readonly string[]) => 'replace' | 'fail';
 }
 
 export interface CreatePiSessionInput {
@@ -588,6 +597,7 @@ export async function createPiSession(
         input.settings.onProviderRequest,
         input.settings.onEngineEvent,
         input.settings.onProviderResponse,
+        input.settings.onTextDropped,
       )
     ) {
       // Built without a gate; it cannot admit this run's requests.
@@ -647,6 +657,7 @@ export async function createPiSession(
     onRequest: input.settings.onProviderRequest,
     onEngineEvent: input.settings.onEngineEvent,
     onResponse: input.settings.onProviderResponse,
+    onTextDropped: input.settings.onTextDropped,
   };
 
   // Pi runs in this host process but must behave as though it lives in the
@@ -956,6 +967,8 @@ export async function createPiSession(
   // Emit channel set at the start of every doPromptTurn and cleared on end.
   let currentEmit: ((part: HarnessV1StreamPart) => void) | undefined;
   let translatorState: PiTranslatorState | undefined;
+  /** Text parts that the current response of the model streamed. */
+  let attemptTextIds: string[] = [];
   let activeTurn: Promise<void> | undefined;
   /*
    * Compaction parts produced while no turn is active. Pi's `compact()` aborts
@@ -1241,7 +1254,20 @@ export async function createPiSession(
       if (event.type === 'tool_execution_end' && event.toolCallId) {
         dropUnusedEarlyToolResult(event.toolCallId);
       }
+      if (
+        event.type === 'message_start' &&
+        event.message?.role === 'assistant'
+      ) {
+        attemptTextIds = [];
+      }
       for (const part of translatePiEvent(event, translatorState)) {
+        if (
+          part.type === 'text-delta' &&
+          part.delta &&
+          !attemptTextIds.includes(part.id)
+        ) {
+          attemptTextIds.push(part.id);
+        }
         if (currentEmit) {
           currentEmit(part);
         } else if (part.type === 'compaction') {
@@ -1341,11 +1367,6 @@ export async function createPiSession(
 
     const turnPromise = (async () => {
       let terminalError: string | undefined;
-      // Text deltas are already with the consumer and cannot be retracted, so
-      // once a failed attempt has streamed any, a retry cannot save the turn:
-      // its result would be the partial text followed by the full answer.
-      let attemptStreamedText = false;
-      let failedAttemptStreamedText = false;
       const session = piSession!;
 
       // We subscribed in rebuild, but the translator may need to detect
@@ -1363,15 +1384,6 @@ export async function createPiSession(
         ) {
           void session.abort().catch(() => {});
         }
-        if (ev.type === 'message_start' && ev.message?.role === 'assistant') {
-          attemptStreamedText = false;
-        } else if (
-          ev.type === 'message_update' &&
-          ev.assistantMessageEvent?.type === 'text_delta' &&
-          ev.assistantMessageEvent.delta
-        ) {
-          attemptStreamedText = true;
-        }
         if (ev.type === 'auto_retry_start') {
           // Pi is retrying the attempt whose `stopReason: 'error'` we just
           // latched. The retry's own `message_end` / `auto_retry_end` decides
@@ -1379,8 +1391,23 @@ export async function createPiSession(
           // Reasoning and tool calls do not block this: a partial reasoning
           // block is closed on its own and never reaches the result text, and
           // Pi runs no tools from a failed message.
-          failedAttemptStreamedText ||= attemptStreamedText;
-          if (!failedAttemptStreamedText) terminalError = undefined;
+          // Text is different: the host already has it, and the retry answers
+          // from the start.
+          const textIds = attemptTextIds;
+          attemptTextIds = [];
+          if (
+            textIds.length > 0 &&
+            gateHolder.onTextDropped?.(textIds) !== 'replace'
+          ) {
+            // Pi begins its wait right after this event. `abort()` also stops
+            // the compaction and the queued messages that Pi would send after
+            // `abortRetry()`. The error latched above ends the turn.
+            queueMicrotask(() => {
+              void session.abort().catch(() => {});
+            });
+            return;
+          }
+          terminalError = undefined;
           return;
         }
         if (ev.type === 'auto_retry_end' && ev.success === false) {
@@ -1554,6 +1581,7 @@ export async function createPiSession(
       onRequest,
       onEngineEvent,
       onResponse,
+      onTextDropped,
     ) => {
       if (
         (gate && !gated) ||
@@ -1566,6 +1594,7 @@ export async function createPiSession(
       gateHolder.onRequest = onRequest;
       gateHolder.onEngineEvent = onEngineEvent;
       gateHolder.onResponse = onResponse;
+      gateHolder.onTextDropped = onTextDropped;
       return true;
     },
     isResume: input.isResume,
