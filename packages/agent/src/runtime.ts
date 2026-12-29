@@ -331,8 +331,14 @@ async function runPoolAttempts(
   const { context } = input;
   const { selection } = chain;
   const provider = input.config.model.split('/', 1)[0] ?? '';
-  const triedKeys: string[] = [];
-  const nextRequest = () =>
+  /** Every login the run had, in order. */
+  const usedKeys: string[] = [];
+  /**
+   * The logins it left through `replace`. They did not fail for good, so the
+   * run may come back to each of them once when a later login fails.
+   */
+  const leftKeys = new Set<string>();
+  const nextRequest = (triedKeys: readonly string[]) =>
     leaseRequest(input, pool, provider, {
       attempt: selection.count + 1,
       triedKeys,
@@ -343,13 +349,16 @@ async function runPoolAttempts(
     const progress = chain.start();
     const lease =
       replacement ??
-      (await acquireLease(pool, nextRequest(), chain.retried.usage).catch(
-        (error: unknown) => {
-          if (!chain.canFallBack(error)) safeEmit(events?.onError, error);
-          throw error;
-        },
-      ));
-    triedKeys.push(lease.key);
+      (await acquireLease(
+        pool,
+        nextRequest(usedKeys.filter(key => !leftKeys.has(key))),
+        chain.retried.usage,
+      ).catch((error: unknown) => {
+        if (!chain.canFallBack(error)) safeEmit(events?.onError, error);
+        throw error;
+      }));
+    const cameBack = leftKeys.delete(lease.key);
+    if (!cameBack) usedKeys.push(lease.key);
     selection.count += 1;
     const account = leaseAccount(lease);
     context.credentialLease = {
@@ -369,7 +378,7 @@ async function runPoolAttempts(
 
     let answered = false;
     const next = createReplacement(lease, {
-      nextRequest,
+      nextRequest: () => nextRequest(usedKeys),
       hasAnswered: () => answered,
       canMove: () =>
         !progress.toolExecuted &&
@@ -427,6 +436,7 @@ async function runPoolAttempts(
         throw error;
       }
       replacement = next.lease;
+      if (replacement && !cameBack) leftKeys.add(lease.key);
       recordRetriedAttempt(chain.retried, progress);
       safeEmit(events?.onCredentialFallback, {
         from: 'pool',
@@ -834,7 +844,7 @@ async function runAttemptInWorkDir({
         session => {
           adapterSession = session;
         },
-        { onRetryWait: runAttempt.onRetryWait, deadline: runContext.deadline },
+        runAttempt.onRetryWait,
       ),
     ),
     permissionMode: 'allow-all',
@@ -2264,10 +2274,7 @@ async function createPiSettings(
   onProviderResponse?: CredentialLease['onResponse'],
   onAnswered?: () => void,
   onSessionStart?: PiHarnessSettings['onSessionStart'],
-  retry?: {
-    onRetryWait: RunAttempt['onRetryWait'];
-    deadline: RunContext['deadline'];
-  },
+  onRetryWait?: RunAttempt['onRetryWait'],
 ): Promise<PiHarnessSettings> {
   const { credentials, model, systemPrompt, extensions } = config;
   const thinkingLevel = runThinkingLevel ?? config.thinkingLevel;
@@ -2328,8 +2335,7 @@ async function createPiSettings(
         }
       : {}),
     ...(onSessionStart ? { onSessionStart } : {}),
-    ...(retry?.onRetryWait ? { onRetryWait: retry.onRetryWait } : {}),
-    ...(retry?.deadline === undefined ? {} : { runDeadline: retry.deadline }),
+    ...(onRetryWait ? { onRetryWait } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(transport ? { transport } : {}),
     ...(config.httpIdleTimeoutMs !== undefined

@@ -319,7 +319,7 @@ const pool: CredentialPool = {
           ? pool.acquire(next)
           : undefined,
       release: async ({ error, answered }) => ({
-        retry: isOutOfQuota(error) && !answered,
+        retry: (isOutOfQuota(error) || isRateLimited(error)) && !answered,
       }),
     };
   },
@@ -358,16 +358,28 @@ unless the run already produced text or executed a tool. Each move fires
 rejects with a `CredentialError`, a [fallback chain](#fallback-chain) moves
 on to its next source.
 
-Without `replace`, a run that hits a rate limit first
-[waits and tries the same login again](./api.md#failed-provider-requests), and
-asks `release` only when that did not help. With `replace`, runcell asks for
-another login as soon as the wait begins, as long as the run has not produced
-text or executed a tool. Return a lease, and the run moves to it at once;
-`release` of the old lease gets the error, and its `retry` is ignored. Return
-`undefined`, and the run waits as before. If the wait ends before the answer
-comes, the run keeps its login and the new lease is released unused. A new
-login has an empty prompt cache, so do not replace one that is free again
-within a second or two.
+Pi repeats a failed provider request up to three times on the same login,
+after 2, 4 and 8 seconds. Without `replace`, `release` is asked for another
+login only when that did not help. With `replace`, runcell asks each time such
+a wait begins, as long as the run has not produced text or executed a tool:
+
+- Return a lease, and the run moves to it at once. `release` of the old lease
+  gets the error, and its `retry` is ignored.
+- Return `undefined`, and the run waits as before.
+- If the wait ends before the answer comes, the run keeps its login, and the
+  new lease is released unused.
+
+`replace` is not called for a failure that Pi does not repeat, or after the
+last attempt. Only `release` decides then, so let it return `retry` for rate
+limits too.
+
+A login that a run left through `replace` did not fail for good. When a later
+login fails and its `release` asks for a retry, `acquire` may lend the first
+one again, once: `triedKeys` does not name it then. `replace` always gets the
+keys of all logins that the run had.
+
+A new login has an empty prompt cache, so do not replace one that is free
+again within a second or two.
 
 A lease can name its `account` (`{ id, name? }`), which must hold no secret:
 `onCredentialSelected` fires for every acquired lease with `runId`,

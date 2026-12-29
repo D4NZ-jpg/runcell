@@ -60,11 +60,23 @@ describe('replace', () => {
     },
   );
 
-  it('waits for a short pause, which costs less than a cold prompt cache', async () => {
-    const { lease, replace } = await lendFirst(['a', 'b']);
-    limitedFor(lease, 1);
-    expect(await replace(lease)).toBeUndefined();
-  });
+  it.each([
+    ['Retry-After: 1', { 'Retry-After': '1' }],
+    ['Retry-After: 0', { 'Retry-After': '0' }],
+    ['retry-after-ms: 200', { 'retry-after-ms': '200' }],
+    ['a date', { 'Retry-After': new Date(Date.now() + 1000).toUTCString() }],
+  ])(
+    'waits once for a short pause (%s), which costs less than a cold prompt cache',
+    async (_name, headers) => {
+      const { lease, replace } = await lendFirst(['a', 'b']);
+      lease.onResponse?.({ status: 429, headers });
+      expect(await replace(lease)).toBeUndefined();
+
+      // The promise did not hold, and the next waits are longer.
+      lease.onResponse?.({ status: 429, headers });
+      expect((await replace(lease))?.account?.name).toBe('b');
+    },
+  );
 
   it('lends another account when no response was seen', async () => {
     const { lease, replace } = await lendFirst(['a', 'b']);

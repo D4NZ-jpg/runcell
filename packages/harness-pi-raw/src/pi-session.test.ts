@@ -133,7 +133,6 @@ describe('createPiSession', () => {
         getModels: vi.fn(() => piMock.models),
         registerProvider: vi.fn(),
         setRuntimeApiKey: vi.fn(() => Promise.resolve()),
-        streamSimple: vi.fn(),
       }),
     );
     piMock.createAgentSession.mockImplementation(async options => {

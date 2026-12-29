@@ -79,7 +79,13 @@ every `@earendil-works/pi-coding-agent` upgrade, including Dependabot PRs:
    loader (`pi-shared-resource-loader.ts`). Make sure that
    `DefaultResourceLoader` still reads files only from the workspace, the
    agent dir, `~/.agents`, and context files above the workspace.
-8. Run the tests, the live tests (`RUNCELL_LIVE=1`), and the multi-process
+8. The move to another login during a retry wait (`onRetryWait` in
+   `pi-session.ts`) relies on `auto_retry_start` firing before the wait, on
+   `isRetrying` and `retryAttempt` describing that wait, and on `abortRetry`
+   ending it without a new request. `login-switch.e2e.test.ts` in
+   `packages/agent` covers this with the real session. The package range
+   accepts newer Pi minors without a runcell release, so check it for each one.
+9. Run the tests, the live tests (`RUNCELL_LIVE=1`), and the multi-process
    PostgreSQL tests (`RUNCELL_PG_TEST_URL`).
 
 Last review: Pi 1.11.0. The request call sites did not change since 1.6.0.

@@ -79,9 +79,13 @@ account served a run.
 
 If the provider only asks to slow down, the run moves at once when another
 account is ready: not paused, and with fewer runs than `maxConcurrent` when
-there are [limits](#limits-for-each-account). When no account is ready, or the
-pause is at most two seconds, the run stays and waits. A short wait costs less
-than a move, because prompt caches belong to one account.
+there are [limits](#limits-for-each-account). Only the runs of the same
+process are counted exactly, so several processes together can send more runs
+to an account than it has slots; the surplus waits for a slot there. When no
+account is ready, the run stays, waits and asks again before each new attempt.
+It also stays for the first pause of at most two seconds: a short wait costs
+less than a move, because prompt caches belong to one account. A run that moved
+can come back once if the next account fails.
 
 The package reads the quota, `429` status and `Retry-After` of every provider
 response of the run. For that, runs on accounts use SSE unless the agent sets

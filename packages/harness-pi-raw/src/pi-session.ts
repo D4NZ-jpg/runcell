@@ -37,7 +37,6 @@ import {
   type PiEngineEvent,
 } from './pi-telemetry';
 import { getPiTerminalError, parseNativeEvent } from './pi-events';
-import { createPiRetryWaits } from './pi-retry-waits';
 import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
 import { createPiPathMapper, isInsidePath } from './pi-paths';
@@ -154,7 +153,6 @@ interface PiProviderGateTarget {
     onEngineEvent: PiSessionSettings['onEngineEvent'],
     onResponse: PiSessionSettings['onProviderResponse'],
     onRetryWait: PiSessionSettings['onRetryWait'],
-    runDeadline: PiSessionSettings['runDeadline'],
   ) => boolean;
 }
 
@@ -393,11 +391,6 @@ export interface PiSessionSettings {
   readonly onProviderResponse?: (response: PiProviderResponse) => void;
   /** Called when Pi begins to wait before it repeats a failed request. */
   readonly onRetryWait?: (wait: PiRetryWait) => void;
-  /**
-   * Epoch-ms time at which the run ends. A request whose next attempt cannot
-   * start before it fails at once.
-   */
-  readonly runDeadline?: number;
 }
 
 /** Pi waits before it repeats a failed request of the turn. */
@@ -573,7 +566,6 @@ export async function createPiSession(
         input.settings.onEngineEvent,
         input.settings.onProviderResponse,
         input.settings.onRetryWait,
-        input.settings.runDeadline,
       )
     ) {
       // Built without a gate; it cannot admit this run's requests.
@@ -624,11 +616,7 @@ export async function createPiSession(
     onEngineEvent: input.settings.onEngineEvent,
     onResponse: input.settings.onProviderResponse,
     onRetryWait: input.settings.onRetryWait,
-    runDeadline: input.settings.runDeadline,
   };
-  const retryWaits = createPiRetryWaits({
-    getDeadline: () => gateHolder.runDeadline,
-  });
 
   // Pi runs in this host process but must behave as though it lives in the
   // sandbox workspace: its working directory is the real `sessionWorkDir`
@@ -737,9 +725,7 @@ export async function createPiSession(
         () => gateHolder.onRequest,
       );
     }
-    retryWaits.observeRequests(modelRuntime);
     const settingsManager = SettingsManager.inMemory();
-    retryWaits.control(settingsManager);
     if (input.settings.providerRequestGate) {
       // Pi's cache warmer sends background requests through the model runtime,
       // where they would take slots of the gate.
@@ -1202,7 +1188,6 @@ export async function createPiSession(
     });
 
     unsubscribe = piSession.subscribe(rawEvent => {
-      retryWaits.onSessionEvent(rawEvent);
       const observation = engineObservation(rawEvent);
       if (observation) emitObservation(gateHolder.onEngineEvent, observation);
       if (!translatorState) return;
@@ -1317,7 +1302,6 @@ export async function createPiSession(
       let attemptStreamedText = false;
       let failedAttemptStreamedText = false;
       const session = piSession!;
-      retryWaits.reset();
 
       // We subscribed in rebuild, but the translator may need to detect
       // terminal errors too — wrap a second listener that records them.
@@ -1538,7 +1522,6 @@ export async function createPiSession(
       onEngineEvent,
       onResponse,
       onRetryWait,
-      runDeadline,
     ) => {
       if (
         (gate && !gated) ||
@@ -1552,7 +1535,6 @@ export async function createPiSession(
       gateHolder.onEngineEvent = onEngineEvent;
       gateHolder.onResponse = onResponse;
       gateHolder.onRetryWait = onRetryWait;
-      gateHolder.runDeadline = runDeadline;
       return true;
     },
     isResume: input.isResume,

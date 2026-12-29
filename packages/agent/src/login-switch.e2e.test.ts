@@ -16,7 +16,6 @@ import type {
   CredentialPool,
   CredentialStore,
 } from './credentials.js';
-import { TurnError } from './errors.js';
 import { createThread } from './thread.js';
 import type { AgentOptions } from './types.js';
 
@@ -24,6 +23,11 @@ type Reply =
   | { text: string }
   | { tool: string }
   | { status: number; headers?: Record<string, string> };
+
+const ERROR_TYPES: Record<number, string> = {
+  401: 'authentication_error',
+  429: 'rate_limit_error',
+};
 
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -37,7 +41,8 @@ function send(res: ServerResponse, reply: Reply) {
       'content-type': 'application/json',
       ...reply.headers,
     });
-    const type = reply.status === 429 ? 'rate_limit_error' : 'api_error';
+    // Pi reads from this text whether to repeat the request.
+    const type = ERROR_TYPES[reply.status] ?? 'api_error';
     res.end(JSON.stringify({ type: 'error', error: { type, message: type } }));
     return;
   }
@@ -108,10 +113,13 @@ function createPool(
   keys: string[],
   {
     canReplace = true,
+    isFree = () => true,
     beforeReplace,
     lease: extra = {},
   }: {
     canReplace?: boolean;
+    /** Whether `replace` can lend another login now. */
+    isFree?: () => boolean;
     beforeReplace?: () => Promise<unknown>;
     lease?: Partial<CredentialLease>;
   } = {},
@@ -137,7 +145,9 @@ function createPool(
             replace: async ({ error }, next) => {
               asked.push(key);
               await beforeReplace?.();
-              return error.message.includes('429') ? lend(next) : undefined;
+              return error.message.includes('429') && isFree()
+                ? lend(next)
+                : undefined;
             },
           }
         : {}),
@@ -261,6 +271,72 @@ describe('a rate-limited login', { timeout: 30_000 }, () => {
       ['a', '429'],
       ['b', undefined],
     ]);
+  });
+
+  it('leaves the limited login after 14 s when the pool cannot replace it', async () => {
+    const provider = await startProvider(key =>
+      key === 'a' ? limitedFor(50) : answer,
+    );
+    const { pool } = createPool(['a', 'b'], { canReplace: false });
+    const startedAt = performance.now();
+
+    await createPoolAgent(pool, provider.baseUrl).run({ prompt: 'hi' });
+
+    expect(performance.now() - startedAt).toBeLessThan(25_000);
+    expect(provider.requests).toEqual(['a', 'a', 'a', 'a', 'b']);
+  });
+
+  it('moves when the other login becomes free during the waits', async () => {
+    const provider = await startProvider(key =>
+      key === 'a' ? limitedFor(50) : answer,
+    );
+    let freeAt: number | undefined;
+    const { pool } = createPool(['a', 'b'], {
+      isFree: () => performance.now() >= (freeAt ??= performance.now() + 1000),
+    });
+    const startedAt = performance.now();
+
+    await createPoolAgent(pool, provider.baseUrl).run({ prompt: 'hi' });
+
+    expect(performance.now() - startedAt).toBeLessThan(10_000);
+    expect(provider.requests.at(-1)).toBe('b');
+  });
+
+  it('comes back once to a login it left, when the next one fails', async () => {
+    let freeAt: number | undefined;
+    const provider = await startProvider(key => {
+      if (key === 'b') return { status: 401 };
+      freeAt ??= performance.now() + 3000;
+      return performance.now() < freeAt ? limitedFor(3) : answer;
+    });
+    const { pool, acquired, released } = createPool(['a', 'b']);
+
+    const result = await createPoolAgent(pool, provider.baseUrl).run({
+      prompt: 'hi',
+    });
+
+    expect(result.account).toEqual({ id: 'a' });
+    expect(acquired.map(({ triedKeys }) => triedKeys)).toEqual([
+      [],
+      ['a'],
+      ['b'],
+    ]);
+    expect(released.map(([key]) => key)).toEqual(['a', 'b', 'a']);
+    expect(provider.requests.filter(key => key === 'b')).toHaveLength(1);
+  });
+
+  it('gives up when a login it came back to fails again', async () => {
+    const provider = await startProvider(key =>
+      key === 'b' ? { status: 401 } : limitedFor(1),
+    );
+    const { pool, acquired } = createPool(['a', 'b']);
+
+    await expect(
+      createPoolAgent(pool, provider.baseUrl).run({ prompt: 'hi' }),
+    ).rejects.toThrow('no login left');
+
+    expect(acquired).toHaveLength(3);
+    expect(provider.requests).toEqual(['a', 'b', 'a', 'a', 'a', 'a']);
   });
 
   it('keeps the login for an error that another login would get too', async () => {
@@ -423,27 +499,5 @@ describe('a rate-limited login', { timeout: 30_000 }, () => {
     expect(provider.requests.filter(key => key === 'a')).toHaveLength(3);
     expect(provider.requests.filter(key => key === 'b')).toHaveLength(3);
     expect(await limiter.stats()).toMatchObject({ active: 0, queued: 0 });
-  });
-});
-
-describe('the wait before a retry', { timeout: 30_000 }, () => {
-  it.each([
-    ['longer than a minute', limitedFor(90), undefined],
-    ['longer than the time left', limitedFor(20), 5000],
-  ])('fails the run at once when it is %s', async (_name, reply, timeoutMs) => {
-    const provider = await startProvider(() => reply);
-    const { pool } = createPool(['a'], { canReplace: false });
-    const startedAt = performance.now();
-
-    const error = await createPoolAgent(pool, provider.baseUrl, {
-      credentials: { type: 'apiKeys', keys: { anthropic: 'a' } },
-    })
-      .run({ prompt: 'hi', ...(timeoutMs ? { timeoutMs } : {}) })
-      .catch((caught: unknown) => caught);
-
-    expect(error).toBeInstanceOf(TurnError);
-    expect((error as Error).message).toContain('429');
-    expect(performance.now() - startedAt).toBeLessThan(4000);
-    expect(provider.requests).toEqual(['a']);
   });
 });

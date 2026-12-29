@@ -116,8 +116,9 @@ export interface CredentialLease {
    * error, whatever `retry` that returns. When the wait ended meanwhile, it
    * releases the new lease unused instead, without an error.
    *
-   * Without this method, a run moves only when its waits on this login did
-   * not help and `release` asks for a retry.
+   * Not called for a failure that is not repeated, or after the last
+   * attempt: then, and without this method, only `release` decides. When a
+   * later login fails, the run may acquire this one again, once.
    */
   replace?(
     failure: { error: Error; answered: boolean },

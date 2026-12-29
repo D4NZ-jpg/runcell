@@ -689,8 +689,9 @@ export function createAccounts<W extends string = string>(
 
   /**
    * Lend an account that can serve a request right now: it is neither paused
-   * nor full. One at a time, so that runs that hit the same rate limit
-   * together see each other's leases and do not overfill the next account.
+   * nor full. One at a time, so that runs of this process that hit the same
+   * rate limit together see each other's leases and do not overfill the next
+   * account. Runs of other processes count only once they use a slot.
    */
   const acquireReady = (
     request: CredentialLeaseRequest,
@@ -750,6 +751,7 @@ export function createAccounts<W extends string = string>(
     let writes: Promise<unknown> = Promise.resolve();
     /** `onResponse` saw a `429`, so a failure of the run for it is the same one. */
     let isRejected = false;
+    let hasWaitedShortly = false;
     const observed: CredentialStore = {
       withLock: (lockKey, fn) =>
         store.withLock(lockKey, async current => {
@@ -773,7 +775,7 @@ export function createAccounts<W extends string = string>(
       if (failure.kind === 'paused') {
         if (!isFuture(latest.pausedUntil)) {
           const pause = isRejected ? db.setPaused : db.setRejected;
-          await pause(row.id, pauseEnd(undefined));
+          await pause(row.id, pauseEnd());
         }
         return;
       }
@@ -817,7 +819,7 @@ export function createAccounts<W extends string = string>(
         writes = writes
           .then(async () => {
             if (status === 429) {
-              await db.setRejected(row.id, pauseEnd(lowercase['retry-after']));
+              await db.setRejected(row.id, pauseEnd(lowercase));
             }
             const reading = provider.quotaFromHeaders(lowercase);
             if (!reading) return;
@@ -839,10 +841,14 @@ export function createAccounts<W extends string = string>(
         if (!allowsMove(failover, request, { answered, failure })) {
           return undefined;
         }
-        if (failure.kind === 'paused' && isRejected) {
+        // Only the first wait of a request is short; each later one doubles.
+        if (failure.kind === 'paused' && isRejected && !hasWaitedShortly) {
           const { pausedUntil } = await find(row.id);
           const pauseMs = (pausedUntil?.getTime() ?? 0) - Date.now();
-          if (pauseMs <= SHORT_PAUSE_MS) return undefined;
+          if (pauseMs <= SHORT_PAUSE_MS) {
+            hasWaitedShortly = true;
+            return undefined;
+          }
         }
         return acquireReady(next, workload);
       },
@@ -1716,10 +1722,17 @@ function stateEvent(
   }
 }
 
-function pauseEnd(retryAfter: string | undefined): Date {
-  const seconds = Number(retryAfter);
-  const isValid = retryAfter !== undefined && seconds > 0;
-  return new Date(Date.now() + (isValid ? seconds * 1000 : DEFAULT_PAUSE_MS));
+/** When a `429` with these lowercase headers allows the next request. */
+function pauseEnd(headers: Record<string, string> = {}): Date {
+  const now = Date.now();
+  const milliseconds = headers['retry-after-ms']?.trim();
+  if (milliseconds && Number(milliseconds) >= 0) {
+    return new Date(now + Number(milliseconds));
+  }
+  const value = headers['retry-after']?.trim();
+  if (value && Number(value) >= 0) return new Date(now + Number(value) * 1000);
+  const date = value && Number.isNaN(Number(value)) ? Date.parse(value) : NaN;
+  return new Date(Number.isNaN(date) ? now + DEFAULT_PAUSE_MS : date);
 }
 
 function causesOf(error: unknown): Error[] {
