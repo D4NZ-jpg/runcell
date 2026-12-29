@@ -969,8 +969,11 @@ export function createAccounts<W extends string = string>(
       try {
         await announcePool(provider);
       } catch (error) {
+        // A failure names an enabled account; a pool without one has no entry.
         const accountId = lastOfPool.get(provider);
         if (accountId) failures.push({ accountId, error });
+        // Once more, so that a listener that failed once still gets it now.
+        await announcePool(provider).catch(() => undefined);
       }
     }
     await db.finishCheck();

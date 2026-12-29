@@ -72,6 +72,11 @@ Use `clone()` to branch a conversation at any point and continue both branches
 independently. This also applies to two `threadFromJSON()` copies of one stored
 thread, for example when a chat client sends twice.
 
+A copy holds the turns recorded so far. Turns added to one copy never reach
+another, also when the copies run at the same time in one
+[shared sandbox](./sandboxes.md#sharing-and-concurrency). runcell does not merge
+copies: if you save two of them under one key, the last save wins.
+
 On the virtual sandbox, branches that run one after the other share the
 provider's prompt cache for their common history. When two branches run at the
 same time in one process, one of them gets a new workspace directory name. Its
@@ -114,7 +119,9 @@ whatever it did before the stop. The interrupted turn is not added to
 `messages`. If that state cannot be captured, for example because the sandbox
 stops answering (an aborted run waits at most 10 seconds for the capture),
 the thread keeps the continuation it had before the run. Any other failure
-leaves the thread unchanged.
+leaves the thread unchanged. In a sandbox that outlives the run, runcell also
+removes its [history file](./sandboxes.md#old-history-files-in-pi-sessions) at
+the start and end of the run, and waits at most 5 seconds for each removal.
 
 A thread deep-copies every turn it records, so a run's `data` must be
 structured-cloneable (plain values; no functions or proxies). A result that

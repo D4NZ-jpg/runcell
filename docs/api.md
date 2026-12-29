@@ -138,7 +138,26 @@ per session. A caller-owned sandbox already keeps its workspace path across runs
 With a schema, the first schema-valid `submitResult` call is terminal: runcell
 cancels the active model turn and returns that submission. A trailing stream
 timeout or transport error does not discard an already accepted result. Runcell
-keeps the text and file changes that it observed before the submission.
+keeps the text that it observed before the submission.
+
+Tool calls in the same message as the submission:
+
+- **Already started:** `edit` and `write` calls finish before the run resolves,
+  also the ones that wait for another edit of the same file, and `files` contains
+  their changes.
+- **Not started yet:** they are cancelled and change nothing. This happens when
+  many calls follow `submitResult` in the message, or when a `tool_call` hook of a
+  Pi extension is slow. With a slow hook it also affects calls listed before
+  `submitResult`.
+- **After `signal` or `timeoutMs`:** the run waits up to 10 more seconds for the
+  started calls. Then it returns the accepted result without them. Edits that
+  still wait never start, but a sandbox write in progress can land later. Without
+  `signal` and `timeoutMs` there is no limit.
+
+The run succeeds in all these cases. A call that `onToolCall` reported and
+`onToolResult` did not may be missing from the workspace and from `files`. `files`
+can also lack a change, or hold an older version of the file, when Runcell could
+not read the file back. Read the file from a caller-owned sandbox to be sure.
 
 ### `RunResult<TData>`
 
@@ -282,7 +301,11 @@ type SandboxOption =
       timeout?: number;
       [key: string]: unknown;
     }
-  | { type: 'custom'; provider: SandboxProvider };
+  | {
+      type: 'custom';
+      provider: SandboxProvider;
+      maxConcurrentFileCalls?: number;
+    };
 ```
 
 See [Sandboxes](./sandboxes.md) for semantics. `vercel` requires the optional
@@ -296,6 +319,14 @@ The provider interface accepted by `{ type: 'custom' }`: an object with
 `resumeSession({ sessionId, abortSignal })` method. Both methods return a
 network sandbox session. runcell owns that session: it disposes the session
 after the run, unless the sandbox is a handle from `createSandbox()`.
+
+Return the same session `id` each time you attach to the same sandbox. Runcell
+uses it to order the edits of concurrent runs with one `sessionId`; with a new
+`id` each time, they can overwrite each other's edits of a file.
+
+`maxConcurrentFileCalls` (default `1`) is the most file reads or writes that
+runcell itself starts at once on a session. See
+[Custom sandboxes](./sandboxes.md#custom) for when to raise it.
 
 runcell calls `resumeSession` only when you pass a `sessionId` and a thread that
 has a stored continuation. The sandbox with that id must still exist, and
