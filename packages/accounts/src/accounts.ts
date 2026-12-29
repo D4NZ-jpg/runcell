@@ -338,8 +338,6 @@ export function createAccounts<W extends string = string>(
     string,
     { accountId: string; workload: W | undefined }
   >();
-  /** Overlapping `check()` calls refresh one login at a time together. */
-  const checkLoginInTurn = createTurns();
   const excludedUntil = new Map<string, number>();
   const quotaWrittenAt = new Map<string, number>();
 
@@ -925,21 +923,22 @@ export function createAccounts<W extends string = string>(
   /**
    * Check the accounts of one provider, a few at once. When the provider asks
    * to slow down, the rest goes one at a time: skipping them could let their
-   * logins expire. `inTurn` keeps `check()` at one connection of the pool: a
-   * refresh holds one until the provider answers.
+   * logins expire. `turns` keeps `check()` at one connection of the pool: a
+   * refresh holds one until the provider answers. Each check has its own, so
+   * a login that never answers does not block the next check.
    */
   const checkPool = async (
     pool: readonly AccountRow[],
     errors: Map<string, unknown>,
-    inTurn: RunInTurn,
+    turns: Turns,
   ): Promise<void> => {
     const waiting = [...pool];
     let running = 0;
     let isSlowedDown = false;
     const options: CheckAccountOptions = {
       withPool: false,
-      inTurn,
-      loginInTurn: task => inTurn(() => checkLoginInTurn(task)),
+      inTurn: turns.save,
+      loginInTurn: turns.login,
       onRequestError: error => {
         isSlowedDown ||= isSlowDownError(error);
       },
@@ -950,7 +949,8 @@ export function createAccounts<W extends string = string>(
         if (!row) return;
         running += 1;
         try {
-          if (row.loginLostAt) await inTurn(() => announce(row.id, options));
+          if (row.loginLostAt)
+            await turns.save(() => announce(row.id, options));
           else await checkAccount(row, options);
         } catch (error) {
           errors.set(row.id, error);
@@ -1012,9 +1012,9 @@ export function createAccounts<W extends string = string>(
       pools.set(row.provider, [...(pools.get(row.provider) ?? []), row]);
     }
     const errors = new Map<string, unknown>();
-    const inTurn = createTurns();
+    const turns = createTurns();
     await Promise.all(
-      [...pools.values()].map(pool => checkPool(pool, errors, inTurn)),
+      [...pools.values()].map(pool => checkPool(pool, errors, turns)),
     );
     // In the order of the list, not in the order of the answers.
     const failures: CheckResult['failures'] = rows
@@ -1656,14 +1656,33 @@ type RunInTurn = <T>(task: () => Promise<T>) => Promise<T>;
 
 const runNow: RunInTurn = task => task();
 
-/** Runs the tasks it receives one at a time, in order. */
-function createTurns(): RunInTurn {
-  let last: Promise<unknown> = Promise.resolve();
-  return task => {
-    const run = last.then(task);
-    last = run.catch(() => undefined);
-    return run;
+interface Turns {
+  save: RunInTurn;
+  login: RunInTurn;
+}
+
+/**
+ * Runs the tasks it receives one at a time. Waiting saves go before waiting
+ * logins: a login can take long, and what a check read gets outdated.
+ */
+function createTurns(): Turns {
+  const saves: (() => Promise<void>)[] = [];
+  const logins: (() => Promise<void>)[] = [];
+  let isRunning = false;
+  const runNext = () => {
+    const task = saves.shift() ?? logins.shift();
+    isRunning = task !== undefined;
+    // Not at once: a failed login first adds the save of its failure.
+    void task?.().then(() => setImmediate(runNext));
   };
+  const addTo =
+    (queue: (() => Promise<void>)[]): RunInTurn =>
+    task =>
+      new Promise((resolve, reject) => {
+        queue.push(() => task().then(resolve, reject));
+        if (!isRunning) runNext();
+      });
+  return { save: addTo(saves), login: addTo(logins) };
 }
 
 /** `fetch` throws a `TypeError`; `AbortSignal.timeout()` a `TimeoutError`. */

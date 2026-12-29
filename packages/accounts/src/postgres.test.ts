@@ -4,8 +4,10 @@ import {
   type PostgresPool,
 } from '@runcell/postgres-credentials';
 import { describe, expect, it } from 'vitest';
-import { createAccounts } from './accounts.js';
+import { createAccounts, type AccountsOptions } from './accounts.js';
 import { accountsSql } from './database.js';
+import type { AccountsEvent } from './events.js';
+import { LoginRejectedError } from './provider.js';
 import { accountsSql010, createProvider, poolOf } from './testing.fixture.js';
 
 /** Opt in with `RUNCELL_PG_TEST_URL`, like the other Postgres suites. */
@@ -750,7 +752,8 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
         expect(results.flatMap(({ failures }) => failures)).toEqual([]);
         expect(used).toHaveLength(12);
         expect(new Set(used).size).toBe(12);
-        expect(most).toBeLessThanOrEqual(processCount);
+        // Each check refreshes one login at a time.
+        expect(most).toBeLessThanOrEqual(processCount * checksEach);
         // The provider takes only the newest login of each account, and this
         // process has read none of them since.
         await expect(last?.check()).resolves.toMatchObject({ failures: [] });
@@ -764,4 +767,254 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
     },
     30_000,
   );
+
+  it('goes on with a second check while a login of the first one never ends', async () => {
+    const { accounts, add, fake, close } = await openAccounts({
+      max: 2,
+      lockTimeoutMs: 500,
+    });
+    const refresh = fake.provider.refresh.bind(fake.provider);
+    const hanging = signalOf();
+    const end = signalOf();
+    fake.provider.refresh = async (credential, signal) => {
+      if (credential.accountId === 'a') {
+        hanging.resolve();
+        await end.promise;
+      }
+      return refresh(credential, signal);
+    };
+    const { id } = await add('a', 0);
+    await add('b', 0);
+    await add('c');
+    const first = accounts.check();
+    try {
+      await hanging.promise;
+      const second = await Promise.race([accounts.check(), sleep(10_000)]);
+      expect(second).toMatchObject({
+        failures: [{ accountId: id, error: { code: '55P03' } }],
+        accounts: [
+          { name: 'a', lastCheckedAt: null },
+          { name: 'b', lastCheckedAt: expect.any(String) as string },
+          { name: 'c', lastCheckedAt: expect.any(String) as string },
+        ],
+      });
+    } finally {
+      end.resolve();
+      await first;
+      await close();
+    }
+    // One refresh for each login that was due.
+    expect(fake.calls.refresh).toBe(2);
+  }, 30_000);
+
+  it('keeps an account exhausted that a run used up after the check read its quota', async () => {
+    const { accounts, add, fake, close, eventTypes } = await openAccounts({
+      max: 3,
+    });
+    try {
+      await add('a');
+      const others = [await add('b', 0), await add('c', 0)];
+      const lease = await poolOf(accounts).acquire({
+        provider: 'fake',
+        runId: 'run',
+        triedKeys: others.map(({ id }) => `account:${id}`),
+      });
+      const isRefreshing = signalOf();
+      const readQuota = fake.provider.readQuota.bind(fake.provider);
+      fake.provider.readQuota = async (credential, signal) => {
+        if (credential.accountId !== 'a') return readQuota(credential, signal);
+        // Answers while the login of `b` is refreshed, if that runs meanwhile.
+        await Promise.race([isRefreshing.promise, sleep(200)]);
+        return { usedPercent: 90, resetsAt: null };
+      };
+      const refresh = fake.provider.refresh.bind(fake.provider);
+      fake.provider.refresh = async (credential, signal) => {
+        isRefreshing.resolve();
+        await sleep(200);
+        if (credential.accountId === 'c') {
+          await lease.release({ error: new Error('usage limit') });
+        }
+        return refresh(credential, signal);
+      };
+      await expect(accounts.check()).resolves.toMatchObject({
+        failures: [],
+        accounts: [
+          { name: 'a', status: 'exhausted' },
+          { name: 'b', status: 'ready' },
+          { name: 'c', status: 'ready' },
+        ],
+      });
+      expect(eventTypes()).not.toContain('account.recovered');
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  it('keeps a login readable that an admin reconnects during the check', async () => {
+    const { accounts, add, another, fake, close } = await openAccounts({
+      max: 3,
+    });
+    try {
+      const { account } = await another({
+        encryptionKey: 'other',
+      }).importAccount(
+        { name: 'a', credential: fake.issue('a') },
+        { actor: 'dan' },
+      );
+      await add('b', 0);
+      await add('c', 0);
+      const refresh = fake.provider.refresh.bind(fake.provider);
+      fake.provider.refresh = async (credential, signal) => {
+        if (credential.accountId === 'b') {
+          fake.approve('a');
+          const { loginId } = await accounts.startLogin(
+            { accountId: account.id },
+            { actor: 'dan' },
+          );
+          await expect(
+            accounts.pollLogin(loginId, { actor: 'dan' }),
+          ).resolves.toMatchObject({ status: 'connected' });
+        }
+        return refresh(credential, signal);
+      };
+      await expect(accounts.check()).resolves.toMatchObject({
+        failures: [],
+        accounts: [
+          { name: 'a', status: 'ready' },
+          { name: 'b', status: 'ready' },
+          { name: 'c', status: 'ready' },
+        ],
+      });
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  it('saves why a login failed before it refreshes the next one', async () => {
+    const { accounts, add, fake, close } = await openAccounts({ max: 3 });
+    try {
+      for (const name of ['a', 'b', 'c', 'd']) await add(name);
+      await add('e', 0);
+      const readQuota = fake.provider.readQuota.bind(fake.provider);
+      fake.provider.readQuota = async (credential, signal) => {
+        if (credential.accountId === 'a') {
+          throw new LoginRejectedError('expired');
+        }
+        // `e` starts after `b`, and waits while the login of `a` is renewed.
+        if (credential.accountId !== 'b') await sleep(300);
+        return readQuota(credential, signal);
+      };
+      const refresh = fake.provider.refresh.bind(fake.provider);
+      let noted: unknown;
+      fake.provider.refresh = async (credential, signal) => {
+        if (credential.accountId === 'a') throw new TypeError('fetch failed');
+        const { accounts: listed } = await accounts.list();
+        noted = listed.find(({ name }) => name === 'a')?.lastCheckFailure;
+        return refresh(credential, signal);
+      };
+      const { failures } = await accounts.check();
+      expect(failures).toHaveLength(1);
+      expect(noted).toMatchObject({ kind: 'unreachable' });
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  it('leaves a connection for runs while a pool of 2 checks its accounts', async () => {
+    const { accounts, add, fake, close } = await openAccounts({
+      max: 2,
+      connectionTimeoutMillis: 1000,
+    });
+    try {
+      for (const name of ['a', 'b', 'c']) await add(name, 0);
+      await add('d');
+      const refresh = fake.provider.refresh.bind(fake.provider);
+      fake.provider.refresh = async (credential, signal) => {
+        await sleep(1500);
+        return refresh(credential, signal);
+      };
+      let isChecking = true;
+      let runs = 0;
+      const run = async () => {
+        while (isChecking) {
+          runs += 1;
+          const lease = await poolOf(accounts).acquire({
+            provider: 'fake',
+            runId: `run-${runs}`,
+            triedKeys: [],
+          });
+          await lease.store.withLock(lease.key, () =>
+            Promise.resolve({ result: undefined }),
+          );
+          await lease.release({});
+          await sleep(50);
+        }
+      };
+      const check = accounts.check().finally(() => (isChecking = false));
+      const [{ failures }] = await Promise.all([check, run()]);
+      expect(failures).toEqual([]);
+      expect(runs).toBeGreaterThan(1);
+    } finally {
+      await close();
+    }
+  }, 30_000);
 });
+
+const sleep = (ms: number) =>
+  new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/** A promise, and the function that resolves it. */
+function signalOf() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => (resolve = done));
+  return { promise, resolve };
+}
+
+/** Accounts of a fake provider in their own tables, on their own `pg.Pool`. */
+async function openAccounts({
+  lockTimeoutMs,
+  ...poolOptions
+}: {
+  max: number;
+  connectionTimeoutMillis?: number;
+  lockTimeoutMs?: number;
+}) {
+  const { default: pg } = await import('pg');
+  const pool = new pg.Pool({ connectionString, ...poolOptions });
+  const table = `accounts_check_${Date.now()}`;
+  const fake = createProvider();
+  const events: AccountsEvent[] = [];
+  const base: AccountsOptions = {
+    pool,
+    encryptionKey: 'secret',
+    providers: [fake.provider],
+    table,
+    credentialsTable: `${table}_c`,
+    ...(lockTimeoutMs === undefined ? {} : { lockTimeoutMs }),
+    onEvent: event => {
+      events.push(event);
+    },
+  };
+  const accounts = createAccounts(base);
+  return {
+    accounts,
+    fake,
+    /** Another process on the same tables. */
+    another: (options: Partial<AccountsOptions>) =>
+      createAccounts({ ...base, ...options }),
+    add: async (name: string, lifetimeMs?: number) => {
+      const { account } = await accounts.importAccount(
+        { name, credential: fake.issue(name, lifetimeMs) },
+        { actor: 'dan' },
+      );
+      return account;
+    },
+    eventTypes: () => events.map(({ type }) => type),
+    close: async () => {
+      await pool.query(
+        `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state"`,
+      );
+      await pool.end();
+    },
+  };
+}

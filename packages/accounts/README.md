@@ -551,15 +551,17 @@ with a class, set `color-scheme` there too. Copied files do not change when you 
 | `lockTimeoutMs`          | `30000`               | Longest wait for another process that refreshes the same login.  |
 
 A login refresh holds one connection of the `pool` until the provider answers,
-for up to 30 seconds. `check()` refreshes one login at a time. With a single
-connection, everything else waits for it meanwhile, and runs fail when the pool
-has a `connectionTimeoutMillis` or `limits` are set.
+for up to 30 seconds. Each `check()` refreshes one login at a time. With a
+single connection, everything else waits for it meanwhile, and runs fail when
+the pool has a `connectionTimeoutMillis` or `limits` are set.
 
 `check()` reads the quotas of up to four accounts of a provider at once, and
 goes on with one at a time when the provider answers 429 or 503. A custom
 `AccountProvider` reports that as `status`, `statusCode` or `response.status` of
 the error that it throws, or of its `cause`. `onEvent` runs for one event of a
-check at a time.
+check at a time. The events of one account keep their order. Those of different
+accounts follow the order in which the provider answers, not the order of the
+list.
 
 ## Upgrade from an earlier version
 
