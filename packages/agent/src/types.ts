@@ -139,6 +139,11 @@ export type EngineEvent = PiEngineEvent;
  * throwing callback is swallowed and never affects the run.
  */
 export interface AgentEvents {
+  /**
+   * A text delta. With this callback, a run without a `schema` fails when the
+   * provider connection drops after text. Without it, `run()` repeats the
+   * request.
+   */
   onText?: (text: string) => void;
   onToolCall?: (call: ToolCallEvent) => void;
   onToolResult?: (result: ToolResultEvent) => void;
