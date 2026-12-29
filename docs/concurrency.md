@@ -271,7 +271,9 @@ const claude = createPostgresConcurrencyLimiter({
 All workers that create a limiter with the same `name` share its slots.
 
 - Each allocation is one short transaction that holds the limiter's row
-  lock. Thus, two workers cannot grant the same slot.
+  lock. Thus, two workers cannot grant the same slot. The worker sends the
+  whole transaction as one message, and requests that arrive together share
+  it. Thus, a slow connection to the database does not extend the lock.
 - The limiter holds no transaction or connection while a request waits or
   while a provider request runs. Each worker checks for slots for all its
   waiting requests every `pollIntervalMs` (default 100 ms).

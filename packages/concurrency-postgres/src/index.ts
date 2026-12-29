@@ -41,7 +41,10 @@ export interface PostgresPool {
 export interface PostgresConcurrencyLimiterOptions<
   W extends string = string,
 > extends ConcurrencyLimits<W> {
-  /** A `pg.Pool` (or structurally compatible pool). */
+  /**
+   * A `pg.Pool` (or structurally compatible pool). The limiter is slower with
+   * a pool that cannot run several statements in one `query()` call.
+   */
   db: PostgresPool;
   /**
    * Identifies the shared capacity in the database. Every worker that

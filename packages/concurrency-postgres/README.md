@@ -35,7 +35,11 @@ Workload names have the same types as with `createConcurrencyLimiter`. The
 `workload` options of the agent and its runs accept only configured names.
 
 The `db` option has a structural type. Thus, any pool that is compatible
-with `pg` works, and this package does not depend on `pg`.
+with `pg` works, and this package does not depend on `pg`. The limiter sends
+several statements in one `query()` call and expects an array of results, as
+`pg` returns it. If your pool cannot do this, the limiter finds out in its
+first transaction and sends the statements one by one. That is slower, and the
+row lock then lasts for several network round trips.
 
 ## Options
 
@@ -60,6 +64,14 @@ takes these options:
   lock. The transaction uses the allocation algorithm that all RunCell
   limiters share. It runs at `READ COMMITTED`, whatever the database's
   default isolation level. Two workers can never grant the same slot.
+- The pool gets the whole transaction as one message. Thus, the row lock does
+  not last for a network round trip, and a worker that stops cannot hold it.
+- Requests, releases and cancellations of one limiter object that arrive
+  together share one transaction, releases first. Usually one such transaction
+  is in the database at a time, and more wait in the worker. Renewals have
+  their own transaction, so they do not wait behind new requests.
+- An operation that fails runs a second time before it rejects. If a
+  connection breaks after the commit, the second attempt finds the slot.
 - The limiter holds no transaction or connection while a request waits or
   while a provider request runs.
 - Only one worker at a time allocates. The other workers use `SKIP LOCKED`
@@ -88,10 +100,12 @@ takes these options:
 - While the database does not answer, the limiter uses up to two connections
   for each request that waited: one for a check and one for its
   cancellation.
-- If a stopped worker holds the limiter's row lock, new requests, released
-  slots and cancelled requests wait for that lock, and each one holds a
-  connection. A run that reaches its `timeoutMs` counts as a cancelled
-  request. When the `maxWaitMs` of a queued request passes, its cancellation
+- Another transaction can hold the limiter's row lock for a long time, for
+  example a stopped worker of version 0.1.1 or earlier. New requests, released
+  slots and cancelled requests then wait for that lock. While they do, a
+  worker uses one more connection at most every third of the lesser of
+  `leaseTtlMs` and `queueEntryTtlMs`. A run that reaches its `timeoutMs`
+  counts as a cancelled request. When the `maxWaitMs` of a queued request passes, its cancellation
   stops after 250 ms without the lock. If a worker gives that request a slot
   at the same time, the slot can stay idle until its lease ends
   (`leaseTtlMs`). If your application must always get a connection, give the
