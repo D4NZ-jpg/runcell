@@ -2256,9 +2256,10 @@ async function createPiSettings(
     ...(config.httpIdleTimeoutMs !== undefined
       ? { httpIdleTimeoutMs: config.httpIdleTimeoutMs }
       : {}),
-    ...(config.keepCompactedToolResults
-      ? {}
-      : { keepCompactedToolResults: false }),
+    // Removes data for good, so only an explicit `false` may do it.
+    ...(config.keepCompactedToolResults === false
+      ? { keepCompactedToolResults: false }
+      : {}),
     ...(systemPrompt
       ? {
           appendSystemPromptOverride: (sections: string[]) => [

@@ -1007,6 +1007,33 @@ describe('defaultRuntime', () => {
     expect('httpIdleTimeoutMs' in settings).toBe(false);
   });
 
+  it('asks the harness to remove old tool results only for an explicit false', async () => {
+    const values = [undefined, true, false] as boolean[];
+    const state = installRuntimeMocks(
+      values.map(() => agent => {
+        agent.submit({ ok: true });
+        return [];
+      }),
+    );
+    const runtime = await loadRuntime();
+
+    for (const keepCompactedToolResults of values) {
+      await runtime.run(
+        createRuntimeInput(z.object({ ok: z.boolean() }), {
+          config: { keepCompactedToolResults },
+        }),
+      );
+    }
+
+    expect(
+      state.piSettings.map(
+        settings =>
+          (settings as { keepCompactedToolResults?: boolean })
+            .keepCompactedToolResults,
+      ),
+    ).toEqual([undefined, undefined, false]);
+  });
+
   it('omits extension settings when no pi option is given', async () => {
     const state = installRuntimeMocks([
       agent => {

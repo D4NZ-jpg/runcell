@@ -1,6 +1,7 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import {
   buildSessionContext,
   buildSessionProjection,
@@ -10,6 +11,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { afterAll, describe, expect, it } from 'vitest';
 import { trimCompactedToolResults } from './pi-journal-trim';
+import { persistSessionFileToSandbox } from './pi-resume-state';
 
 /** Pi does not export this function, so it is loaded from its own file. */
 const { prepareCompaction } = (await import(
@@ -199,6 +201,39 @@ describe('trimCompactedToolResults', () => {
 
     expect(resultText(trimmed, shared)).toBe(LARGE);
     expect(resultText(trimmed, own)).toBe(marker(LARGE.length));
+  });
+
+  it.each<[string, { keepCompactedToolResults?: boolean }, boolean]>([
+    ['no setting', {}, false],
+    ['undefined', { keepCompactedToolResults: undefined }, false],
+    ['true', { keepCompactedToolResults: true }, false],
+    ['false', { keepCompactedToolResults: false }, true],
+  ])('is used for the stored copy with %s: %o', async (_, setting, trims) => {
+    const session = newSession();
+    session.appendMessage(user('one'));
+    session.appendMessage(toolResult(LARGE));
+    const kept = session.appendMessage(user('two'));
+    session.appendCompaction('summary', kept, 1000);
+    const journal = journalOf(session);
+    const hostSessionDir = mkdtempSync(path.join(scratch, 'stored-'));
+    writeFileSync(path.join(hostSessionDir, 'session.jsonl'), journal);
+    const stored: Uint8Array[] = [];
+
+    await persistSessionFileToSandbox({
+      sandbox: {
+        run: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+        writeBinaryFile: async ({ content }: { content: Uint8Array }) => {
+          stored.push(content);
+        },
+      } as unknown as Experimental_SandboxSession,
+      sessionWorkDir: '/workspace',
+      hostSessionDir,
+      sessionFileName: 'session.jsonl',
+      ...setting,
+    });
+
+    expect(stored).toHaveLength(1);
+    expect(Buffer.from(stored[0]!).equals(journal)).toBe(!trims);
   });
 
   describe('returns the same buffer', () => {
