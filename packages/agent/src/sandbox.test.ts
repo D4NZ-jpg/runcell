@@ -995,6 +995,31 @@ describe('vercel sandbox provider', () => {
       sandboxId: 'ai-sdk-harness-session-test-session',
     });
   });
+
+  it('warns once when it creates missing sandboxes again', async () => {
+    const notFound = Object.assign(new Error('not found'), {
+      response: { status: 404 },
+    });
+    vi.doMock('@ai-sdk/sandbox-vercel', () => ({
+      createVercelNetworkSandboxSession: vi.fn().mockResolvedValue({}),
+      resumeVercelNetworkSandboxSession: vi.fn().mockRejectedValue(notFound),
+    }));
+    const emitWarning = vi
+      .spyOn(process, 'emitWarning')
+      .mockImplementation(() => undefined);
+    // The warning is once per process, so this test needs its own module.
+    vi.resetModules();
+    const fresh = await import('./sandbox.js');
+    const provider = fresh.createSandboxProvider({ type: 'vercel' });
+    await provider.resumeSession?.({ sessionId: 'first' });
+    await provider.resumeSession?.({ sessionId: 'second' });
+
+    expect(emitWarning).toHaveBeenCalledOnce();
+    expect(emitWarning).toHaveBeenCalledWith(
+      expect.stringContaining('sessionId "first"'),
+      { code: 'RUNCELL_SANDBOX_RECREATED' },
+    );
+  });
 });
 
 describe('readProcParents', () => {

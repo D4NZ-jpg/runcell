@@ -99,7 +99,7 @@ run(options: RunOptionsBase): Promise<RunResult<undefined>>;
 | `thread`             | `Thread`                              | Conversation to continue. A successful or aborted run mutates it in place; see [Threads](./threads.md#failed-and-aborted-runs).                                                               |
 | `events`             | `AgentEvents`                         | Per-run lifecycle callbacks, invoked in addition to the agent-level ones.                                                                                                                     |
 | `pi`                 | `{ thinkingLevel?: PiThinkingLevel }` | Per-run thinking-level override. The only accepted key is `thinkingLevel`. It wins for this run only.                                                                                         |
-| `sessionId`          | `string`                              | Id for this run's session and sandbox. With a `thread` that has a stored continuation, runcell resumes the sandbox with this id, which must still exist. Use one id for one run at a time.    |
+| `sessionId`          | `string`                              | Id of the session and sandbox. With a `thread` that has a stored continuation, runcell resumes the sandbox. If it is gone, Vercel runs get an empty one. Use one id for one run at a time.    |
 | `signal`             | `AbortSignal`                         | Cancels the run.                                                                                                                                                                              |
 | `timeoutMs`          | `number`                              | Total run budget in milliseconds. The run aborts at the end of the budget. Time spent waiting for a concurrency slot counts against it. Children stay within their parent's remaining budget. |
 | `concurrency`        | `RunConcurrencyOptions`               | Per-run `{ workload?, metadata? }`. The agent's limiter sets the type of `workload`. Needs a limiter on the agent or the parent run. See [Concurrency limits](./concurrency.md).              |
@@ -298,10 +298,13 @@ network sandbox session. runcell owns that session: it disposes the session
 after the run, unless the sandbox is a handle from `createSandbox()`.
 
 runcell calls `resumeSession` only when you pass a `sessionId` and a thread that
-has a stored continuation. The sandbox with that id must still exist, and
-runcell deletes it after the run. Use one `sessionId` for one run at a time:
-when two runs share a sandbox, the first one to finish deletes it. Every other
-run calls `createSession`.
+has a stored continuation. runcell deletes the sandbox after the run. Use one
+`sessionId` for one run at a time: when two runs share a sandbox, the first one
+to finish deletes it. Every other run calls `createSession`.
+
+When the sandbox no longer exists, your `resumeSession` decides what happens: if
+it throws, the run fails. The built-in Vercel provider creates an empty sandbox
+with the same id instead. The files of the old one are gone.
 
 If your provider keeps a sandbox and its `resumeSession` returns that sandbox
 for any id, pass a stable `sessionId` on every turn or use a handle from

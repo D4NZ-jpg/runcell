@@ -98,6 +98,10 @@ the conversation still mentions them. To keep the files, create the sandbox with
 [`createSandbox()`](./sandboxes.md#sharing-one-sandbox-across-runs) and pass the
 handle to every turn.
 
+The same `sessionId` on every turn does not keep the files on Vercel. runcell
+creates the sandbox again without them, and emits the process warning
+`RUNCELL_SANDBOX_RECREATED` once per process.
+
 A thread's continuation is portable across sandboxes. You can resume a
 conversation in a new sandbox, from a restored snapshot, or on another
 machine.
