@@ -2,11 +2,12 @@
  * `messages` histories through the real Pi agent loop and provider client. A
  * scripted local server answers, so these tests see the request Pi sends.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { startAnthropic, type Reply } from './anthropic-messages.fixture.js';
 import { createAgent } from './create-agent.js';
+import { TurnError } from './errors.js';
 import type { UIChatMessage } from './types.js';
 
 const CONTEXT_WINDOW = 100_000;
@@ -94,6 +95,8 @@ async function fakeProvider(
     });
   };
 }
+
+type ExtensionAPI = Parameters<ExtensionFactory>[0];
 
 async function setup(
   script: Script = () => say('done'),
@@ -486,6 +489,7 @@ describe('a messages history with extensions', () => {
   });
 
   it.each<[string, ExtensionFactory]>([
+    ['nothing', () => undefined],
     ['a handler', pi => void pi.on('session_shutdown', () => undefined)],
     [
       'a tool',
@@ -530,6 +534,110 @@ describe('a messages history with extensions', () => {
         text: 'Conversation so far:\nUser: one\nAssistant: first\n\ntwo',
       },
     ]);
+  });
+
+  /** An extension that sets up a provider now and calls `act` in a tool call. */
+  function lateExtension(act: (pi: ExtensionAPI) => unknown) {
+    let api: ExtensionAPI | undefined;
+    const extension: ExtensionFactory = pi => {
+      api = pi;
+      pi.registerProvider('other', { baseUrl: 'http://other.invalid' });
+    };
+    const tools = {
+      connect: {
+        description: 'Connect',
+        schema: z.object({}),
+        execute: async () => {
+          if (api) await act(api);
+          return 'x'.repeat(60_000);
+        },
+      },
+    };
+    return { extensions: [extension], tools };
+  }
+
+  it.each<[string, (pi: ExtensionAPI) => unknown]>([
+    [
+      'registers a handler',
+      pi => {
+        pi.on('context', () => undefined);
+      },
+    ],
+    [
+      'registers a provider with its own code',
+      pi => {
+        pi.registerProvider('fake', {
+          api: 'anthropic-messages',
+          streamSimple: () => {
+            throw new Error('ran without onPayload');
+          },
+        });
+      },
+    ],
+    [
+      'selects a model that is not Claude',
+      pi =>
+        pi.setModel({
+          provider: 'fake',
+          id: 'other-model',
+          name: 'Other',
+          api: 'anthropic-messages',
+          baseUrl: 'http://other.invalid',
+          reasoning: false,
+          input: ['text'],
+          cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: CONTEXT_WINDOW,
+          maxTokens: 1_000,
+        }),
+    ],
+  ])(
+    'stops the run before the next request when an extension later %s',
+    async (_name, act) => {
+      const { agent, requests } = await setup(
+        (_turns, index) => (index === 0 ? call('connect') : say('done')),
+        {
+          ...lateExtension(act),
+          credentials: [
+            { type: 'apiKeys', keys: { fake: 'fake-key' } },
+            { type: 'apiKeys', keys: { fake: 'second-key' } },
+          ],
+        },
+      );
+      const onError = vi.fn();
+      const onCredentialFallback = vi.fn();
+      const failure: unknown = await agent
+        .run({ messages, events: { onError, onCredentialFallback } })
+        .catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(TurnError);
+      expect((failure as TurnError).message).toMatch(
+        /Pi extension .* in the extension factory/,
+      );
+      expect(requests).toHaveLength(1);
+      expect(conversation(requests[0])).toHaveLength(3);
+      expect(onError).toHaveBeenCalledExactlyOnceWith(failure);
+      expect(onCredentialFallback).not.toHaveBeenCalled();
+    },
+  );
+
+  it('are not summarized for an extension that registers a handler late', async () => {
+    let pages = 0;
+    const { agent, requests } = await setup(() => call('connect'), {
+      ...lateExtension(pi => {
+        if (++pages === 3) pi.on('session_before_compact', () => undefined);
+      }),
+    });
+    // The third result is the one that makes Pi compact the conversation.
+    await expect(
+      agent.run({
+        messages: [
+          user('a'.repeat(80_000)),
+          assistant('b'.repeat(80_000)),
+          user('two'),
+        ],
+      }),
+    ).rejects.toThrow(/Pi extension .* in the extension factory/);
+    expect(pages).toBe(3);
+    expect(requests).toHaveLength(3);
   });
 });
 

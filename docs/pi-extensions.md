@@ -143,7 +143,9 @@ createAgent({ model: 'corporate-ai/coder', pi: { extensions: [corp] } });
   `session_start` may not fire in embedded mode, prefer `agent_start`.
 - With a `messages` history, an extension that registers anything except provider
   settings turns off the prompt cache savings on Claude. If you only need tools,
-  use the top-level `tools` option, which keeps them. See
+  use the top-level `tools` option, which keeps them. An extension that only
+  registers provider settings in its factory must not add code later: the run
+  then fails before the next request. See
   [the conditions](./streaming.md#zero-glue-chat-frontends).
 - Concurrent runs sharing an agent receive separate extension runtimes, but
   the factory closure and module state remain shared. Keep them safe for

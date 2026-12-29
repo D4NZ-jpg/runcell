@@ -90,10 +90,13 @@ const PROVIDER_DATA = new Set([
 ]);
 
 /**
- * Whether extensions have registered nothing but provider settings. On a
- * transcript, all earlier messages are part of one user message, so extension
+ * Whether every extension has registered provider settings and nothing else. On
+ * a transcript, all earlier messages are part of one user message, so extension
  * code that hides text there may look at user messages only. Real turns must not
- * send text that such code hides, so any code of an extension rules them out.
+ * send text that such code hides, so any code of an extension rules them out. An
+ * extension that has registered nothing yet may be waiting to add code later.
+ *
+ * `providerExtensionPaths` holds the extensions that registered a provider.
  */
 export function extensionsOnlyConfigureProviders(
   extensions: ReturnType<ResourceLoader['getExtensions']>['extensions'],
@@ -101,8 +104,10 @@ export function extensionsOnlyConfigureProviders(
     ModelRuntime,
     'getRegisteredProviderIds' | 'getRegisteredProviderConfig'
   >,
+  providerExtensionPaths: ReadonlySet<string>,
 ): boolean {
   return (
+    extensions.every(({ path }) => providerExtensionPaths.has(path)) &&
     // Pi keeps handlers, tools, commands and the like in one Map each. What it
     // keeps elsewhere only changes how its terminal UI shows a message.
     extensions.every(extension =>

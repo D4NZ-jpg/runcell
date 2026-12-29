@@ -212,6 +212,34 @@ function withSharedDefaults<
 }
 
 /**
+ * Call `check` before every `streamSimple` and `stream` request of the
+ * session's runtime, including compaction. An error from it fails the request
+ * before anything is sent. It runs twice: at the start, because an extension's
+ * own `streamSimple` may never call `onPayload`, and right before Pi's
+ * `before_provider_request` handlers, because authentication in between takes
+ * time.
+ */
+export function installProviderRequestCheck(
+  runtime: ModelRuntime,
+  check: (model: PiModel) => void,
+): void {
+  for (const method of ['streamSimple', 'stream'] as const) {
+    const inner = boundMethod<PiStreamSimple>(runtime, method);
+    const withCheck: PiStreamSimple = (model, context, options) => {
+      check(model);
+      return inner(model, context, {
+        ...options,
+        onPayload: (payload, requestModel) => {
+          check(model);
+          return options?.onPayload?.(payload, requestModel);
+        },
+      });
+    };
+    installMethod(runtime, method, withCheck);
+  }
+}
+
+/**
  * Gate every provider request of a session's `ModelRuntime`. Wraps the
  * runtime's `streamSimple` and `stream` (and with them `completeSimple` and
  * `complete`, which call them), so the agent's own stream function keeps its

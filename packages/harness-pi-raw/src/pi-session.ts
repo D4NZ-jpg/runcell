@@ -25,6 +25,7 @@ import type {
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import { resolvePiAuth, type PiAuthOptions } from './pi-auth';
 import {
+  installProviderRequestCheck,
   installProviderRequestDefaults,
   installProviderRequestGate,
   type PiProviderRequestGate,
@@ -502,13 +503,14 @@ function formatModelSuggestions(
     : '';
 }
 
+/** Returns the paths of the extensions that registered a provider. */
 function applyPendingProviderRegistrations({
   resourceLoader,
   modelRuntime,
 }: {
   resourceLoader: ResourceLoader;
   modelRuntime: ModelRuntime;
-}): void {
+}): Set<string> {
   const extensionsResult = resourceLoader.getExtensions();
   const pendingRegistrations = [
     ...extensionsResult.runtime.pendingProviderRegistrations,
@@ -524,6 +526,7 @@ function applyPendingProviderRegistrations({
   }
 
   extensionsResult.runtime.pendingProviderRegistrations = [];
+  return new Set(pendingRegistrations.map(({ extensionPath }) => extensionPath));
 }
 
 type PiCodingAgentModule = typeof import('@earendil-works/pi-coding-agent');
@@ -811,7 +814,10 @@ export async function createPiSession(
       );
     }
 
-    applyPendingProviderRegistrations({ resourceLoader, modelRuntime });
+    const providerExtensionPaths = applyPendingProviderRegistrations({
+      resourceLoader,
+      modelRuntime,
+    });
 
     const resolveModel = createPiModelResolver(modelRuntime, resolverEnv);
     // Resolve once: deterministic given the configured model. This is the Pi
@@ -839,6 +845,7 @@ export async function createPiSession(
       modelRuntime,
       settingsManager,
       resourceLoader,
+      providerExtensionPaths,
       resolvedModel,
     };
   };
@@ -860,6 +867,7 @@ export async function createPiSession(
     modelRuntime,
     settingsManager,
     resourceLoader,
+    providerExtensionPaths,
     resolvedModel,
   } = acquired;
 
@@ -1217,6 +1225,42 @@ export async function createPiSession(
     });
   }
 
+  /** Whether `model` gains from real turns and no extension code can miss them. */
+  function realTurnsAllowed(
+    model: NonNullable<AgentSession['model']>,
+    { extensions } = resourceLoader.getExtensions(),
+  ): boolean {
+    return (
+      cachesWholeBlocks(model) &&
+      extensionsOnlyConfigureProviders(
+        extensions,
+        modelRuntime,
+        providerExtensionPaths,
+      )
+    );
+  }
+
+  /**
+   * An extension that keeps `pi` can add code or change the model at any time.
+   * The earlier turns are in the journal of `session` by then, so its requests
+   * must stop, on later prompts too.
+   */
+  function stopWhenRealTurnsBecomeUnsafe(session: AgentSession): void {
+    // A reload replaces the loader's extensions, but not those of the session.
+    const loaded = resourceLoader.getExtensions();
+    installProviderRequestCheck(modelRuntime, model => {
+      // A rebuilt Pi session starts with an empty journal.
+      if (piSession === session && !realTurnsAllowed(model, loaded)) {
+        throw new Error(
+          'A Pi extension registered code or selected a non-Claude model after ' +
+            'the `messages` history was prepared for Claude. Register all ' +
+            'handlers, tools and commands in the extension factory, and choose ' +
+            'the model in the agent options.',
+        );
+      }
+    });
+  }
+
   /*
    * Drive one turn against the Pi session and return the control surface.
    * Shared by `doPromptTurn` (a fresh user prompt) and `doContinueTurn` (an empty
@@ -1301,6 +1345,7 @@ export async function createPiSession(
     }
     // After the parts above, whose receiver can still register a handler.
     const { text, turns } = turnOpts.preparePrompt(piSession!);
+    if (turns) stopWhenRealTurnsBecomeUnsafe(piSession!);
     turnOpts.onPromptStart?.();
 
     const turnPromise = (async () => {
@@ -1562,11 +1607,7 @@ export async function createPiSession(
             !instructionsApplied &&
             input.settings.priorTurns &&
             model &&
-            cachesWholeBlocks(model) &&
-            extensionsOnlyConfigureProviders(
-              resourceLoader.getExtensions().extensions,
-              modelRuntime,
-            ) &&
+            realTurnsAllowed(model) &&
             priorTurnsFit(
               input.settings.priorTurns,
               model.contextWindow,

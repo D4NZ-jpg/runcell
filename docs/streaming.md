@@ -104,6 +104,8 @@ Claude still receives the transcript when:
 - an extension registers anything except provider settings: a handler for any
   event, a tool, a command, or a provider with its own code (`streamSimple`,
   `oauth`, `refreshModels`, or a native provider object)
+- an extension has registered nothing by the time its factory is done. It may add
+  code later
 - the history starts with an assistant message or contains a `system` message
 - the user message before the newest one has no text answer, because the
   assistant only used tools, the answer was aborted before any text, or the user
@@ -125,13 +127,21 @@ hides text in user messages also covers earlier answers there, and would miss
 them in real turns. Provider settings such as `baseUrl`, `headers`, and `models`
 keep the savings, and so do tools from the `tools` option.
 
-runcell checks this once per session, before the first request. It does not
-notice code that acts later or elsewhere, which must cover `assistant` messages
-itself:
+runcell decides this before the first request and checks it again before every
+later one, including Pi's compaction requests. If an extension that had only
+registered provider settings adds code after that decision, for example a handler
+from a timer or a host callback, or calls `pi.setModel()` with a model that is
+not Claude, the run fails with a `TurnError` before the next request. It is not
+retried, and no other credentials are tried. To avoid the error, register all
+handlers, tools and commands in the extension factory, and choose the model in
+the agent options.
 
-- an extension that registers nothing at first, but keeps `pi` and adds a handler
-  during the run, for example from a timer or a host callback
+runcell does not notice code that acts elsewhere, which must cover `assistant`
+messages itself:
+
 - a proxy behind `baseUrl` that rewrites requests
+- a stream function that an extension registers for a whole API with
+  `registerApiProvider()` from `@earendil-works/pi-ai/compat`
 
 A slash command such as `/skill:name args` is expanded only when it is the only
 message in the history. Otherwise it is sent as plain text.
