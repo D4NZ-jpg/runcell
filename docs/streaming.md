@@ -61,6 +61,11 @@ const runtime = useChatRuntime(); // default transport posts to /api/chat
 const { messages } = useChat();
 ```
 
+`signal: req.signal` stops the run when the user presses stop or closes the
+page. Without it, the run continues to the end, and you pay for the whole
+answer. Leave it out only if the run should finish in the background, for
+example to save its `result`.
+
 The stream carries text and reasoning deltas, tool calls and results, step
 boundaries per model turn, and a final `finish` chunk whose
 `messageMetadata` includes the run's `usage`, so the UI can show per-message
@@ -121,15 +126,17 @@ frontend is not redaction, because anything sent is visible in the browser's
 network inspector.
 
 ```ts
-return agent.stream({ messages }).toUIMessageStreamResponse({
-  sendReasoning: false, // keep the model's thinking server-side
-  sendTools: {
-    queryBilling: false, // hidden entirely
-    weather: 'names-only', // tool shown, input/output sent as null
-    // unlisted tools stream in full
-  },
-  onError: error => 'Something went wrong.', // optional; masked by default
-});
+return agent
+  .stream({ messages, signal: req.signal })
+  .toUIMessageStreamResponse({
+    sendReasoning: false, // keep the model's thinking server-side
+    sendTools: {
+      queryBilling: false, // hidden entirely
+      weather: 'names-only', // tool shown, input/output sent as null
+      // unlisted tools stream in full
+    },
+    onError: error => 'Something went wrong.', // optional; masked by default
+  });
 ```
 
 | Option          | Default                         | Description                                                                                           |
@@ -156,7 +163,7 @@ For a custom protocol, `textStream` maps directly onto a web-standard
 ```ts
 export async function POST(req: Request): Promise<Response> {
   const { prompt } = await req.json();
-  const { textStream, result } = agent.stream({ prompt });
+  const { textStream, result } = agent.stream({ prompt, signal: req.signal });
 
   const encoder = new TextEncoder();
   const body = new ReadableStream<Uint8Array>({

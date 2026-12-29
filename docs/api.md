@@ -113,7 +113,11 @@ run starts.
 For client-held history, pass a stable `conversationId` with `messages`:
 
 ```ts
-agent.stream({ messages, conversationId: `${tenantId}:${chatId}` });
+agent.stream({
+  messages,
+  conversationId: `${tenantId}:${chatId}`,
+  signal: req.signal,
+});
 ```
 
 Use a distinct identity for each tenant and conversation. Runcell hashes it

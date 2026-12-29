@@ -53,11 +53,13 @@ from the finish chunk.
 plus tool redaction:
 
 ```ts
-return agent.stream({ messages }).toUIMessageStreamResponse({
-  sendReasoning: false, // keep thinking server-side
-  sendTools: 'names-only', // tool names without payloads
-  onError: error => 'Something went wrong.', // masked by default
-});
+return agent
+  .stream({ messages, signal: req.signal })
+  .toUIMessageStreamResponse({
+    sendReasoning: false, // keep thinking server-side
+    sendTools: 'names-only', // tool names without payloads
+    onError: error => 'Something went wrong.', // masked by default
+  });
 ```
 
 See [wire-level controls](../streaming.md#wire-level-controls) for the full
