@@ -448,6 +448,153 @@ describe('createAgent', () => {
     ]);
   });
 
+  describe('when a stream is read more slowly than the model writes', () => {
+    /** An agent whose run emits `count` text deltas before it settles. */
+    function agentWithDeltas(
+      count: number,
+      settle: RuncellRuntime = createRuntimeMock(),
+    ) {
+      const run = (input: RuntimeRunInput) => {
+        for (let index = 0; index < count; index++) {
+          input.onTextDelta?.(`${index} `);
+          input.onStreamPart?.({
+            type: 'text-delta',
+            id: 't',
+            text: `${index} `,
+          });
+        }
+        return settle.run(input);
+      };
+      return createAgent({ model: 'm' }, { runtime: { run } });
+    }
+
+    async function readAll<T>(source: AsyncIterable<T>): Promise<T[]> {
+      const items: T[] = [];
+      for await (const item of source) items.push(item);
+      return items;
+    }
+
+    it('keeps the order when deltas arrive between reads', async () => {
+      let emit: (delta: string) => void = () => undefined;
+      let finish: () => void = () => undefined;
+      const runtime = createRuntimeMock();
+      const agent = createAgent(
+        { model: 'm' },
+        {
+          runtime: {
+            async run(input) {
+              emit = delta => input.onTextDelta?.(delta);
+              await new Promise<void>(resolve => (finish = resolve));
+              return runtime.run(input);
+            },
+          },
+        },
+      );
+      const stream = agent.stream({ prompt: 'go' });
+      await new Promise(resolve => setImmediate(resolve));
+      const iterator = stream.textStream[Symbol.asyncIterator]();
+      const read = async () => (await iterator.next()).value as string;
+
+      emit('a');
+      emit('b');
+      expect(await read()).toBe('a');
+      emit('c');
+      expect(await read()).toBe('b');
+      expect(await read()).toBe('c');
+      const waiting = read();
+      emit('d');
+      emit('e');
+      expect(await waiting).toBe('d');
+      finish();
+      await stream.result;
+      expect(await read()).toBe('e');
+      await expect(iterator.next()).resolves.toEqual({
+        value: undefined,
+        done: true,
+      });
+    });
+
+    it('delivers the waiting deltas after the run has settled', async () => {
+      const stream = agentWithDeltas(3).stream({ prompt: 'go' });
+      await stream.result;
+      await expect(readAll(stream.textStream)).resolves.toEqual([
+        '0 ',
+        '1 ',
+        '2 ',
+      ]);
+    });
+
+    it('delivers the waiting deltas after the run has failed', async () => {
+      const stream = agentWithDeltas(2, createFailingRuntimeMock()).stream({
+        prompt: 'go',
+      });
+      await expect(stream.result).rejects.toThrow('run failed');
+      await expect(readAll(stream.textStream)).resolves.toEqual(['0 ', '1 ']);
+    });
+
+    it('keeps the unread deltas when a reader returns early', async () => {
+      const stream = agentWithDeltas(4).stream({ prompt: 'go' });
+      await stream.result;
+      for await (const delta of stream.textStream) {
+        if (delta === '1 ') break;
+      }
+      await expect(readAll(stream.textStream)).resolves.toEqual(['2 ', '3 ']);
+    });
+
+    /**
+     * Count the array items that `run` makes built-in methods move, taking the
+     * worst case of one move per item for every call. Unlike a time limit, the
+     * count is the same on every machine. The methods are those of
+     * `array-moves.fixture.ts` in the harness package.
+     */
+    async function countArrayMoves(run: () => Promise<void>): Promise<number> {
+      const methods = [
+        'shift',
+        'unshift',
+        'splice',
+        'slice',
+        'reverse',
+        'copyWithin',
+      ] as const;
+      const prototype = Array.prototype as unknown as Record<
+        (typeof methods)[number],
+        (...args: unknown[]) => unknown
+      >;
+      const originals = methods.map(name => [name, prototype[name]] as const);
+      let moves = 0;
+      for (const [name, original] of originals) {
+        prototype[name] = function (this: unknown[], ...args) {
+          moves += this.length;
+          return original.apply(this, args);
+        };
+      }
+      try {
+        await run();
+      } finally {
+        for (const [name, original] of originals) prototype[name] = original;
+      }
+      return moves;
+    }
+
+    it.each(['textStream', 'toUIMessageStream'] as const)(
+      'moves each waiting item of %s a constant number of times',
+      async source => {
+        const stream = agentWithDeltas(2000).stream({ prompt: 'go' });
+        await stream.result;
+        let items: unknown[] = [];
+        const moves = await countArrayMoves(async () => {
+          items = await readAll<unknown>(
+            source === 'textStream'
+              ? stream.textStream
+              : stream.toUIMessageStream(),
+          );
+        });
+        expect(items.length).toBeGreaterThanOrEqual(2000);
+        expect(moves).toBeLessThan(10 * 2000);
+      },
+    );
+  });
+
   it('stream does not leave an unhandled rejection when only textStream is consumed', async () => {
     const unhandled: unknown[] = [];
     const listener = (reason: unknown) => {

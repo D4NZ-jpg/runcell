@@ -139,6 +139,11 @@ export type EngineEvent = PiEngineEvent;
  * throwing callback is swallowed and never affects the run.
  */
 export interface AgentEvents {
+  /**
+   * A text delta. With this callback, a run without a `schema` fails when the
+   * provider connection drops after text. Without it, `run()` repeats the
+   * request.
+   */
   onText?: (text: string) => void;
   onToolCall?: (call: ToolCallEvent) => void;
   onToolResult?: (result: ToolResultEvent) => void;
@@ -306,7 +311,12 @@ export interface RunOptionsBase<W extends string = string> {
   thread?: Thread;
   /** Per-run lifecycle callbacks, invoked in addition to the agent-level ones. */
   events?: AgentEvents;
-  /** Resume a previous session by id. */
+  /**
+   * Id for this run's session and sandbox. With a `thread` that has a stored
+   * continuation, the run resumes the sandbox with this id. On Vercel, it
+   * creates an empty one if that sandbox no longer exists. Use one id for one
+   * run at a time.
+   */
   sessionId?: string;
   /** Abort signal to cancel the run. */
   signal?: AbortSignal;
@@ -448,6 +458,10 @@ export interface UIMessageStreamOptions {
    * payloads and generic error text, so the UI shows which tool ran but
    * not its data; `false` hides tool activity entirely. A record applies a policy per tool name
    * (`true`, `'names-only'`, or `false`); unlisted tools default to `true`.
+   *
+   * The page images of the built-in `readPdfPages` tool are replaced by a
+   * short text, because chat clients post tool outputs back on every later
+   * turn. List the tool to send them: `{ readPdfPages: true }`.
    */
   sendTools?: boolean | 'names-only' | Record<string, boolean | 'names-only'>;
   /**

@@ -50,7 +50,7 @@ takes these options:
 | `tablePrefix`     | `runcell_concurrency` | Table prefix of at most 54 characters. It can include a schema name.       |
 | `ensureSchema`    | `true`                | Create the tables on first use.                                            |
 | `leaseTtlMs`      | `30000`               | How long a slot stays valid without renewal.                               |
-| `pollIntervalMs`  | `100`                 | How often a waiting request checks for a slot.                             |
+| `pollIntervalMs`  | `100`                 | How often a worker checks for slots for its waiting requests.              |
 | `queueEntryTtlMs` | `15000`               | How long a waiting request stays in the queue without a check.             |
 | `onConflict`      | `'reject'`            | `'replace'` writes over different stored limits, for a coordinated change. |
 
@@ -63,14 +63,39 @@ takes these options:
 - The limiter holds no transaction or connection while a request waits or
   while a provider request runs.
 - Only one worker at a time allocates. The other workers use `SKIP LOCKED`
-  and examine only their own queue entry.
+  and examine only their own queue entries.
+- One check covers all requests that wait on the same limiter object.
+- A released slot goes to the next request in the shared queue, in any
+  worker. If that request waits on the limiter object that released the
+  slot, it gets the slot without a check.
+- A check that grants no slot commits without a wait for the disk
+  (`synchronous_commit = off` for that transaction). A database crash can
+  lose such a check, but never a granted slot.
 - Slot expiry and wait deadlines use database time.
 - After a worker crashes, its slots come back after `leaseTtlMs`. The
-  limiter removes its queue entries after `queueEntryTtlMs`.
+  limiter removes its queue entries after at most 1.1 times
+  `queueEntryTtlMs`.
 - The limiter uses no session state. Thus, transaction-mode poolers such
   as PgBouncer work.
-- A database error rejects the operation. RunCell then fails the run
-  closed with `ConcurrencyLimiterError`.
+- A database error rejects the operation. A waiting request rejects when
+  two checks in a row fail. RunCell then fails the run closed with
+  `ConcurrencyLimiterError`.
+- If the database does not answer, a request that is already in the queue
+  still ends when it is cancelled or when its wait limit passes. It can end
+  late by up to `pollIntervalMs` plus the lesser of `leaseTtlMs` and
+  `queueEntryTtlMs`. A request that is not in the queue yet waits for the
+  database.
+- While the database does not answer, the limiter uses up to two connections
+  for each request that waited: one for a check and one for its
+  cancellation.
+- If a stopped worker holds the limiter's row lock, new requests, released
+  slots and cancelled requests wait for that lock, and each one holds a
+  connection. A run that reaches its `timeoutMs` counts as a cancelled
+  request. When the `maxWaitMs` of a queued request passes, its cancellation
+  stops after 250 ms without the lock. If a worker gives that request a slot
+  at the same time, the slot can stay idle until its lease ends
+  (`leaseTtlMs`). If your application must always get a connection, give the
+  limiter its own pool.
 
 ## Migrations
 
@@ -117,9 +142,9 @@ RUNCELL_PG_TEST_URL=postgres://user:pass@localhost:5432/db npm test
 
 ## Database load
 
-Each waiting request runs one short transaction at each poll. Thus, the
-load is approximately the number of waiting requests divided by
-`pollIntervalMs`. With 200 waiting requests, a test measured about 1,800
-commits per second at the default 100 ms, and about 400 at 500 ms.
+Each limiter object with waiting requests runs one short transaction at
+each poll. Thus, the load is approximately the number of these limiter
+objects divided by `pollIntervalMs`. It does not increase with the number
+of waiting requests in a worker.
 
 See the [concurrency guide](https://runcell.run/concurrency).

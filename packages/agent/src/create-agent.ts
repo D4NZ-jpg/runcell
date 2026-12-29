@@ -1,7 +1,8 @@
-import type {
-  ExtensionFactory,
-  PiThinkingLevel,
-  PiTransport,
+import {
+  FifoQueue,
+  type ExtensionFactory,
+  type PiThinkingLevel,
+  type PiTransport,
 } from '@local/harness-pi-raw';
 import { normalizeCredentials, type CredentialPlan } from './credentials.js';
 import type { ConcurrencyOptions } from './concurrency.js';
@@ -500,7 +501,7 @@ function createAsyncQueue<T>(): {
   close: () => void;
   iterable: AsyncIterable<T>;
 } {
-  const buffer: T[] = [];
+  const buffer = new FifoQueue<T>();
   const pending: ((result: IteratorResult<T>) => void)[] = [];
   let done = false;
 
@@ -512,7 +513,7 @@ function createAsyncQueue<T>(): {
     if (resolve) {
       resolve({ value, done: false });
     } else {
-      buffer.push(value);
+      buffer.enqueue(value);
     }
   };
 
@@ -529,7 +530,7 @@ function createAsyncQueue<T>(): {
   const iterable: AsyncIterable<T> = {
     [Symbol.asyncIterator]: () => ({
       next: (): Promise<IteratorResult<T>> => {
-        const next = buffer.shift();
+        const next = buffer.dequeue();
         if (next !== undefined) {
           return Promise.resolve({ value: next, done: false });
         }

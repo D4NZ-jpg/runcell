@@ -7,6 +7,7 @@ import type {
   ResourceLoader,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
+import { randomUUID } from 'node:crypto';
 import { mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -39,6 +40,7 @@ import {
 import { getPiTerminalError, parseNativeEvent } from './pi-events';
 import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
+import type { PiFileMutations } from './pi-file-mutations';
 import { createPiPathMapper, isInsidePath } from './pi-paths';
 import { createPiRemoteOps, type PiRemoteOps } from './pi-remote-ops';
 import {
@@ -152,10 +154,27 @@ interface PiProviderGateTarget {
     onRequest: PiSessionSettings['onProviderRequest'],
     onEngineEvent: PiSessionSettings['onEngineEvent'],
     onResponse: PiSessionSettings['onProviderResponse'],
+    onTextDropped: PiSessionSettings['onTextDropped'],
   ) => boolean;
 }
 
+const PI_UNFINISHED_TURN: unique symbol = Symbol('runcell.pi.unfinished-turn');
+
+interface PiTurnSource {
+  readonly [PI_UNFINISHED_TURN]: () => Promise<void> | undefined;
+}
+
+/**
+ * Settles when the Pi turn of this session ends; undefined when no turn is
+ * running. Destroying a session does not end its turn: an extension tool that
+ * ignores the abort keeps running in this process.
+ */
+export function getUnfinishedPiTurn(session: object): Promise<void> | undefined {
+  return (session as Partial<PiTurnSource>)[PI_UNFINISHED_TURN]?.();
+}
+
 type PiHarnessSession = HarnessV1Session &
+  PiTurnSource &
   PiSessionUsageSource &
   PiProviderGateTarget;
 
@@ -262,6 +281,13 @@ interface HostRootState {
 }
 const hostRootStates = new Map<string, HostRootState>();
 const hostRootRemovals = new Map<string, Promise<void>>();
+
+/*
+ * Orders the file edits of all sessions in this process. Not part of
+ * `HostRootState`: runs with one session id can use separate sandboxes, and a
+ * write in progress can outlive the last lease.
+ */
+const fileMutations: PiFileMutations = new Map();
 
 function acquireHostRootLease(hostRoot: string): {
   state: HostRootState;
@@ -373,8 +399,21 @@ export interface PiSessionSettings {
 
   readonly extensionFactories?: ReadonlyArray<ExtensionFactory>;
 
+  /**
+   * Config and skill files read from the sandbox at once for the host mirror.
+   * Default: 1.
+   */
+  readonly maxConcurrentReads?: number;
+
   /** Activate every registered Pi tool after the raw SDK session starts. */
   readonly activateAllExtensionTools?: boolean;
+
+  /**
+   * Let the grep tool search the first files alone and skip the rest when they
+   * fill its limit. Set it only when the sandbox runs just-bash's own grep: the
+   * result depends on that grep's file order.
+   */
+  readonly stopGrepEarly?: boolean;
 
   /**
    * Admission gate for every provider request in the session. Cache warming
@@ -390,6 +429,14 @@ export interface PiSessionSettings {
    * not every transport reports responses.
    */
   readonly onProviderResponse?: (response: PiProviderResponse) => void;
+  /**
+   * Called when a request failed after it streamed text and Pi is about to
+   * repeat it, with the ids of the text parts it streamed. `replace` lets Pi
+   * go on: the host leaves these parts out, and the next answer takes their
+   * place. `fail` ends the turn with the error before another request.
+   * Defaults to `fail`.
+   */
+  readonly onTextDropped?: (textIds: readonly string[]) => 'replace' | 'fail';
 }
 
 export interface CreatePiSessionInput {
@@ -542,8 +589,6 @@ export async function createPiSession(
     SessionManager,
     SettingsManager,
   } = pi;
-  // The first load takes seconds and cannot be interrupted.
-  input.abortSignal?.throwIfAborted();
   if (input.isResume) {
     const key = parkKey(input.sessionId, input.resumeSessionFileName);
     const parkedSession = parkedPiSessions.get(key);
@@ -554,6 +599,7 @@ export async function createPiSession(
         input.settings.onProviderRequest,
         input.settings.onEngineEvent,
         input.settings.onProviderResponse,
+        input.settings.onTextDropped,
       )
     ) {
       // Built without a gate; it cannot admit this run's requests.
@@ -590,19 +636,30 @@ export async function createPiSession(
   const hostAgentDir = input.settings.agentDir
     ? path.resolve(input.settings.agentDir)
     : path.join(hostRoot, 'agent');
-  const hostSessionDir = path.join(hostRoot, 'sessions');
+  // Live sessions can share `hostRoot` and continue copies of one journal, so
+  // each one appends to its own.
+  const liveSessionId = randomUUID();
+  const hostSessionDir = path.join(hostRoot, 'sessions', liveSessionId);
   const {
     state: hostRootState,
     ready: hostRootReady,
     release: releaseHostRoot,
   } =
     acquireHostRootLease(hostRoot);
+  const releaseHostDirs = async () => {
+    try {
+      await rm(hostSessionDir, { recursive: true, force: true });
+    } finally {
+      await releaseHostRoot();
+    }
+  };
   // Read per request: a parked session can be handed a new run's gate.
   const gateHolder = {
     current: input.settings.providerRequestGate,
     onRequest: input.settings.onProviderRequest,
     onEngineEvent: input.settings.onEngineEvent,
     onResponse: input.settings.onProviderResponse,
+    onTextDropped: input.settings.onTextDropped,
   };
 
   // Pi runs in this host process but must behave as though it lives in the
@@ -631,6 +688,9 @@ export async function createPiSession(
       sandbox,
       sandboxWorkDir: input.sessionWorkDir,
       hostWorkDir,
+      ...(input.settings.maxConcurrentReads !== undefined
+        ? { maxConcurrentReads: input.settings.maxConcurrentReads }
+        : {}),
       onChange: () => {
         hostRootState.mirrorVersion += 1;
       },
@@ -836,7 +896,7 @@ export async function createPiSession(
     // patches or host tmpdir behind. A caller-supplied `agentDir` outside
     // `hostRoot` is intentionally left in place.
     workspaceVfs.unmount();
-    await releaseHostRoot().catch(() => {});
+    await releaseHostDirs().catch(() => {});
     throw error;
   }
   const {
@@ -863,6 +923,8 @@ export async function createPiSession(
    * a new one, so the loader must reload before the next build.
    */
   let boundExtensionRuntime: object | undefined;
+  /** The journal Pi appends to, and the name of its copy in the sandbox. */
+  let hostSessionFile: string | undefined;
   let sessionFileName: string | undefined;
   let stopped = false;
   /*
@@ -884,7 +946,8 @@ export async function createPiSession(
    * `PI_SILENT_TURN_ABORT_REASON`. The structured-result tool raises it from
    * inside its own execute and the host submits that tool's result right
    * after, so waiting host tools must keep waiting instead of settling as
-   * aborted, or the journal records the submission as a failed call.
+   * aborted, or the journal records the submission as a failed call. Parking
+   * the session clears it: the run is over, so waiting edits must not start.
    */
   let silentAbort = false;
   /*
@@ -906,6 +969,8 @@ export async function createPiSession(
   // Emit channel set at the start of every doPromptTurn and cleared on end.
   let currentEmit: ((part: HarnessV1StreamPart) => void) | undefined;
   let translatorState: PiTranslatorState | undefined;
+  /** Text parts that the current response of the model streamed. */
+  let attemptTextIds: string[] = [];
   let activeTurn: Promise<void> | undefined;
   /*
    * Compaction parts produced while no turn is active. Pi's `compact()` aborts
@@ -920,6 +985,12 @@ export async function createPiSession(
   const remoteOps = createPiRemoteOps({
     sandbox,
     paths,
+    fileMutations,
+    sandboxId:
+      'id' in input.sandboxSession ? input.sandboxSession.id : hostRoot,
+    settleOnAbort: () => !silentAbort,
+    isStopped: () => stopped,
+    stopGrepEarly: input.settings.stopGrepEarly === true,
     onFileChange: (event, relPath) => {
       currentEmit?.({ type: 'file-change', event, path: relPath });
     },
@@ -958,11 +1029,11 @@ export async function createPiSession(
   }
 
   async function persistSessionFile(): Promise<void> {
-    if (!sessionFileName) return;
+    if (!hostSessionFile || !sessionFileName) return;
     await persistSessionFileToSandbox({
       sandbox,
       sessionWorkDir: input.sessionWorkDir,
-      hostSessionDir,
+      hostSessionFile,
       sessionFileName,
       keepCompactedToolResults: input.settings.keepCompactedToolResults,
     });
@@ -987,7 +1058,7 @@ export async function createPiSession(
         // mount point, so a failed dispose must not leave it mounted.
         piSession = undefined;
         workspaceVfs.unmount();
-        await releaseHostRoot();
+        await releaseHostDirs();
       }
     })();
     return localTeardown;
@@ -1120,10 +1191,10 @@ export async function createPiSession(
 
     // SessionManager: open the resumed file on the first build of a resumed
     // session; create fresh otherwise.
-    const sessionManager =
-      isFirstBuild && resumeSessionFilePath
+    const resumedSessionFile = isFirstBuild ? resumeSessionFilePath : undefined;
+    const sessionManager = resumedSessionFile
         ? SessionManager.open(
-            resumeSessionFilePath,
+            resumedSessionFile,
             hostSessionDir,
             sessionWorkDir,
           )
@@ -1160,13 +1231,15 @@ export async function createPiSession(
     }
     piSession = session;
 
-    // Pick up the actual session file path so doStop can persist it. Pi
-    // 0.77 emits `.jsonl` files; older builds used `.json`. Persist the
-    // basename verbatim — including the extension — so the resume path can
-    // round-trip it without guessing the extension.
-    const candidatePath = sessionManager.getSessionFile();
-    if (candidatePath) {
-      sessionFileName = path.basename(candidatePath);
+    // Pick up the actual session file path so doStop can persist it. A resumed
+    // session keeps its name verbatim, including the extension. Pi names a new
+    // file by time and session id, which two sessions of one conversation can
+    // share, so a new session gets a unique name in the sandbox.
+    hostSessionFile = sessionManager.getSessionFile();
+    if (hostSessionFile) {
+      sessionFileName = resumedSessionFile
+        ? path.basename(hostSessionFile)
+        : `${liveSessionId}.jsonl`;
     }
 
     translatorState = createPiTranslatorState({
@@ -1184,7 +1257,20 @@ export async function createPiSession(
       if (event.type === 'tool_execution_end' && event.toolCallId) {
         dropUnusedEarlyToolResult(event.toolCallId);
       }
+      if (
+        event.type === 'message_start' &&
+        event.message?.role === 'assistant'
+      ) {
+        attemptTextIds = [];
+      }
       for (const part of translatePiEvent(event, translatorState)) {
+        if (
+          part.type === 'text-delta' &&
+          part.delta &&
+          !attemptTextIds.includes(part.id)
+        ) {
+          attemptTextIds.push(part.id);
+        }
         if (currentEmit) {
           currentEmit(part);
         } else if (part.type === 'compaction') {
@@ -1284,11 +1370,6 @@ export async function createPiSession(
 
     const turnPromise = (async () => {
       let terminalError: string | undefined;
-      // Text deltas are already with the consumer and cannot be retracted, so
-      // once a failed attempt has streamed any, a retry cannot save the turn:
-      // its result would be the partial text followed by the full answer.
-      let attemptStreamedText = false;
-      let failedAttemptStreamedText = false;
       const session = piSession!;
 
       // We subscribed in rebuild, but the translator may need to detect
@@ -1306,15 +1387,6 @@ export async function createPiSession(
         ) {
           void session.abort().catch(() => {});
         }
-        if (ev.type === 'message_start' && ev.message?.role === 'assistant') {
-          attemptStreamedText = false;
-        } else if (
-          ev.type === 'message_update' &&
-          ev.assistantMessageEvent?.type === 'text_delta' &&
-          ev.assistantMessageEvent.delta
-        ) {
-          attemptStreamedText = true;
-        }
         if (ev.type === 'auto_retry_start') {
           // Pi is retrying the attempt whose `stopReason: 'error'` we just
           // latched. The retry's own `message_end` / `auto_retry_end` decides
@@ -1322,8 +1394,23 @@ export async function createPiSession(
           // Reasoning and tool calls do not block this: a partial reasoning
           // block is closed on its own and never reaches the result text, and
           // Pi runs no tools from a failed message.
-          failedAttemptStreamedText ||= attemptStreamedText;
-          if (!failedAttemptStreamedText) terminalError = undefined;
+          // Text is different: the host already has it, and the retry answers
+          // from the start.
+          const textIds = attemptTextIds;
+          attemptTextIds = [];
+          if (
+            textIds.length > 0 &&
+            gateHolder.onTextDropped?.(textIds) !== 'replace'
+          ) {
+            // Pi begins its wait right after this event. `abort()` also stops
+            // the compaction and the queued messages that Pi would send after
+            // `abortRetry()`. The error latched above ends the turn.
+            queueMicrotask(() => {
+              void session.abort().catch(() => {});
+            });
+            return;
+          }
+          terminalError = undefined;
           return;
         }
         if (ev.type === 'auto_retry_end' && ev.success === false) {
@@ -1491,11 +1578,13 @@ export async function createPiSession(
   const sessionImpl: PiHarnessSession = {
     sessionId: input.sessionId,
     [PI_SESSION_USAGE_TOTALS]: () => ({ ...sessionUsageTotals }),
+    [PI_UNFINISHED_TURN]: () => activeTurn,
     [PI_REPLACE_PROVIDER_GATE]: (
       gate,
       onRequest,
       onEngineEvent,
       onResponse,
+      onTextDropped,
     ) => {
       if (
         (gate && !gated) ||
@@ -1508,6 +1597,7 @@ export async function createPiSession(
       gateHolder.onRequest = onRequest;
       gateHolder.onEngineEvent = onEngineEvent;
       gateHolder.onResponse = onResponse;
+      gateHolder.onTextDropped = onTextDropped;
       return true;
     },
     isResume: input.isResume,
@@ -1595,6 +1685,7 @@ export async function createPiSession(
 
     doDetach: async (): Promise<HarnessV1ResumeSessionState> => {
       if (activeTurn != null || pendingToolResults.size > 0) {
+        silentAbort = false;
         parkPiSession(parkKey(input.sessionId, sessionFileName), sessionImpl);
         // The parked in-process session is the authoritative continuation path
         // while the live turn is waiting on host input. Persistence is only a
@@ -1615,6 +1706,7 @@ export async function createPiSession(
         throw new Error('Pi session has been stopped.');
       }
       if (activeTurn != null && pendingToolResults.size > 0) {
+        silentAbort = false;
         parkPiSession(parkKey(input.sessionId, sessionFileName), sessionImpl);
         // While waiting on host input, the live parked session is the
         // authoritative same-process continuation path. The sandbox copy
@@ -1799,30 +1891,67 @@ function formatReadOutput(input: {
   return truncation.content;
 }
 
+type TailTruncation = ReturnType<PiTruncation['truncateTail']>;
+
+/** Which part of `output` its cut tail shows. */
+function describeTail(
+  { formatSize }: PiTruncation,
+  output: string,
+  truncation: TailTruncation,
+): string {
+  const firstShown = truncation.totalLines - truncation.outputLines + 1;
+  if (truncation.lastLinePartial) {
+    // Blank lines may follow the cut line, so look it up by number.
+    const cutLine = output.split('\n')[firstShown - 1] ?? '';
+    return `last ${formatSize(truncation.outputBytes)} of line ${firstShown} (line is ${formatSize(Buffer.byteLength(cutLine, 'utf8'))})`;
+  }
+  const lines = `lines ${firstShown}-${truncation.totalLines} of ${truncation.totalLines}`;
+  return truncation.truncatedBy === 'lines'
+    ? lines
+    : `${lines} (${formatSize(truncation.maxBytes)} limit)`;
+}
+
 /*
  * Pi's stock `bash` contract: keep the tail (errors and final results live
- * there) and tell the model what was cut. The exit-code suffix stays after the
- * notice so it is never truncated away.
+ * there) and tell the model what was cut. Stderr comes after stdout, so a
+ * common tail could be all progress output and lose the result: when both
+ * have text, each keeps its own tail, of half the caps or what the other
+ * leaves. The exit-code suffix stays after the notice so it is never
+ * truncated away.
  */
 function formatBashOutput(
-  { DEFAULT_MAX_BYTES, formatSize, truncateTail }: PiTruncation,
-  output: string,
+  pi: PiTruncation,
+  { stdout, stderr }: { stdout: string; stderr: string },
   exitCode: number | null,
 ): string {
-  const truncation = truncateTail(output);
-  let text = truncation.content;
-  if (truncation.truncated) {
-    const firstShown = truncation.totalLines - truncation.outputLines + 1;
-    const lastShown = truncation.totalLines;
-    const summary = `Output was ${formatSize(truncation.totalBytes)}; if the command is safe to repeat, rerun with head/tail/grep to see other parts.`;
-    if (truncation.lastLinePartial) {
-      // Blank lines may follow the cut line, so look it up by number.
-      const cutLine = output.split('\n')[firstShown - 1] ?? '';
-      text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${firstShown} (line is ${formatSize(Buffer.byteLength(cutLine, 'utf8'))}). ${summary}]`;
-    } else if (truncation.truncatedBy === 'lines') {
-      text += `\n\n[Showing lines ${firstShown}-${lastShown} of ${truncation.totalLines}. ${summary}]`;
+  const output = `${stdout}${stderr}`;
+  const whole = pi.truncateTail(output);
+  let text = whole.content;
+  if (whole.truncated) {
+    const summary = `Output was ${pi.formatSize(whole.totalBytes)}; if the command is safe to repeat, rerun with head/tail/grep to see other parts.`;
+    if (stdout.trim() === '' || stderr.trim() === '') {
+      text += `\n\n[Showing ${describeTail(pi, output, whole)}. ${summary}]`;
     } else {
-      text += `\n\n[Showing lines ${firstShown}-${lastShown} of ${truncation.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). ${summary}]`;
+      const tailBeside = (own: string, other: string) => {
+        const { totalBytes, totalLines } = pi.truncateTail(other);
+        const tail = pi.truncateTail(own, {
+          maxBytes: Math.max(
+            pi.DEFAULT_MAX_BYTES / 2,
+            pi.DEFAULT_MAX_BYTES - totalBytes,
+          ),
+          maxLines: Math.max(
+            pi.DEFAULT_MAX_LINES / 2,
+            pi.DEFAULT_MAX_LINES - totalLines,
+          ),
+        });
+        const shown = tail.truncated
+          ? `showing ${describeTail(pi, own, tail)}`
+          : 'complete';
+        return { content: tail.content, shown };
+      };
+      const out = tailBeside(stdout, stderr);
+      const err = tailBeside(stderr, stdout);
+      text = `${out.content}\n\n[stdout: ${out.shown}.]\n\n${err.content}\n\n[stderr: ${err.shown}. ${summary}]`;
     }
   }
   return `${text}${exitCode != null ? `\n\n(exit ${exitCode})` : ''}`.trim();
@@ -1920,8 +2049,12 @@ function buildBuiltinToolDefinition(input: {
           file_path: Type.String(),
           content: Type.String(),
         }),
-        async execute(_toolCallId, params) {
-          await input.remoteOps.writeFile(params.file_path, params.content);
+        async execute(_toolCallId, params, signal) {
+          await input.remoteOps.writeFile(
+            params.file_path,
+            params.content,
+            signal,
+          );
           return asPiToolResult(`Wrote ${params.file_path}`);
         },
       });
@@ -1935,11 +2068,12 @@ function buildBuiltinToolDefinition(input: {
           old_string: Type.String(),
           new_string: Type.String(),
         }),
-        async execute(_toolCallId, params) {
+        async execute(_toolCallId, params, signal) {
           await input.remoteOps.editFile(
             params.file_path,
             params.old_string,
             params.new_string,
+            signal,
           );
           return asPiToolResult(`Edited ${params.file_path}`);
         },
@@ -1948,7 +2082,7 @@ function buildBuiltinToolDefinition(input: {
       return defineTool({
         name: 'bash',
         label: 'bash',
-        description: `Execute a shell command. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If you will need all of a long output, redirect it to a file under /tmp and page through that with head/tail/sed.`,
+        description: `Execute a shell command. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first); when both are long, the end of each is kept. If you will need all of a long output, redirect it to a file under /tmp and page through that with head/tail/sed.`,
         parameters: Type.Object({
           command: Type.String(),
           timeout: Type.Optional(
@@ -1956,18 +2090,19 @@ function buildBuiltinToolDefinition(input: {
           ),
         }),
         async execute(_toolCallId, params, signal) {
-          const chunks: Buffer[] = [];
+          const output = { stdout: '', stderr: '' };
           const result = await input.remoteOps.exec(params.command, '.', {
-            onData(data) {
-              chunks.push(data);
+            onData(data, stream) {
+              output[stream] = data.toString('utf8');
             },
             ...(signal ? { signal } : {}),
             ...(typeof params.timeout === 'number'
               ? { timeout: params.timeout }
               : {}),
           });
-          const out = Buffer.concat(chunks).toString('utf8');
-          return asPiToolResult(formatBashOutput(input.pi, out, result.exitCode));
+          return asPiToolResult(
+            formatBashOutput(input.pi, output, result.exitCode),
+          );
         },
       });
     case 'grep':

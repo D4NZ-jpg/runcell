@@ -57,7 +57,11 @@ import {
   createVirtualSandbox,
   getSandboxInternals,
 } from './sandbox-handle.js';
-import { createSandboxProvider, type SandboxProvider } from './sandbox.js';
+import {
+  createSandboxProvider,
+  type SandboxOption,
+  type SandboxProvider,
+} from './sandbox.js';
 
 const config: ResolvedAgentConfig = {
   model: 'anthropic/test',
@@ -139,5 +143,19 @@ describe('resolveRunSandbox', () => {
     });
     expect(provider.providerId).toBe('host-sandbox');
     expect(sessionId).toBe('run-123');
+  });
+
+  it('stops grep early only in the virtual sandbox', () => {
+    const provider = createSandboxProvider({ type: 'virtual' });
+    const stopGrepEarly = (sandbox: SandboxOption): boolean =>
+      resolveRunSandbox({ config, runOptions: { prompt: 'go', sandbox } })
+        .stopGrepEarly;
+    expect(stopGrepEarly('virtual')).toBe(true);
+    expect(stopGrepEarly({ type: 'virtual' })).toBe(true);
+    expect(
+      stopGrepEarly({ type: 'host', rootDir: '/tmp', isolation: 'external' }),
+    ).toBe(false);
+    expect(stopGrepEarly({ type: 'vercel' })).toBe(false);
+    expect(stopGrepEarly({ type: 'custom', provider })).toBe(false);
   });
 });

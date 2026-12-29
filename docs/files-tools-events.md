@@ -201,12 +201,22 @@ const agent = createAgent({
 | `onCredentialFallback` | a credentials chain moves to its next source, or a pool moves the run to another login, with `from`, `to`, and `cause`                                     |
 | `onCredentialSelected` | a credential pool lends a login to the run, with `runId`, `parentRunId`, `provider`, `attempt`, `account`, and for a move the `previous` account and cause |
 
+`onFileChange` fires before the `onToolResult` of the `write` or `edit` that
+changed the file, and before `onFinish`. On a `vercel` sandbox, or a `custom` one
+with `maxConcurrentFileCalls` above 1, runcell reads changed files back while the
+model goes on. There, `onFileChange` and the tool results after it can arrive
+later than the text and tool calls that follow them.
+
+`onText` also decides what happens when the provider connection drops in the
+middle of an answer: see [streaming errors](./streaming.md#errors).
+
 ### Output limits of the builtin tools
 
 The builtin `read` and `bash` tools return at most 2000 lines or 50 KB per call,
 whichever comes first. `read` keeps the start and accepts `offset` and `limit`
-to page through the rest. `bash` keeps the end. `grep` cuts each match line at
-500 characters. A trailing notice tells the model what was cut.
+to page through the rest. `bash` keeps the end, of stdout and of stderr when
+both have text. `grep` cuts each match line at 500 characters. A trailing notice
+tells the model what was cut.
 
 `onToolResult`, `result.toUIMessageStream()`, and other tool-output consumers
 receive the same cut text as the model, not the full output. To get a whole file
@@ -250,6 +260,9 @@ this boundary.
 
 - `type: 'retry'`: `phase` (`scheduled` or `finished`), `source` (`turn` or
   `summary`), and available `attempt`, `maxAttempts`, `delayMs`, and `success`.
+  A `scheduled` retry is not always sent: when the connection drops after text
+  that `stream()` or `onText` has already passed on, `finished` follows with
+  `success: false`.
 - `type: 'compaction'`: `phase` (`start` or `end`), `reason` (`manual`,
   `threshold`, or `overflow`), and available `aborted`, `willRetry`, and
   `tokensBefore`.

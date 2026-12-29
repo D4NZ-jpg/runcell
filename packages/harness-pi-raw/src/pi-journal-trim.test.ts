@@ -215,8 +215,11 @@ describe('trimCompactedToolResults', () => {
     const kept = session.appendMessage(user('two'));
     session.appendCompaction('summary', kept, 1000);
     const journal = journalOf(session);
-    const hostSessionDir = mkdtempSync(path.join(scratch, 'stored-'));
-    writeFileSync(path.join(hostSessionDir, 'session.jsonl'), journal);
+    const hostSessionFile = path.join(
+      mkdtempSync(path.join(scratch, 'stored-')),
+      'session.jsonl',
+    );
+    writeFileSync(hostSessionFile, journal);
     const stored: Uint8Array[] = [];
 
     await persistSessionFileToSandbox({
@@ -227,7 +230,7 @@ describe('trimCompactedToolResults', () => {
         },
       } as unknown as Experimental_SandboxSession,
       sessionWorkDir: '/workspace',
-      hostSessionDir,
+      hostSessionFile,
       sessionFileName: 'session.jsonl',
       ...setting,
     });

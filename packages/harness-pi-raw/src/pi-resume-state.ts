@@ -31,12 +31,11 @@ const PI_SESSIONS_DIR = '.pi-sessions';
 export async function persistSessionFileToSandbox(args: {
   readonly sandbox: Experimental_SandboxSession;
   readonly sessionWorkDir: string;
-  readonly hostSessionDir: string;
+  readonly hostSessionFile: string;
   readonly sessionFileName: string;
   readonly keepCompactedToolResults?: boolean;
 }): Promise<void> {
-  const hostPath = path.join(args.hostSessionDir, args.sessionFileName);
-  const journal = await readFile(hostPath);
+  const journal = await readFile(args.hostSessionFile);
   const content =
     args.keepCompactedToolResults === false
       ? trimCompactedToolResults(journal)

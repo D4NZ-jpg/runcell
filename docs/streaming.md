@@ -61,6 +61,11 @@ const runtime = useChatRuntime(); // default transport posts to /api/chat
 const { messages } = useChat();
 ```
 
+`signal: req.signal` stops the run when the user presses stop or closes the
+page. Without it, the run continues to the end, and you pay for the whole
+answer. Leave it out only if the run should finish in the background, for
+example to save its `result`.
+
 The stream carries text and reasoning deltas, tool calls and results, step
 boundaries per model turn, and a final `finish` chunk whose
 `messageMetadata` includes the run's `usage`, so the UI can show per-message
@@ -113,6 +118,25 @@ its tools.
 npm install pdfjs-dist @napi-rs/canvas   # enables readPdfPages
 ```
 
+The model, `onToolResult`, and threads get the page images. UI message streams
+send a short text with the type and size of each image instead, because chat
+clients post every tool output back on each later turn, and runcell does not
+read it there. To show the pages in your UI, list the tool:
+
+```ts
+return agent
+  .stream({ messages, signal: req.signal })
+  .toUIMessageStreamResponse({
+    sendTools: { readPdfPages: true }, // unlisted tools still stream in full
+  });
+```
+
+`sendTools: true` alone does not send the page images. Only the
+`readPdfPages: true` entry does.
+
+Images from your own tools are always sent. To keep them off the wire, use
+`'names-only'` for that tool.
+
 ### Wire-level controls
 
 `toUIMessageStreamResponse` and `toUIMessageStream` accept options mirroring
@@ -121,21 +145,23 @@ frontend is not redaction, because anything sent is visible in the browser's
 network inspector.
 
 ```ts
-return agent.stream({ messages }).toUIMessageStreamResponse({
-  sendReasoning: false, // keep the model's thinking server-side
-  sendTools: {
-    queryBilling: false, // hidden entirely
-    weather: 'names-only', // tool shown, input/output sent as null
-    // unlisted tools stream in full
-  },
-  onError: error => 'Something went wrong.', // optional; masked by default
-});
+return agent
+  .stream({ messages, signal: req.signal })
+  .toUIMessageStreamResponse({
+    sendReasoning: false, // keep the model's thinking server-side
+    sendTools: {
+      queryBilling: false, // hidden entirely
+      weather: 'names-only', // tool shown, input/output sent as null
+      // unlisted tools stream in full, except `readPdfPages` images
+    },
+    onError: error => 'Something went wrong.', // optional; masked by default
+  });
 ```
 
 | Option          | Default                         | Description                                                                                           |
 | --------------- | ------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | `sendReasoning` | `true`                          | Stream reasoning deltas to the client.                                                                |
-| `sendTools`     | `true`                          | `true`, `false`, `'names-only'`, or a per-tool record of those values.                                |
+| `sendTools`     | `true`                          | `true`, `false`, `'names-only'`, or a per-tool record. `true` leaves out `readPdfPages` images.       |
 | `onError`       | masked (`"An error occurred."`) | Maps failed runs and visible tool failures to error text. Server error details never leak by default. |
 
 Failed tools emit `tool-output-error` with their call ID, so the UI can finish
@@ -156,7 +182,7 @@ For a custom protocol, `textStream` maps directly onto a web-standard
 ```ts
 export async function POST(req: Request): Promise<Response> {
   const { prompt } = await req.json();
-  const { textStream, result } = agent.stream({ prompt });
+  const { textStream, result } = agent.stream({ prompt, signal: req.signal });
 
   const encoder = new TextEncoder();
   const body = new ReadableStream<Uint8Array>({
@@ -202,6 +228,19 @@ See [Files, tools, and events](./files-tools-events.md) for the full list.
 If the run fails, `textStream` still ends normally and `result` rejects with
 the same failure object delivered to `onError`. Handle errors where you `await
 result`; a `try`/`catch` around only the `for await` loop is not enough.
+
+When the connection to the provider drops in the middle of an answer, the text
+that already streamed cannot be taken back. A run whose text is read, through
+`stream()` or `onText`, then fails instead of repeating the request. A `run()`
+without `onText` repeats the request, and the new answer replaces the partial
+text. A run with a `schema` repeats the request in both cases,
+because its result is the submitted value; the partial text is not in
+`result.text`, but a text stream shows it before the new answer.
+
+Pi extensions do not change this. They receive the partial text, then its
+`message_end` with `stopReason: 'error'`, and then the new message. An extension
+that forwards text to a user must discard the partial text at that point.
+
 Use `getRunUsage(error)` to discover reconciled token and cost usage on
 failures after a session starts, and the usage of retried attempts on a
 credential or extension failure raised after a credential fallback. Option
