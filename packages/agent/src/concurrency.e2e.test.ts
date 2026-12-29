@@ -844,6 +844,39 @@ describe('login reads (end to end)', { timeout: 30_000 }, () => {
   }
 
   it.each([
+    { reads: 'past', wrapper: {}, key: 'login', isShared: true },
+    {
+      reads: 'through',
+      wrapper: { readShared: undefined },
+      key: 'tenant:login',
+      isShared: false,
+    },
+  ])(
+    'a run reads $reads the `withLock` of a wrapper with $wrapper',
+    async ({ wrapper, key, isShared }) => {
+      const { reads, store } = countingStore();
+      const agent = createAgent({
+        model: 'fake/model',
+        credentials: {
+          type: 'shared',
+          key: 'login',
+          store: {
+            ...store,
+            withLock: (name, fn) => store.withLock(`tenant:${name}`, fn),
+            ...wrapper,
+          },
+        },
+        pi: { extensions: [fakeProvider(() => ({ text: 'done' }))] },
+      });
+      await expect(agent.run({ prompt: 'go' })).resolves.toMatchObject({
+        text: 'done',
+      });
+      expect(reads.length).toBeGreaterThan(0);
+      expect(reads).toEqual(reads.map(() => ({ key, isShared })));
+    },
+  );
+
+  it.each([
     { source: 'pool', agentLimit: false, accountLimit: false },
     { source: 'pool', agentLimit: true, accountLimit: false },
     { source: 'pool', agentLimit: false, accountLimit: true },

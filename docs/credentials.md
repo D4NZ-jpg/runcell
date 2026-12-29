@@ -262,9 +262,19 @@ wait for a `withLock` call in progress for the key, in any process: a provider
 may refuse the old token as soon as a refresh starts. If it returns
 `undefined`, runcell reads again with `withLock`. The Postgres store has it.
 
+A wrapper made with `{ ...store, withLock }` also copies `readShared`, and
+runcell then reads past your `withLock`. If the wrapper changes the key or the
+blob, override `readShared` in the same way, or set `readShared: undefined` to
+read with `withLock` only.
+
 A run with a concurrency limiter, from the agent's `concurrency` or from the
 `limits` of `@runcell/accounts`, does not call `readShared`. It reads with
 `withLock`, also when the limiter is in memory or has its own pool.
+
+Without a limiter, parallel runs on one login no longer wait for each other
+before a request, so a large burst reaches the provider almost at once and can
+get `429` answers. Set `concurrency` or `limits` for large bursts. Those runs
+then read with `withLock` again, one at a time per login.
 
 ```ts
 type StoredCredential =
