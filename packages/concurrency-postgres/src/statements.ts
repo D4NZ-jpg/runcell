@@ -60,7 +60,7 @@ export interface NewEntry {
 }
 
 export function limiterStatements(options: {
-  tables: { limiters: string; entries: string };
+  tables: { limiters: string; entries: string; index: string };
   name: string;
   fingerprint: string;
   limits: ResolvedConcurrencyLimits;
@@ -68,7 +68,7 @@ export function limiterStatements(options: {
   queueEntryTtlMs: number;
 }) {
   const { limits, leaseTtlMs, queueEntryTtlMs } = options;
-  const { limiters, entries } = options.tables;
+  const { limiters, entries, index } = options.tables;
   const name = text(options.name);
   const fingerprint = text(options.fingerprint);
 
@@ -78,8 +78,15 @@ export function limiterStatements(options: {
 
     /** `exist`: whether the tables and the index are there. Takes no lock. */
     schemaExists: `SELECT to_regclass(${text(limiters)}) IS NOT NULL AND EXISTS (
-        SELECT 1 FROM pg_index WHERE indrelid = to_regclass(${text(entries)}) AND NOT indisprimary
+        SELECT 1 FROM pg_index
+        WHERE indexrelid = to_regclass(${text(index)}) AND indrelid = to_regclass(${text(entries)}) AND indisvalid
       ) AS exist`,
+
+    /** Wait for a lock for at most `ms`, or less if the application set less. */
+    limitLockWait: (ms: number) =>
+      `SELECT set_config('lock_timeout', CASE
+         WHEN current_setting('lock_timeout')::interval > interval '0' AND current_setting('lock_timeout')::interval < ${interval(ms)}
+         THEN current_setting('lock_timeout') ELSE '${ms}' END, true)`,
 
     /**
      * Take the limiter's row lock. The lock statement returns `limits`:

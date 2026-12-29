@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { createBatcher } from './batch.js';
 
 const HANG_MS = 50;
+const LOCK_WAIT_MS = 5;
 
 /** Records the batches; `answer` can fail or delay each attempt. */
 function recorded(
   answer: (items: string[], attempt: number) => Promise<void> | void = () =>
     undefined,
   maxSize = 100,
+  isNeeded: () => boolean = () => true,
 ) {
   const batches: string[][] = [];
   const batcher = createBatcher({
@@ -18,6 +20,8 @@ function recorded(
     },
     maxSize,
     hangMs: HANG_MS,
+    lockWaitMs: LOCK_WAIT_MS,
+    isNeeded,
   });
   return { batches, ...batcher };
 }
@@ -145,31 +149,58 @@ describe('createBatcher', () => {
     Object.assign(new Error('canceling statement due to lock timeout'), {
       code: '55P03',
     });
+  const lockWait = async () => {
+    await later(LOCK_WAIT_MS + 1);
+    throw locked();
+  };
 
   it('sends a batch again until it gets a lock that another transaction holds', async () => {
-    const { batches, submit } = recorded((_, attempt) => {
-      if (attempt <= 5) throw locked();
-    });
-    const start = performance.now();
+    const { batches, submit } = recorded((_, attempt) =>
+      attempt <= 5 ? lockWait() : undefined,
+    );
     expect(await submit('a')).toBe('A');
     expect(batches).toHaveLength(6);
-    // Each attempt waited for the lock already, so there is no pause.
-    expect(performance.now() - start).toBeLessThan(HANG_MS);
   });
 
-  it('fails an operation whose late first attempt did not get the lock', async () => {
-    const first = pending();
+  it('stops waiting for a lock when nobody needs the operation any more', async () => {
+    const { batches, submit } = recorded(
+      lockWait,
+      100,
+      () => batches.length < 3,
+    );
+    await expect(submit('a')).rejects.toMatchObject({ code: '55P03' });
+    expect(batches).toHaveLength(3);
+  });
+
+  it('takes a shorter lock timeout of the application as a failure', async () => {
+    const { batches, submit } = recorded(() => {
+      throw locked();
+    });
+    await expect(submit('a')).rejects.toMatchObject({ code: '55P03' });
+    expect(batches).toHaveLength(2);
+  });
+
+  it('sends an operation again whose second attempt gets no lock while the first one hangs', async () => {
+    const { batches, submit } = recorded(async (_, attempt) => {
+      if (attempt === 1) return pending().answer;
+      if (attempt > 2) return;
+      // Slow to get a connection, so the answer comes after `HANG_MS`.
+      await later(HANG_MS * 1.5);
+      throw locked();
+    });
+    expect(await Promise.race([submit('a'), later(HANG_MS * 10)])).toBe('A');
+    expect(batches).toHaveLength(3);
+  });
+
+  it('fails an operation whose second attempt fails late while the first one hangs', async () => {
     const lost = new Error('connection lost');
-    const { batches, submit } = recorded((_, attempt) => {
-      if (attempt === 1) return first.answer;
+    const { submit } = recorded(async (_, attempt) => {
+      if (attempt === 1) return pending().answer;
+      await later(HANG_MS * 1.5);
       throw lost;
     });
     const result = submit('a').catch((error: unknown) => error);
-    await expect.poll(() => batches.length).toBe(2);
-    await later(1);
-    const error = locked();
-    first.reject(error);
-    expect(await result).toBe(error);
+    expect(await Promise.race([result, later(HANG_MS * 10)])).toBe(lost);
   });
 
   it('waits a moment before it sends a failed batch again', async () => {

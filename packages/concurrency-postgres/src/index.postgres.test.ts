@@ -696,6 +696,102 @@ describe.runIf(Boolean(pgUrl))(
       }
     }, 30_000);
 
+    it('creates the index when only another or an unusable one exists', async () => {
+      const tablePrefix = freshPrefix();
+      const options = { db, name: 'shared', tablePrefix, maxConcurrent: 1 };
+      const use = async () => {
+        const worker = createPostgresConcurrencyLimiter(options);
+        await worker.release(await worker.acquire(request()));
+      };
+      const index = `${tablePrefix}_entries_limiter_state_seq`;
+      const indexes = async () =>
+        (
+          await db.query<{ indexname: string }>(
+            'SELECT indexname FROM pg_indexes WHERE tablename = $1',
+            [`${tablePrefix}_entries`],
+          )
+        ).rows.map(row => row.indexname);
+      await use();
+      await db.query(`DROP INDEX "${index}"`);
+      await db.query(
+        `CREATE INDEX "${tablePrefix}_own" ON "${tablePrefix}_entries" (request_id)`,
+      );
+      await use();
+      expect(await indexes()).toContain(index);
+    });
+
+    it('stops asking for a row lock that nobody needs any more', async () => {
+      const tablePrefix = freshPrefix();
+      let messages = 0;
+      const worker = createPostgresConcurrencyLimiter({
+        db: observed(db, () => {
+          messages += 1;
+        }),
+        name: 'shared',
+        tablePrefix,
+        maxConcurrent: 2,
+        leaseTtlMs: 600,
+        queueEntryTtlMs: 600,
+      });
+      const held = await worker.acquire(request());
+      const blocker = await db.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT fingerprint FROM "${tablePrefix}_limiters" FOR UPDATE`,
+        );
+        const leaves = new AbortController();
+        const left = worker.acquire(request(undefined, leaves.signal));
+        const released = worker.release(held);
+        const results = Promise.allSettled([left, released]);
+        await new Promise(resolve => setTimeout(resolve, 150));
+        leaves.abort(new Error('left'));
+        await results;
+        await new Promise(resolve => setTimeout(resolve, 1_000));
+        const before = messages;
+        await new Promise(resolve => setTimeout(resolve, 500));
+        expect(messages).toBe(before);
+        await blocker.query('COMMIT');
+        // The slot expired, so nothing is lost.
+        await worker.release(await worker.acquire(request(2_000)));
+        expect(await worker.stats()).toMatchObject({ active: 0, queued: 0 });
+      } finally {
+        blocker.release(true);
+      }
+    }, 30_000);
+
+    it('keeps a shorter lock timeout of the application', async () => {
+      const { default: pg } = await import('pg');
+      const impatient = new pg.Pool({
+        connectionString: pgUrl,
+        max: 2,
+        options: '-c lock_timeout=50ms',
+      });
+      const tablePrefix = freshPrefix();
+      const options = { name: 'shared', tablePrefix, maxConcurrent: 1 };
+      const worker = createPostgresConcurrencyLimiter({
+        ...options,
+        db: impatient,
+      });
+      await worker.release(await worker.acquire(request()));
+      const blocker = await db.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT fingerprint FROM "${tablePrefix}_limiters" FOR UPDATE`,
+        );
+        const start = performance.now();
+        await expect(worker.acquire(request())).rejects.toMatchObject({
+          code: '55P03',
+        });
+        // Two attempts and the pause between them, and its cancellation.
+        expect(performance.now() - start).toBeLessThan(2_300);
+      } finally {
+        blocker.release(true);
+        await impatient.end();
+      }
+    }, 30_000);
+
     it('works when the connection of the very first message hangs', async () => {
       const hang = silent(db, () => true);
       hang.hangNext();

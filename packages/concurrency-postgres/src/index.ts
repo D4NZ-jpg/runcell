@@ -155,6 +155,8 @@ function tables(prefix: string) {
     limiters: `${qualifier}"${name}_limiters"`,
     entries: `${qualifier}"${name}_entries"`,
     entriesIndex: `"${entriesIndex}"`,
+    /** With the schema of its table, where PostgreSQL creates it. */
+    index: `${qualifier}"${entriesIndex}"`,
   };
 }
 
@@ -619,6 +621,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   const waitForChange = (
     id: string,
     signal: AbortSignal,
+    askedAt: number,
     waitMs = Infinity,
   ): Promise<QueueCheck> =>
     new Promise((resolve, reject) => {
@@ -633,7 +636,8 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       maxChecks += 1;
       waiting.set(id, {
         waitMs,
-        giveUpAt: performance.now() + waitMs + hangMs,
+        // At least one check, also when the first answer came late.
+        giveUpAt: Math.max(askedAt + waitMs, performance.now()) + hangMs,
         resolve(check) {
           signal.removeEventListener('abort', onAbort);
           resolve(check);
@@ -712,7 +716,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
 
     const statements: string[] = [];
     const add = (...more: string[]) => statements.push(...more) - 1;
-    add(`SET LOCAL lock_timeout = ${lockTimeoutMs}`);
+    add(sql.limitLockWait(lockTimeoutMs));
     const lock = statements.length + 1;
     add(...sql.lock({ replace: added.length > 0 && onConflict === 'replace' }));
     if (released.length > 0) add(sql.release(released));
@@ -742,9 +746,16 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   // One transaction at a time holds or waits for the row lock. More would
   // only wait for each other, each on a connection that a renewal can need.
   const allocations = createBatcher({
-    run: runAllocations,
+    run: (operations: Allocation[]) => runAllocations(operations),
     maxSize: MAX_BATCH_SIZE,
     hangMs,
+    lockWaitMs: maxLockWaitMs,
+    // A request waits as long as its caller does. Later than this, what a
+    // release or a cancellation would remove has expired.
+    isNeeded: (operation, ageMs) =>
+      operation.type === 'acquire'
+        ? !operation.request.hasLeft
+        : ageMs < Math.max(leaseTtlMs, queueEntryTtlMs * 1.1),
   });
 
   // Renewals take no row lock of the limiter, so they never wait for an
@@ -759,6 +770,8 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     },
     maxSize: MAX_BATCH_SIZE,
     hangMs,
+    lockWaitMs: maxLockWaitMs,
+    isNeeded: (_, ageMs) => ageMs < leaseTtlMs,
   });
 
   const cancelEntry = (id: string) =>
@@ -874,7 +887,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       }
       const { started, row } =
         first.row.state === 'waiting'
-          ? await waitForChange(id, signal, waitMs)
+          ? await waitForChange(id, signal, askedAt, waitMs)
           : first;
       if (row?.state === 'granted') {
         const result = lease(

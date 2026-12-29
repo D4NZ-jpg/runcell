@@ -87,7 +87,11 @@ it('grants the same requests as selectConcurrencyGrants', async () => {
     }
 
     const sql = limiterStatements({
-      tables: { limiters: 'grants_limiters', entries: 'grants_entries' },
+      tables: {
+        limiters: 'grants_limiters',
+        entries: 'grants_entries',
+        index: 'entries_index',
+      },
       name: 'n',
       fingerprint: concurrencyLimitsFingerprint(limits),
       limits,

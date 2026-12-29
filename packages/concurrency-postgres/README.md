@@ -120,8 +120,10 @@ takes these options:
   slots and cancelled requests then wait for that lock. A worker waits for it
   with one connection, for at most a sixth of the lesser of `leaseTtlMs` and
   `queueEntryTtlMs` at a time. It then returns the connection and asks again,
-  so that renewals can use it. A run that reaches its `timeoutMs` counts as a
-  cancelled request. When the `maxWaitMs` of a queued request passes, its
+  so that renewals can use it. A release or a cancellation stops asking when
+  what it would remove has expired. A shorter `lock_timeout` of your database
+  role stays in force and counts as a failure. A run that reaches its
+  `timeoutMs` counts as a cancelled request. When the `maxWaitMs` of a queued request passes, its
   cancellation stops after 250 ms without the lock. If a worker gives that request a slot
   at the same time, the slot can stay idle until its lease ends
   (`leaseTtlMs`). If your application must always get a connection, give the
