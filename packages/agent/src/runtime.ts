@@ -2585,6 +2585,7 @@ async function createPiSettings(
         piCredentials: createSharedCredentialStore(
           credentials.key,
           credentials.store,
+          providerRequestGate !== undefined,
         ),
       };
   }
@@ -2628,29 +2629,38 @@ function providerToEnvPrefix(provider: string): string {
  * Blobs written by runcell ≤ 1.1.x (through Pi 0.79's AuthStorage) therefore
  * keep working unchanged — no migration step.
  *
- * Every operation runs under the store's lock on the whole blob, so
- * `modify`'s read-modify-write is atomic across processes exactly as pi-ai
- * requires (an OAuth refresh in one deployment cannot clobber a rotation in
- * another).
+ * Every write runs under the store's lock on the whole blob, so `modify`'s
+ * read-modify-write is atomic across processes exactly as pi-ai requires (an
+ * OAuth refresh in one deployment cannot clobber a rotation in another).
+ * Reads use the store's `readShared` when it has one, else the lock.
+ *
+ * A run with a limiter always reads under the lock. Otherwise parallel runs
+ * would ask for a slot all at once, and a limiter that keeps its slots in the
+ * same database loses them while their holders wait for a connection.
  *
  * Pi reads credentials on every request, so concurrent reads share one
- * locked read of the blob. A write drops the shared read before and after it
+ * read of the blob. A write drops the shared read before and after it
  * runs, so a read that starts after the write never sees older data.
  */
 function createSharedCredentialStore(
   key: string,
   store: CredentialStore,
+  hasLimiter: boolean,
 ): PiCredentialStore {
   let sharedRead: Promise<AuthBlob | undefined> | undefined;
+  const readLocked = (): Promise<AuthBlob | undefined> =>
+    store.withLock(key, current => Promise.resolve({ result: current }));
   const readBlob = (): Promise<AuthBlob | undefined> => {
     if (!sharedRead) {
-      const read: Promise<AuthBlob | undefined> = store
-        .withLock(key, current => Promise.resolve({ result: current }))
-        .finally(() => {
-          if (sharedRead === read) {
-            sharedRead = undefined;
-          }
-        });
+      const stored =
+        store.readShared && !hasLimiter
+          ? store.readShared(key).then(blob => blob ?? readLocked())
+          : readLocked();
+      const read: Promise<AuthBlob | undefined> = stored.finally(() => {
+        if (sharedRead === read) {
+          sharedRead = undefined;
+        }
+      });
       sharedRead = read;
     }
     return sharedRead;
