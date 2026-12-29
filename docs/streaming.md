@@ -96,6 +96,8 @@ Claude still receives the transcript when:
   assistant only used tools, the answer was aborted before any text, or the user
   sent several messages in a row. The transcript keeps that earlier request apart
   from the new message, but does not say what the tools did
+- a message consists only of characters that Claude would not receive as text,
+  such as half of a split emoji
 - the run has a `schema`
 - the conversation is estimated to fill more than half of the context window that
   is left after Pi's compaction reserve (16,384 tokens by default)

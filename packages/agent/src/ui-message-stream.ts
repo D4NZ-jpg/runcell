@@ -154,10 +154,14 @@ export interface UIChatRunInput {
   priorTurns?: PiPriorTurns;
 }
 
+/** Anything but whitespace, control characters, and half surrogate pairs. */
+const VISIBLE_TEXT = /[^\s\p{Cc}\p{Surrogate}]/u;
+
 /**
  * Express a UI chat history as alternating turns that start with a user turn,
  * which every provider accepts. Neighboring messages with the same role are
- * joined. Returns `undefined` for histories this cannot represent:
+ * joined, and user messages are trimmed like a prompt. Returns `undefined` for
+ * histories this cannot represent:
  *
  * - it starts with an assistant message, which some providers reject
  * - it contains a `system` message, which must not gain system authority
@@ -165,6 +169,8 @@ export interface UIChatRunInput {
  * - the user message before the newest one has no answer with text, for example
  *   because the assistant only used tools: joining the two would repeat an old
  *   request, or run an old "/command", as part of the new message
+ * - a turn has no visible text: Pi drops half surrogate pairs, and Claude
+ *   rejects a turn that is blank without them
  *
  * A "/command" that is the only message also returns `undefined`, so that an
  * attachment note cannot become its argument.
@@ -176,10 +182,12 @@ function toPriorTurns(
     return undefined;
   }
   const turns: { role: 'user' | 'assistant'; text: string }[] = [];
-  for (const { role, text } of messages) {
+  for (const message of messages) {
+    const { role } = message;
     if (role !== 'user' && role !== 'assistant') {
       return undefined;
     }
+    const text = role === 'user' ? message.text.trim() : message.text;
     const previous = turns.at(-1);
     if (previous?.role === role) {
       previous.text += `\n\n${text}`;
@@ -187,12 +195,14 @@ function toPriorTurns(
       turns.push({ role, text });
     }
   }
+  if (turns.length > 1 && turns.some(turn => !VISIBLE_TEXT.test(turn.text))) {
+    return undefined;
+  }
   const newest = turns.pop();
   if (newest?.role !== 'user' || turns[0]?.role === 'assistant') {
     return undefined;
   }
-  // The runtime trims a prompt, so " /command" also runs as a command.
-  if (turns.length === 0 && newest.text.trimStart().startsWith('/')) {
+  if (turns.length === 0 && newest.text.startsWith('/')) {
     return undefined;
   }
   return { turns, prompt: newest.text };

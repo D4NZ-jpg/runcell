@@ -221,7 +221,7 @@ describe('messages history sent as real turns', () => {
       if (next) expect(next.slice(0, request.length)).toEqual(request);
     }
     expect(conversation(requests[3]).map(turn => turn.text)).toEqual([
-      '  read this  [attached: attachments/a.txt]',
+      'read this  [attached: attachments/a.txt]',
       'answer 1',
       'and?',
       'answer 3',
@@ -504,7 +504,7 @@ describe('slash commands in a messages history', () => {
       messages: [user('hi'), assistant('hello'), user(' /wipe all')],
     });
     expect(wiped).toEqual(['now']);
-    expect(conversation(requests[0]).at(-1)?.text).toBe(' /wipe all');
+    expect(conversation(requests[0]).at(-1)?.text).toBe('/wipe all');
   });
 
   it('does not turn an attachment into the argument of a command', async () => {
