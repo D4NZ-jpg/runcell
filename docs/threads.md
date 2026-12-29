@@ -72,15 +72,22 @@ Use `clone()` to branch a conversation at any point and continue both branches
 independently. This also applies to two `threadFromJSON()` copies of one stored
 thread, for example when a chat client sends twice.
 
-On the virtual sandbox, branches that run one after the other share the
-provider's prompt cache for their common history. When two branches run at the
-same time in one process, one of them gets a new workspace directory name. Its
-first turn after the split can miss the cache.
+A thread keeps the name of its workspace directory on the virtual sandbox, on
+`host`, and on `vercel` without `source` or `mounts`. There, branches that run
+one after the other share the provider's prompt cache for their common history.
+When two branches run at the same time in one process, one of them gets a new
+name. Its first turn after the split can miss the cache.
 
-On `host`, `vercel` and `custom` sandboxes, a run without a `sessionId` or a
-sandbox handle gets a new workspace directory. runcell states its path at the
-end of the prompt that it sends to the model, not in the system prompt, so these
-runs share the prompt cache too. `thread.messages` keeps your text as it is.
+On `custom` sandboxes, and on `vercel` with `source` or `mounts`, a run without
+a `sessionId` or a sandbox handle gets a new workspace directory. runcell states
+its path at the end of the prompt that it sends to the model, not in the system
+prompt, so these runs share the prompt cache too. `thread.messages` keeps your
+text as it is. Two kinds of Pi extension lose this gain:
+
+- One that returns `systemPrompt` from `before_agent_start`, also if it only
+  appends to it. Add an entry to `systemPromptOptions.sections` instead.
+- One that returns changed messages from `context`. The path then goes to the
+  oldest user message, so that request shares no history with the others.
 
 ## Threads and sandboxes are independent
 

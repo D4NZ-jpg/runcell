@@ -220,6 +220,10 @@ paths, globs and variables (`"/workspace/a"`, `/workspace/*.md`,
 the working directory. Virtual paths in `env` values are rewritten the same
 way; `rootDir` in command output is shown as `/workspace`.
 
+The model works in a directory such as `/workspace/pi_workspace`, which is
+another name for `rootDir`: runcell does not create it. If `rootDir` has an
+entry of that name, the run uses a different one.
+
 Cancelling a command (an abort signal, a tool timeout, or `kill()`) ends the
 shell and the processes it started: `SIGTERM` first, then `SIGKILL` two
 seconds later for anything still running; a process that exits right after
