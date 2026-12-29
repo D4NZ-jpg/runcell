@@ -37,6 +37,7 @@ import {
   type ConcreteCredentialPlan,
   type CredentialAccount,
   type CredentialLease,
+  type CredentialLeaseRequest,
   type CredentialPool,
   type CredentialStore,
 } from './credentials.js';
@@ -130,12 +131,21 @@ export interface RuntimeRunInput {
   context?: RunContext;
 }
 
+/** The engine waits before it repeats a failed request. */
+interface RetryWait {
+  errorMessage: string;
+  /** End the wait and fail the attempt. `false` when it was already over. */
+  stop(): boolean;
+}
+
 interface RunAttempt {
   credentials: SessionCredentials;
   progress: AttemptProgress;
   onProviderResponse?: CredentialLease['onResponse'];
   /** Called when a provider request of this attempt completes. */
   onAnswered?: () => void;
+  /** Called when the engine begins to wait before it repeats a request. */
+  onRetryWait?: (wait: RetryWait) => void;
   /** The limit of the login that this attempt uses. */
   concurrency?: CredentialLease['concurrency'];
   /** The account of the login that this attempt uses. */
@@ -322,18 +332,23 @@ async function runPoolAttempts(
   const { selection } = chain;
   const provider = input.config.model.split('/', 1)[0] ?? '';
   const triedKeys: string[] = [];
+  const nextRequest = () =>
+    leaseRequest(input, pool, provider, {
+      attempt: selection.count + 1,
+      triedKeys,
+    });
+  /** The lease that replaces the one of the last attempt. */
+  let replacement: CredentialLease | undefined;
   for (;;) {
     const progress = chain.start();
-    const lease = await acquireLease(
-      input,
-      pool,
-      provider,
-      { attempt: selection.count + 1, triedKeys },
-      chain.retried.usage,
-    ).catch((error: unknown) => {
-      if (!chain.canFallBack(error)) safeEmit(events?.onError, error);
-      throw error;
-    });
+    const lease =
+      replacement ??
+      (await acquireLease(pool, nextRequest(), chain.retried.usage).catch(
+        (error: unknown) => {
+          if (!chain.canFallBack(error)) safeEmit(events?.onError, error);
+          throw error;
+        },
+      ));
     triedKeys.push(lease.key);
     selection.count += 1;
     const account = leaseAccount(lease);
@@ -353,22 +368,32 @@ async function runPoolAttempts(
     });
 
     let answered = false;
+    const next = createReplacement(lease, {
+      nextRequest,
+      hasAnswered: () => answered,
+      canMove: () =>
+        !progress.toolExecuted &&
+        !progress.textProduced &&
+        context.signal?.aborted !== true,
+    });
     let settled: Promise<boolean> | undefined;
     /** Release the lease once. Returns whether to try another login. */
     const settle = (outcome: { error?: unknown }) =>
       (settled ??= (async () => {
         context.credentialLease = undefined;
+        let retry = next.lease !== undefined;
         try {
           const decision = await lease.release({ ...outcome, answered });
-          return (
-            decision?.retry === true &&
-            !progress.toolExecuted &&
-            !progress.textProduced &&
-            context.signal?.aborted !== true
-          );
+          retry ||= decision?.retry === true;
         } catch {
-          return false;
+          // The run ends with its own error, or goes on with the next lease.
         }
+        return (
+          retry &&
+          !progress.toolExecuted &&
+          !progress.textProduced &&
+          context.signal?.aborted !== true
+        );
       })());
 
     try {
@@ -383,6 +408,7 @@ async function runPoolAttempts(
           onAnswered: () => {
             answered = true;
           },
+          ...(lease.replace ? { onRetryWait: next.onRetryWait } : {}),
           ...(lease.concurrency ? { concurrency: lease.concurrency } : {}),
           ...(account ? { account } : {}),
           willRetry: async error =>
@@ -396,7 +422,11 @@ async function runPoolAttempts(
       // Whether this pool or the chain's next source goes on, the next
       // selection names this lease and its failure.
       selection.previous = { account: copyAccount(account), cause: error };
-      if (!(await settle({ error }))) throw error;
+      if (!(await settle({ error }))) {
+        if (next.lease) await releaseUnused(next.lease);
+        throw error;
+      }
+      replacement = next.lease;
       recordRetriedAttempt(chain.retried, progress);
       safeEmit(events?.onCredentialFallback, {
         from: 'pool',
@@ -407,7 +437,65 @@ async function runPoolAttempts(
   }
 }
 
-async function acquireLease(
+/**
+ * Asks a lease for another login each time the engine waits before it repeats
+ * a request. The lease that it returns replaces this one only while the wait
+ * lasts, so asking never costs the run the login it has.
+ */
+function createReplacement(
+  lease: CredentialLease,
+  run: {
+    nextRequest: () => CredentialLeaseRequest;
+    hasAnswered: () => boolean;
+    /** Whether the run has no visible effects and was not cancelled. */
+    canMove: () => boolean;
+  },
+) {
+  let isAsking = false;
+  /** An answer can arrive during a later wait than the one that asked. */
+  let latestWait: RetryWait | undefined;
+  const next: {
+    /** The lease the run moves to. Set once the wait was ended for it. */
+    lease?: CredentialLease;
+    onRetryWait: (wait: RetryWait) => void;
+  } = {
+    onRetryWait(wait) {
+      latestWait = wait;
+      if (!isAsking && !next.lease && run.canMove()) void ask(wait);
+    },
+  };
+  const ask = async ({ errorMessage }: RetryWait) => {
+    isAsking = true;
+    try {
+      const request = run.nextRequest();
+      const other = await lease.replace?.(
+        { error: new Error(errorMessage), answered: run.hasAnswered() },
+        request,
+      );
+      if (!other) return;
+      if (
+        !request.triedKeys.includes(other.key) &&
+        run.canMove() &&
+        latestWait?.stop()
+      ) {
+        next.lease = other;
+      } else {
+        await releaseUnused(other);
+      }
+    } catch {
+      // The run keeps its login.
+    } finally {
+      isAsking = false;
+    }
+  };
+  return next;
+}
+
+async function releaseUnused(lease: CredentialLease): Promise<void> {
+  await bestEffort(() => lease.release({ answered: false }));
+}
+
+function leaseRequest(
   {
     context,
     runOptions,
@@ -416,8 +504,7 @@ async function acquireLease(
   pool: CredentialPool,
   provider: string,
   { attempt, triedKeys }: { attempt: number; triedKeys: readonly string[] },
-  retriedUsage: RunUsage | undefined,
-): Promise<CredentialLease> {
+): CredentialLeaseRequest {
   const parentLease = context.parent?.credentialLease;
   const parent =
     parentLease?.pool === pool && parentLease.provider === provider
@@ -428,7 +515,7 @@ async function acquireLease(
             : { workload: parentLease.workload }),
         }
       : undefined;
-  const lease = await pool.acquire({
+  return {
     provider,
     runId: context.runId,
     ...(context.parentRunId === undefined
@@ -441,8 +528,16 @@ async function acquireLease(
     continuesThread:
       (getThreadInternals(runOptions.thread)?.messages.length ?? 0) > 0,
     ...(context.signal ? { signal: context.signal } : {}),
-  });
-  if (triedKeys.includes(lease.key)) {
+  };
+}
+
+async function acquireLease(
+  pool: CredentialPool,
+  request: CredentialLeaseRequest,
+  retriedUsage: RunUsage | undefined,
+): Promise<CredentialLease> {
+  const lease = await pool.acquire(request);
+  if (request.triedKeys.includes(lease.key)) {
     await lease.release({ answered: false });
     throw new CredentialError(
       `The credential pool returned "${lease.key}" again after it failed.`,
@@ -739,6 +834,7 @@ async function runAttemptInWorkDir({
         session => {
           adapterSession = session;
         },
+        { onRetryWait: runAttempt.onRetryWait, deadline: runContext.deadline },
       ),
     ),
     permissionMode: 'allow-all',
@@ -2168,6 +2264,10 @@ async function createPiSettings(
   onProviderResponse?: CredentialLease['onResponse'],
   onAnswered?: () => void,
   onSessionStart?: PiHarnessSettings['onSessionStart'],
+  retry?: {
+    onRetryWait: RunAttempt['onRetryWait'];
+    deadline: RunContext['deadline'];
+  },
 ): Promise<PiHarnessSettings> {
   const { credentials, model, systemPrompt, extensions } = config;
   const thinkingLevel = runThinkingLevel ?? config.thinkingLevel;
@@ -2228,6 +2328,8 @@ async function createPiSettings(
         }
       : {}),
     ...(onSessionStart ? { onSessionStart } : {}),
+    ...(retry?.onRetryWait ? { onRetryWait: retry.onRetryWait } : {}),
+    ...(retry?.deadline === undefined ? {} : { runDeadline: retry.deadline }),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(transport ? { transport } : {}),
     ...(config.httpIdleTimeoutMs !== undefined

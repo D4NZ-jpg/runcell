@@ -81,6 +81,11 @@ import {
 
 const LOW_QUOTA_PERCENT = 90;
 const DEFAULT_PAUSE_MS = 30_000;
+/**
+ * A run waits for a pause this short, because another account would have to
+ * read the whole prompt again: prompt caches belong to one account.
+ */
+const SHORT_PAUSE_MS = 2_000;
 const QUOTA_WRITE_INTERVAL_MS = 30_000;
 /** Providers round the reset that a failed run reports. */
 const SAME_RESET_MS = 5 * 60_000;
@@ -291,6 +296,15 @@ export class RemoveRefusedError extends Error {
   }
 }
 
+/** The account that a run holds now. */
+interface RunLease<W extends string> {
+  accountId: string;
+  workload: W | undefined;
+  /** The lease the run already had when it got this one. */
+  before: RunLease<W> | undefined;
+  isReleased: boolean;
+}
+
 export function createAccounts<W extends string = string>(
   options: AccountsOptions<W>,
 ): Accounts<W> {
@@ -327,11 +341,9 @@ export function createAccounts<W extends string = string>(
   });
   const inFlight = new Map<string, number>();
   /** The account and workload of each run that holds a lease now. */
-  const leaseOfRun = new Map<
-    string,
-    { accountId: string; workload: W | undefined }
-  >();
+  const leaseOfRun = new Map<string, RunLease<W>>();
   const excludedUntil = new Map<string, number>();
+  let readyTail: Promise<unknown> = Promise.resolve();
   const quotaWrittenAt = new Map<string, number>();
 
   type Limiter = ReturnType<typeof createAccountLimiter<W>> & {
@@ -597,11 +609,47 @@ export function createAccounts<W extends string = string>(
     );
   };
 
+  /** The accounts that may serve the run, paused by the provider or not. */
+  const candidatesOf = (
+    rows: readonly AccountRow[],
+    { triedKeys }: CredentialLeaseRequest,
+  ) => {
+    const now = Date.now();
+    // Ignores `unreadableAt`: it says which key the last check used, and this
+    // process may have the right one.
+    return rows.filter(
+      row =>
+        !triedKeys.includes(keyOf(row.id)) &&
+        (excludedUntil.get(row.id) ?? 0) <= now &&
+        isUsable({ ...row, unreadableAt: null }),
+    );
+  };
+
+  const pick = (
+    providerId: string,
+    rows: readonly AccountRow[],
+    demands: ReadonlyMap<string, number>,
+  ) =>
+    pickCandidate(
+      rows.map(row => ({
+        id: row.id,
+        usedPercent: usedPercentOf(row),
+        resetsAt: knownWindowsOf(row).at(-1)?.resetsAt ?? null,
+        demand: demands.get(row.id) ?? 0,
+        maxConcurrent: limiterOf(row)?.maxConcurrent,
+      })),
+      {
+        strategy,
+        maxConcurrent: limits?.maxConcurrent,
+        takeTurn: ids => db.takeTurn(providerId, ids),
+      },
+    );
+
   const acquire = async (
     request: CredentialLeaseRequest,
     workload: W | undefined,
   ): Promise<CredentialLease> => {
-    const { provider: providerId, triedKeys } = request;
+    const { provider: providerId } = request;
     const provider = providerOf(providerId);
     const parent =
       request.parentRunId === undefined
@@ -609,18 +657,10 @@ export function createAccounts<W extends string = string>(
         : leaseOfRun.get(request.parentRunId);
     const lent =
       subagents.workload === 'inherit' && parent ? parent.workload : workload;
-    const now = Date.now();
     const rows = (await db.accounts()).filter(
       row => row.provider === providerId,
     );
-    // Ignores `unreadableAt`: it says which key the last check used, and this
-    // process may have the right one.
-    const candidates = rows.filter(
-      row =>
-        !triedKeys.includes(keyOf(row.id)) &&
-        (excludedUntil.get(row.id) ?? 0) <= now &&
-        isUsable({ ...row, unreadableAt: null }),
-    );
+    const candidates = candidatesOf(rows, request);
     // Waiting for a slot of the parent's account is the purpose, so it
     // serves the child even when it is full.
     const inherited =
@@ -633,20 +673,10 @@ export function createAccounts<W extends string = string>(
     }
     const unpaused = candidates.filter(row => !isFuture(row.pausedUntil));
     const preferred = unpaused.length ? unpaused : candidates;
-    const demands = await demandsOf(preferred);
-    const pickedId = await pickCandidate(
-      preferred.map(candidate => ({
-        id: candidate.id,
-        usedPercent: usedPercentOf(candidate),
-        resetsAt: knownWindowsOf(candidate).at(-1)?.resetsAt ?? null,
-        demand: demands.get(candidate.id) ?? 0,
-        maxConcurrent: limiterOf(candidate)?.maxConcurrent,
-      })),
-      {
-        strategy,
-        maxConcurrent: limits?.maxConcurrent,
-        takeTurn: ids => db.takeTurn(providerId, ids),
-      },
+    const pickedId = await pick(
+      providerId,
+      preferred,
+      await demandsOf(preferred),
     );
     const row = candidates.find(({ id }) => id === pickedId);
     if (!row) {
@@ -655,6 +685,36 @@ export function createAccounts<W extends string = string>(
     }
     const lease = await countedLease(row, provider, lent, request);
     return lease ?? acquire(request, workload);
+  };
+
+  /**
+   * Lend an account that can serve a request right now: it is neither paused
+   * nor full. One at a time, so that runs that hit the same rate limit
+   * together see each other's leases and do not overfill the next account.
+   */
+  const acquireReady = (
+    request: CredentialLeaseRequest,
+    workload: W | undefined,
+  ): Promise<CredentialLease | undefined> => {
+    const lending = readyTail.then(async () => {
+      const ready = candidatesOf(await db.accounts(), request).filter(
+        row => row.provider === request.provider && !isFuture(row.pausedUntil),
+      );
+      const demands = await demandsOf(ready);
+      const open = ready.filter(
+        row =>
+          (demands.get(row.id) ?? 0) <
+          (limiterOf(row)?.maxConcurrent ?? Infinity),
+      );
+      const pickedId = await pick(request.provider, open, demands);
+      const row = open.find(({ id }) => id === pickedId);
+      return (
+        row &&
+        countedLease(row, providerOf(request.provider), workload, request)
+      );
+    });
+    readyTail = lending.catch(() => undefined);
+    return lending;
   };
 
   /**
@@ -725,7 +785,14 @@ export function createAccounts<W extends string = string>(
     };
 
     inFlight.set(row.id, (inFlight.get(row.id) ?? 0) + 1);
-    leaseOfRun.set(request.runId, { accountId: row.id, workload });
+    // A run that gets a replacement holds both leases for a moment.
+    const own: RunLease<W> = {
+      accountId: row.id,
+      workload,
+      before: leaseOfRun.get(request.runId),
+      isReleased: false,
+    };
+    leaseOfRun.set(request.runId, own);
     const limit = leaseLimiterOf(row);
     const lease: CredentialLease = {
       key,
@@ -763,11 +830,34 @@ export function createAccounts<W extends string = string>(
           // The next check reads the quota again.
           .catch(() => undefined);
       },
+      async replace({ error, answered }, next) {
+        await writes;
+        const failure = provider.classifyFailure(error.message);
+        if (failure?.kind !== 'paused' && failure?.kind !== 'exhausted') {
+          return undefined;
+        }
+        if (!allowsMove(failover, request, { answered, failure })) {
+          return undefined;
+        }
+        if (failure.kind === 'paused' && isRejected) {
+          const { pausedUntil } = await find(row.id);
+          const pauseMs = (pausedUntil?.getTime() ?? 0) - Date.now();
+          if (pauseMs <= SHORT_PAUSE_MS) return undefined;
+        }
+        return acquireReady(next, workload);
+      },
       async release({ error, answered = false }) {
         const running = (inFlight.get(row.id) ?? 1) - 1;
         if (running > 0) inFlight.set(row.id, running);
         else inFlight.delete(row.id);
-        leaseOfRun.delete(request.runId);
+        own.isReleased = true;
+        if (leaseOfRun.get(request.runId) === own) {
+          if (own.before && !own.before.isReleased) {
+            leaseOfRun.set(request.runId, own.before);
+          } else {
+            leaseOfRun.delete(request.runId);
+          }
+        }
         // The count serves `remove`; it must not change what release decides.
         if (isCounted) {
           await db.countLease(row.id, -1).catch(() => undefined);

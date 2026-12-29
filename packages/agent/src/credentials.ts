@@ -106,6 +106,24 @@ export interface CredentialLease {
    */
   onResponse?(response: ProviderResponseInfo): void;
   /**
+   * Optional. Called when a provider request failed and is about to be
+   * repeated on this login after a wait, while the run has not produced text
+   * or executed a tool. Return the lease of another login that can serve the
+   * run now, or `undefined` to keep this login and wait. `next` is the
+   * request for that lease.
+   *
+   * Runcell then moves the run at once: it releases this lease with the
+   * error, whatever `retry` that returns. When the wait ended meanwhile, it
+   * releases the new lease unused instead, without an error.
+   *
+   * Without this method, a run moves only when its waits on this login did
+   * not help and `release` asks for a retry.
+   */
+  replace?(
+    failure: { error: Error; answered: boolean },
+    next: CredentialLeaseRequest,
+  ): Promise<CredentialLease | undefined>;
+  /**
    * Called once when the run is done with the login. Return `{ retry: true }`
    * when the login caused `error` and another one can serve the run. Runcell
    * then acquires a new lease, unless the run already produced text or

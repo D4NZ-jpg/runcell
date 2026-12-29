@@ -77,6 +77,12 @@ another account, unless it already produced text or executed a tool. See
 [Know the account of a run](#know-the-account-of-a-run) to record which
 account served a run.
 
+If the provider only asks to slow down, the run moves at once when another
+account is ready: not paused, and with fewer runs than `maxConcurrent` when
+there are [limits](#limits-for-each-account). When no account is ready, or the
+pause is at most two seconds, the run stays and waits. A short wait costs less
+than a move, because prompt caches belong to one account.
+
 The package reads the quota, `429` status and `Retry-After` of every provider
 response of the run. For that, runs on accounts use SSE unless the agent sets
 [`pi.transport`](./api.md#pioptions). With `'auto'` or `'websocket'`, Codex

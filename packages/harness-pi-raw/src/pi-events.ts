@@ -28,7 +28,9 @@ export const piSessionEventSchema = z
     aborted: z.boolean().optional(),
     // Auto-retry events (`auto_retry_start` / `auto_retry_end`). `success`
     // says whether the retried attempt recovered; `finalError` carries the
-    // last attempt's error when it did not.
+    // last attempt's error when it did not. `errorMessage` is the error that
+    // is about to be retried.
+    errorMessage: z.string().optional(),
     success: z.boolean().optional(),
     finalError: z.string().optional(),
     message: z

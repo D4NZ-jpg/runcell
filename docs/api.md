@@ -108,6 +108,24 @@ The per-run `pi` object accepts only `thinkingLevel`. Extensions stay
 agent-level. Invalid values make `run()` throw `InvalidOptionError` before the
 run starts.
 
+### Failed provider requests
+
+A request that fails with a rate limit, an overload, a server error or a lost
+connection is sent again. The run waits 2, 4 and 8 seconds before the next
+attempts, and up to a quarter longer so that runs that failed together spread
+out:
+
+- A longer `Retry-After` or `retry-after-ms` of the provider is kept.
+- After a lost connection or a `500`, `502` or `504`, there is one extra
+  attempt after half a second. A `Retry-After` below 2 seconds also gives one.
+- The waits for one request add up to at most one minute. When the next wait
+  would exceed that, or does not fit in the run's `timeoutMs`, the run fails
+  at once with the provider's error.
+
+A waiting run holds no [concurrency](./concurrency.md) slot. On a
+[credential pool](./credentials.md#credential-pool), it can move to another
+login instead of waiting.
+
 ### Conversation cache identity
 
 For client-held history, pass a stable `conversationId` with `messages`:

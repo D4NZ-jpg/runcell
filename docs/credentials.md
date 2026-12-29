@@ -314,6 +314,10 @@ const pool: CredentialPool = {
       store,
       account: { id: login.id, name: login.email },
       onResponse: ({ status, headers }) => observe(login, status, headers),
+      replace: async ({ error }, next) =>
+        isRateLimited(error) && hasFreeLogin(provider, next.triedKeys)
+          ? pool.acquire(next)
+          : undefined,
       release: async ({ error, answered }) => ({
         retry: isOutOfQuota(error) && !answered,
       }),
@@ -353,6 +357,17 @@ unless the run already produced text or executed a tool. Each move fires
 `onCredentialFallback` with `from` and `to` set to `'pool'`. When `acquire`
 rejects with a `CredentialError`, a [fallback chain](#fallback-chain) moves
 on to its next source.
+
+Without `replace`, a run that hits a rate limit first
+[waits and tries the same login again](./api.md#failed-provider-requests), and
+asks `release` only when that did not help. With `replace`, runcell asks for
+another login as soon as the wait begins, as long as the run has not produced
+text or executed a tool. Return a lease, and the run moves to it at once;
+`release` of the old lease gets the error, and its `retry` is ignored. Return
+`undefined`, and the run waits as before. If the wait ends before the answer
+comes, the run keeps its login and the new lease is released unused. A new
+login has an empty prompt cache, so do not replace one that is free again
+within a second or two.
 
 A lease can name its `account` (`{ id, name? }`), which must hold no secret:
 `onCredentialSelected` fires for every acquired lease with `runId`,
