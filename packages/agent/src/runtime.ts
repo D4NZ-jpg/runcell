@@ -80,6 +80,14 @@ import {
   getSandboxInternals,
 } from './sandbox-handle.js';
 import {
+  knownWorkingDirectory,
+  rememberWorkingDirectory,
+  startSandbox,
+  WorkingDirectoryChangedError,
+  workingDirectoryKey,
+  type StartingSandbox,
+} from './sandbox-start.js';
+import {
   appendThreadMessages,
   getThreadInternals,
   renderThreadContext,
@@ -195,6 +203,8 @@ interface AttemptProgress {
   /** Set once any tool other than submitResult has executed. */
   toolExecuted: boolean;
   textProduced: boolean;
+  /** Whether the attempt failed because of its sandbox, not its login. */
+  sandboxFailed?: boolean;
   /** The attempt's reconciled usage, earlier attempts included, once its session ran. */
   usage?: RunUsage;
 }
@@ -252,6 +262,7 @@ async function runCredentialAttempts(
     const canFallBack = (error: unknown) =>
       next !== undefined &&
       !progress.toolExecuted &&
+      !progress.sandboxFailed &&
       isCredentialFailure(error);
     try {
       if (source.mode === 'pool') {
@@ -359,7 +370,12 @@ async function runPoolAttempts(
       (settled ??= (async () => {
         context.credentialLease = undefined;
         try {
-          const decision = await lease.release({ ...outcome, answered });
+          const decision = await lease.release({
+            // The pool would read an authentication error of the sandbox
+            // service as a lost login.
+            ...(progress.sandboxFailed ? {} : outcome),
+            answered,
+          });
           return (
             decision?.retry === true &&
             !progress.toolExecuted &&
@@ -549,7 +565,7 @@ async function runWithHarness(
   input: RuntimeRunInput & AttemptInput,
 ): Promise<RunResult<unknown>> {
   if (!canUseStableWorkDir(input)) {
-    return runAttemptInWorkDir(input);
+    return runWithExpectedWorkDir(input);
   }
   // Released here, after the attempt has disposed its session and sandbox, so
   // every failure path frees the name.
@@ -562,6 +578,39 @@ async function runWithHarness(
   } finally {
     lease.release();
   }
+}
+
+/**
+ * A run that started before its sandbox told the model a directory that the
+ * sandbox may not have. The sandbox's report is remembered by then, so the run
+ * starts again with it, unless it already has visible effects.
+ */
+async function runWithExpectedWorkDir(
+  input: RuntimeRunInput & AttemptInput,
+): Promise<RunResult<unknown>> {
+  try {
+    return await runAttemptInWorkDir({ ...input, mayRestart: true });
+  } catch (error) {
+    const { progress } = input.attempt;
+    if (!canRestart(error, progress)) throw error;
+    progress.sandboxFailed = false;
+    return runAttemptInWorkDir({
+      ...input,
+      attempt: {
+        ...input.attempt,
+        ...(progress.usage ? { priorUsage: progress.usage } : {}),
+      },
+    });
+  }
+}
+
+function canRestart(error: unknown, progress: AttemptProgress): boolean {
+  return (
+    isInstance(error, TurnError) &&
+    isInstance((error as TurnError).cause, WorkingDirectoryChangedError) &&
+    !progress.textProduced &&
+    !progress.toolExecuted
+  );
 }
 
 /**
@@ -593,10 +642,13 @@ async function runAttemptInWorkDir({
   attempt: runAttempt,
   context: runContext,
   workDirName,
+  mayRestart = false,
 }: RuntimeRunInput &
   AttemptInput & {
     /** Leased directory name. The harness derives one from the session if unset. */
     workDirName?: string;
+    /** Whether the caller starts the attempt again when `canRestart` says so. */
+    mayRestart?: boolean;
   }): Promise<RunResult<unknown>> {
   // The run signal also carries parent cancellation and the run deadline.
   const runOptions: RuntimeRunOptions = runContext.signal
@@ -703,7 +755,12 @@ async function runAttemptInWorkDir({
     provider: sandboxProvider,
     sessionId: pinnedSessionId,
     ownsSandbox,
+    workingDirectoryKey: directoryKey,
   } = resolveRunSandbox({ config, runOptions });
+  const expectedDirectory =
+    directoryKey === undefined
+      ? undefined
+      : knownWorkingDirectory(directoryKey);
 
   // A thread carries its own compressed journal, so it can resume the exact
   // conversation in any sandbox. Without one, or with one whose bytes no
@@ -725,22 +782,42 @@ async function runAttemptInWorkDir({
   const sessionUsageTotals = () =>
     adapterSession ? getPiSessionUsageTotals(adapterSession) : undefined;
 
+  let startingSandbox: StartingSandbox | undefined;
+  const pi = createPi({
+    ...(await createPiSettings(
+      { ...config, credentials },
+      runOptions.pi?.thinkingLevel,
+      concurrency?.gate,
+      runOptions.conversationId ?? runOptions.thread?.id,
+      events,
+      runAttempt.onProviderResponse,
+      runAttempt.onAnswered,
+      session => {
+        adapterSession = session;
+      },
+    )),
+    ...(expectedDirectory === undefined
+      ? {}
+      : {
+          newWorkspace: {
+            files: files.map(file => ({
+              path: file.path,
+              content: file.kind === 'text' ? file.text : file.bytes,
+            })),
+            ...(continuation ? { journal: continuation.journal } : {}),
+          },
+        }),
+  });
+
   const harnessAgent = new HarnessAgent({
     id: 'runcell',
-    harness: createPi(
-      await createPiSettings(
-        { ...config, credentials },
-        runOptions.pi?.thinkingLevel,
-        concurrency?.gate,
-        runOptions.conversationId ?? runOptions.thread?.id,
-        events,
-        runAttempt.onProviderResponse,
-        runAttempt.onAnswered,
-        session => {
-          adapterSession = session;
-        },
-      ),
-    ),
+    harness: {
+      ...pi,
+      doStart: options => {
+        startingSandbox?.prepare(options.sandboxSession);
+        return pi.doStart(options);
+      },
+    },
     permissionMode: 'allow-all',
     instructions: schema
       ? 'When the task is complete, call submitResult with the structured result.'
@@ -750,23 +827,34 @@ async function runAttemptInWorkDir({
       ...(workDirName !== undefined ? { workDir: workDirName } : {}),
       onSession: async ({ session, sessionWorkDir }) => {
         sandboxContext = { session, workDir: sessionWorkDir };
-        // The harness defers this setup and then calls it without a signal.
-        const abortSignal = runOptions.signal;
-        // Re-materialize the journal before Pi starts so a fresh sandbox resumes.
-        if (continuation) {
-          await writeJournal({
+        const write = async (abortSignal: AbortSignal | undefined) => {
+          // Re-materialize the journal so a fresh sandbox resumes.
+          if (continuation) {
+            await writeJournal({
+              session,
+              workDir: sessionWorkDir,
+              continuation,
+              abortSignal,
+            });
+          }
+          await seedFiles({
             session,
             workDir: sessionWorkDir,
-            continuation,
+            files,
             abortSignal,
           });
+        };
+        if (startingSandbox) {
+          await startingSandbox.setUp(write);
+          return;
         }
-        await seedFiles({
-          session,
-          workDir: sessionWorkDir,
-          files,
-          abortSignal,
-        });
+        try {
+          // The harness defers this setup and then calls it without a signal.
+          await write(runOptions.signal);
+        } catch (error) {
+          runAttempt.progress.sandboxFailed = !runOptions.signal?.aborted;
+          throw error;
+        }
       },
     },
   });
@@ -778,23 +866,65 @@ async function runAttemptInWorkDir({
   // runcell acquires the sandbox and passes it to the harness, so the id is
   // generated here to name both the sandbox and the harness session.
   const sessionId = pinnedSessionId ?? randomUUID();
-  const sandboxSession = await acquireSandboxSession(sandboxProvider, {
-    sessionId,
-    resume: resumeFrom !== undefined,
-    ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
-  });
+  let sandboxSession: HarnessV1NetworkSandboxSession | undefined;
+  if (directoryKey !== undefined && expectedDirectory !== undefined) {
+    startingSandbox = startSandbox({
+      provider: sandboxProvider,
+      sessionId,
+      workingDirectory: expectedDirectory,
+      abortSignal: runOptions.signal,
+      onWorkingDirectory: directory => {
+        rememberWorkingDirectory(directoryKey, directory);
+      },
+      onFailure: error => {
+        runAttempt.progress.sandboxFailed = true;
+        // Ends the turn before a waiting tool call fails: its error would
+        // otherwise go to the model as the result of the call.
+        activeTurnAbortController?.abort(error);
+      },
+    });
+  } else {
+    try {
+      sandboxSession = await acquireSandboxSession(sandboxProvider, {
+        sessionId,
+        resume: resumeFrom !== undefined,
+        ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
+      });
+    } catch (error) {
+      runAttempt.progress.sandboxFailed = !runOptions.signal?.aborted;
+      throw error;
+    }
+    if (directoryKey !== undefined) {
+      rememberWorkingDirectory(
+        directoryKey,
+        sandboxSession.defaultWorkingDirectory,
+      );
+    }
+  }
+  const throwIfSandboxFailed = () => {
+    if (!startingSandbox?.failure || runOptions.signal?.aborted) return;
+    const { error } = startingSandbox.failure;
+    ownFailure = new TurnError(
+      `The sandbox did not start: ${failureMessage(error)}`,
+      { cause: error },
+    );
+    throw ownFailure;
+  };
   // The harness never stops or destroys a sandbox it was handed, so runcell
   // disposes the sandboxes it owns.
   const disposeOwnedSandbox = async () => {
-    if (ownsSandbox) {
-      await bestEffort(() => disposeSandboxSession(sandboxSession));
-    }
+    await bestEffort(async () => {
+      if (startingSandbox) await startingSandbox.dispose();
+      else if (ownsSandbox && sandboxSession) {
+        await disposeSandboxSession(sandboxSession);
+      }
+    });
   };
   let session: Awaited<ReturnType<typeof harnessAgent.createSession>>;
   try {
     session = await harnessAgent.createSession({
       sessionId,
-      sandboxSession,
+      sandboxSession: startingSandbox?.creator ?? sandboxSession,
       ...(resumeFrom ? { resumeFrom } : {}),
       ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
     });
@@ -834,6 +964,7 @@ async function runAttemptInWorkDir({
   try {
     const maxAttempts = schema ? config.maxRepairs : 0;
     for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
+      throwIfSandboxFailed();
       finishReason = 'stop';
       const turnFinishState = { emitted: false };
 
@@ -918,6 +1049,11 @@ async function runAttemptInWorkDir({
         return complete(submission.data);
       }
 
+      // A finished answer did not need the sandbox.
+      if (didStreamThrow || streamError || !turnFinishState.emitted) {
+        throwIfSandboxFailed();
+      }
+
       if (didStreamThrow) {
         throw streamThrown;
       }
@@ -986,7 +1122,8 @@ async function runAttemptInWorkDir({
     if (account) withAccount(failure, account);
     // A credential failure that the chain will retry on the next source is
     // reported through onCredentialFallback instead of onError.
-    if (!(await runAttempt.willRetry(failure))) {
+    const restarts = mayRestart && canRestart(failure, runAttempt.progress);
+    if (!restarts && !(await runAttempt.willRetry(failure))) {
       safeEmit(events?.onError, failure);
     }
     throw failure;
@@ -995,6 +1132,8 @@ async function runAttemptInWorkDir({
     // An interrupted turn is kept too, so the next run on the thread picks
     // the conversation up where the caller stopped it.
     if ((outcome.succeeded || interrupted) && threadInternals) {
+      // The journal goes through the sandbox, also after a turn without tools.
+      await startingSandbox?.settled();
       // A failed capture destroys the session, and an owned sandbox is
       // disposed regardless of how the capture went.
       const captured = await bestEffort(() =>
@@ -1552,6 +1691,11 @@ export function resolveRunSandbox({
   provider: SandboxProvider;
   sessionId: string | undefined;
   ownsSandbox: boolean;
+  /**
+   * Set when the run may start before its sandbox: a Vercel sandbox created for
+   * this run, so that its workspace starts empty even with a snapshot.
+   */
+  workingDirectoryKey?: string | undefined;
 } {
   const reused = getSandboxInternals(runOptions.sandbox);
   if (reused) {
@@ -1570,6 +1714,9 @@ export function resolveRunSandbox({
     provider: createSandboxProvider(sandboxConfig),
     sessionId: runOptions.sessionId,
     ownsSandbox: true,
+    ...(sandboxConfig.type === 'vercel' && runOptions.sessionId === undefined
+      ? { workingDirectoryKey: workingDirectoryKey(sandboxConfig) }
+      : {}),
   };
 }
 

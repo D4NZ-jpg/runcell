@@ -1,6 +1,7 @@
 export { createPi } from './pi-harness';
 export { HARNESS_ID } from './pi-harness-id';
 export type { PiHarnessSettings } from './pi-harness';
+export type { PiNewWorkspace } from './pi-new-workspace';
 export {
   PI_SILENT_TURN_ABORT_REASON,
   getPiSessionUsageTotals,

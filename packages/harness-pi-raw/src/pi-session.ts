@@ -39,6 +39,7 @@ import {
 import { getPiTerminalError, parseNativeEvent } from './pi-events';
 import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
+import { mirrorNewWorkspace, type PiNewWorkspace } from './pi-new-workspace';
 import { createPiPathMapper, isInsidePath } from './pi-paths';
 import { createPiRemoteOps, type PiRemoteOps } from './pi-remote-ops';
 import {
@@ -371,6 +372,13 @@ export interface PiSessionSettings {
 
   readonly extensionFactories?: ReadonlyArray<ExtensionFactory>;
 
+  /**
+   * Set only when the workspace starts empty and the sandbox setup writes
+   * exactly this. The session then starts without a sandbox operation, and the
+   * first one waits for the sandbox.
+   */
+  readonly newWorkspace?: PiNewWorkspace;
+
   /** Activate every registered Pi tool after the raw SDK session starts. */
   readonly activateAllExtensionTools?: boolean;
 
@@ -613,6 +621,7 @@ export async function createPiSession(
   // `sessionWorkDir` is a sandbox path (e.g. `/vercel/sandbox/...`) that does
   // not exist on the host, so it is a safe, collision-free VFS mount point.
   const sessionWorkDir = input.sessionWorkDir;
+  const { newWorkspace } = input.settings;
 
   const sandbox =
     'restricted' in input.sandboxSession
@@ -648,7 +657,12 @@ export async function createPiSession(
     let resumeSessionFilePath: string | undefined;
     if (input.isResume && input.resumeSessionFileName) {
       resumeSessionFilePath = await pullSessionFileFromSandbox({
-        sandbox,
+        sandbox: newWorkspace
+          ? {
+              readBinaryFile: () =>
+                Promise.resolve(newWorkspace.journal ?? null),
+            }
+          : sandbox,
         sessionWorkDir: input.sessionWorkDir,
         hostSessionDir,
         sessionFileName: input.resumeSessionFileName,
@@ -658,7 +672,8 @@ export async function createPiSession(
 
     // Snapshot sandbox state into the host mirror BEFORE the VFS goes live so
     // Pi sees the workspace as soon as it boots.
-    await syncHostWorkspace();
+    if (newWorkspace) await mirrorNewWorkspace(newWorkspace, hostWorkDir);
+    else await syncHostWorkspace();
     loadedMirrorVersion = hostRootState.mirrorVersion;
 
     // Mount only the workspace: the model's view of the workspace lives at

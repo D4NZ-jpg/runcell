@@ -252,6 +252,28 @@ With Vercel Sandbox 3, `image` selects an Ubuntu-based Managed Image. Legacy
 When neither is set, the current AI SDK adapter supplies `runtime: 'node24'`,
 which preserves the previous environment.
 
+A run does not wait for its Vercel sandbox to start. runcell sends the first
+model request while the sandbox is created and your `files` are written, and
+the first tool call waits for both. This needs the default working directory of
+the sandbox, which only Vercel knows. The first run with new sandbox settings
+in a process therefore still waits, and so does every run with a `sessionId`.
+It has these effects:
+
+- If the sandbox does not start, runcell stops the turn and the run rejects
+  with a `TurnError` whose `cause` is the sandbox error. One model request may
+  already have been sent. A run that waited rejects with the sandbox error
+  itself, before any request.
+- An answer that finished before the sandbox failed is still returned. With a
+  `thread`, the next run then continues from the messages, without the details
+  of the tool calls.
+- After an abort or `timeoutMs`, the run does not wait for a creation that is
+  still running. runcell destroys that sandbox as soon as it exists, so keep the
+  process alive until then. Text that the model sent before the sandbox was
+  ready is not kept in the `thread`.
+- If a sandbox reports another working directory than the one before it, runcell
+  starts the run again in a new sandbox. If the run already produced text or
+  called a tool, it rejects with a `TurnError` instead.
+
 ### Custom
 
 Bring your own provider (Docker, E2B, Modal, a pre-created cloud sandbox, …):
