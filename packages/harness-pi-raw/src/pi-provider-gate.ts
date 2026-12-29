@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { FifoQueue } from './fifo-queue';
 import { emitObservation } from './pi-telemetry';
 import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
 
@@ -497,7 +498,7 @@ function failureMessage(
  * `result()` (compaction).
  */
 class ForwardingStream<E, R> implements AsyncIterable<E> {
-  private readonly queue: E[] = [];
+  private readonly queue = new FifoQueue<E>();
   private readonly waiters: ((result: IteratorResult<E>) => void)[] = [];
   private done = false;
   private resolveResult!: (result: R) => void;
@@ -511,7 +512,7 @@ class ForwardingStream<E, R> implements AsyncIterable<E> {
     if (waiter) {
       waiter({ value: event, done: false });
     } else {
-      this.queue.push(event);
+      this.queue.enqueue(event);
     }
   }
 
@@ -533,7 +534,7 @@ class ForwardingStream<E, R> implements AsyncIterable<E> {
 
   async *[Symbol.asyncIterator](): AsyncIterator<E> {
     while (true) {
-      const next = this.queue.shift();
+      const next = this.queue.dequeue();
       if (next !== undefined) {
         yield next;
       } else if (this.done) {

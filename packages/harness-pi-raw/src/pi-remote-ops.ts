@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
+import { runFileMutation, type PiFileMutations } from './pi-file-mutations';
 import { grepFirstFiles } from './pi-grep-early-stop';
 import type { PiPathMapper } from './pi-paths';
 import { shellQuote } from './pi-utils';
@@ -12,6 +13,13 @@ export type PiRemoteFileChangeKind = 'create' | 'modify';
 export interface PiRemoteOpsOptions {
   readonly sandbox: Experimental_SandboxSession;
   readonly paths: PiPathMapper;
+  readonly fileMutations: PiFileMutations;
+  /** Tells the files of this sandbox apart from others in `fileMutations`. */
+  readonly sandboxId: string;
+  /** Whether an abort cancels an edit or write that waits for its turn. */
+  readonly settleOnAbort: () => boolean;
+  /** Whether the session has ended, so no edit or write may start. */
+  readonly isStopped: () => boolean;
   /** See `PiSessionSettings.stopGrepEarly`. */
   readonly stopGrepEarly?: boolean;
   readonly onFileChange?: (
@@ -22,8 +30,17 @@ export interface PiRemoteOpsOptions {
 
 export interface PiRemoteOps {
   readBuffer(inputPath: string): Promise<Buffer>;
-  writeFile(inputPath: string, content: string): Promise<void>;
-  editFile(inputPath: string, oldText: string, newText: string): Promise<void>;
+  writeFile(
+    inputPath: string,
+    content: string,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  editFile(
+    inputPath: string,
+    oldText: string,
+    newText: string,
+    signal?: AbortSignal,
+  ): Promise<void>;
   listDirectory(inputPath?: string, limit?: number): Promise<string[]>;
   findFiles(
     pattern: string,
@@ -45,7 +62,8 @@ export interface PiRemoteOps {
     command: string,
     cwd: string,
     input: {
-      onData: (data: Buffer) => void;
+      /** Called with all of stdout, then all of stderr, unless empty. */
+      onData: (data: Buffer, stream: 'stdout' | 'stderr') => void;
       signal?: AbortSignal;
       timeout?: number;
     },
@@ -55,7 +73,7 @@ export interface PiRemoteOps {
 interface RunShellInput {
   cwd?: string;
   signal?: AbortSignal;
-  onData?: (data: Buffer) => void;
+  onData?: (data: Buffer, stream: 'stdout' | 'stderr') => void;
 }
 
 interface RunShellResult {
@@ -106,17 +124,19 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
       ...(input.signal ? { abortSignal: input.signal } : {}),
     });
 
-    const combined = `${result.stdout}${result.stderr}`;
-    const output = Buffer.from(combined, 'utf8');
-    if (output.length > 0) {
-      input.onData?.(output);
+    // The contract requires both, but a custom sandbox may leave one out.
+    const output: Partial<typeof result> = result;
+    const stdout = output.stdout ?? '';
+    const stderr = output.stderr ?? '';
+    for (const [stream, text] of [
+      ['stdout', stdout],
+      ['stderr', stderr],
+    ] as const) {
+      const data = Buffer.from(text, 'utf8');
+      if (data.length > 0) input.onData?.(data, stream);
     }
 
-    return {
-      exitCode: result.exitCode,
-      stdout: result.stdout,
-      stderr: result.stderr,
-    };
+    return { exitCode: result.exitCode, stdout, stderr };
   };
 
   const readBuffer = async (inputPath: string): Promise<Buffer> => {
@@ -129,11 +149,14 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     return Buffer.from(bytes);
   };
 
-  const writeFile = async (
-    inputPath: string,
+  // An absolute input path keeps its trailing slash, but names the same file.
+  const mutationKey = (remotePath: string) =>
+    `${options.sandboxId}\0${remotePath.replace(/\/$/, '')}`;
+
+  const replaceFile = async (
+    remotePath: string,
     content: string,
   ): Promise<void> => {
-    const remotePath = options.paths.toSandboxPath(inputPath);
     const existed = await fileExists(options.sandbox, remotePath);
     await runShell(`mkdir -p ${shellQuote(path.posix.dirname(remotePath))}`);
     await options.sandbox.writeTextFile({ path: remotePath, content });
@@ -143,20 +166,47 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     );
   };
 
+  const writeFile = async (
+    inputPath: string,
+    content: string,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const remotePath = options.paths.toSandboxPath(inputPath);
+    await runFileMutation({
+      mutations: options.fileMutations,
+      file: mutationKey(remotePath),
+      signal,
+      settleOnAbort: options.settleOnAbort,
+      isStopped: options.isStopped,
+      mutate: () => replaceFile(remotePath, content),
+    });
+  };
+
   const editFile = async (
     inputPath: string,
     oldText: string,
     newText: string,
+    signal?: AbortSignal,
   ): Promise<void> => {
-    const current = (await readBuffer(inputPath)).toString('utf8');
-    const index = current.indexOf(oldText);
-    if (index === -1) {
-      throw new Error(`Text to replace was not found in ${inputPath}`);
-    }
-    const updated = `${current.slice(0, index)}${newText}${current.slice(
-      index + oldText.length,
-    )}`;
-    await writeFile(inputPath, updated);
+    const remotePath = options.paths.toSandboxPath(inputPath);
+    await runFileMutation({
+      mutations: options.fileMutations,
+      file: mutationKey(remotePath),
+      signal,
+      settleOnAbort: options.settleOnAbort,
+      isStopped: options.isStopped,
+      mutate: async () => {
+        const current = (await readBuffer(inputPath)).toString('utf8');
+        const index = current.indexOf(oldText);
+        if (index === -1) {
+          throw new Error(`Text to replace was not found in ${inputPath}`);
+        }
+        const updated = `${current.slice(0, index)}${newText}${current.slice(
+          index + oldText.length,
+        )}`;
+        await replaceFile(remotePath, updated);
+      },
+    });
   };
 
   const listDirectory = async (

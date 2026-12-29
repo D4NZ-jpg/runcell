@@ -55,6 +55,10 @@ function remoteOps(
       hostWorkDir: '/nonexistent-host',
       sandboxWorkDir: WORK_DIR,
     }),
+    fileMutations: new Map(),
+    sandboxId: 'sandbox',
+    settleOnAbort: () => true,
+    isStopped: () => false,
     stopGrepEarly,
   });
 }
