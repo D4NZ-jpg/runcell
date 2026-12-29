@@ -11,6 +11,7 @@ import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createAgent } from './create-agent.js';
+import type { CredentialStore } from './credentials.js';
 import { TurnError } from './errors.js';
 import { createThread, threadFromJSON, type ThreadState } from './thread.js';
 import type { AgentOptions, AgentSchema, RunOptionsBase } from './types.js';
@@ -273,6 +274,23 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     ]);
     expect(api.calls.at(-1)).toBe(DELETE);
     expect(api.sandboxes.size).toBe(0);
+  });
+
+  it('returns the files that tools changed', async () => {
+    await warmUp({ callMs: 10 });
+    provider.script.onRequest = holdCreation().send;
+    provider.script.answers = [
+      [{ name: 'write', arguments: { file_path: 'out.txt', content: 'new' } }],
+      'finished',
+    ];
+    const { result } = await observe(createTestAgent(), { prompt: 'go' });
+
+    expect(
+      result?.files.map(({ path, bytes }) => [
+        path,
+        Buffer.from(bytes).toString('utf8'),
+      ]),
+    ).toEqual([['out.txt', 'new']]);
   });
 
   it('starts the time limit of a command when the command can start', async () => {
@@ -943,6 +961,37 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       await agent.run({ prompt: 'again' });
       expect(provider.requests).toHaveLength(1);
       expect(provider.requests[0]?.body).toContain('/home/ubuntu/pi');
+    });
+
+    it('keeps the login of a pool when it starts again', async () => {
+      await warmUp({ cwd: '/home/ubuntu' });
+      provider.script.onRequest = holdCreation().send;
+      provider.script.answers = [SILENCE, 'done'];
+      const store: CredentialStore = {
+        withLock: async (_key, fn) => (await fn(undefined)).result,
+      };
+      const release = vi.fn(() => Promise.resolve(undefined));
+      const acquire = vi.fn(() =>
+        Promise.resolve({
+          key: 'login',
+          store,
+          release,
+        }),
+      );
+      const onError = vi.fn();
+      const { result, error } = await observe(
+        createTestAgent({
+          credentials: { type: 'pool', pool: { acquire } },
+          events: { onError },
+        }),
+        { prompt: 'go' },
+      );
+
+      expect(error).toBeUndefined();
+      expect(result?.text).toBe('done');
+      expect(onError).not.toHaveBeenCalled();
+      expect(acquire).toHaveBeenCalledTimes(1);
+      expect(release.mock.calls).toEqual([[{ answered: true }]]);
     });
 
     it('starts again when the only tool calls still wait for the sandbox', async () => {
