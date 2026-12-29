@@ -11,7 +11,11 @@ import type { ConcurrencyEvent, ConcurrencyLimiter } from './concurrency.js';
 import { createConcurrencyLimiter } from './concurrency-limiter.js';
 import { trackedLimiter } from './concurrency.fixture.js';
 import { createAgent } from './create-agent.js';
-import type { CredentialLeaseRequest, CredentialPool } from './credentials.js';
+import type {
+  CredentialLeaseRequest,
+  CredentialPool,
+  CredentialStore,
+} from './credentials.js';
 import type { CredentialSelectedEvent } from './types.js';
 import {
   ConcurrencyLeaseLostError,
@@ -820,4 +824,108 @@ describe('credential pool (end to end)', { timeout: 30_000 }, () => {
     expect(releases[2]).toEqual({ key: 'b', answered: true, failed: false });
     expect(childProbe.calls).toBe(2);
   });
+});
+
+describe('login reads (end to end)', { timeout: 30_000 }, () => {
+  /** A store that counts how each login is read. */
+  function countingStore() {
+    const reads: { key: string; isShared: boolean }[] = [];
+    const store: CredentialStore = {
+      readShared(key) {
+        reads.push({ key, isShared: true });
+        return Promise.resolve({ fake: { type: 'api_key', key } });
+      },
+      async withLock(key, fn) {
+        reads.push({ key, isShared: false });
+        return (await fn({ fake: { type: 'api_key', key } })).result;
+      },
+    };
+    return { reads, store };
+  }
+
+  it.each([
+    { source: 'pool', agentLimit: false, accountLimit: false },
+    { source: 'pool', agentLimit: true, accountLimit: false },
+    { source: 'pool', agentLimit: false, accountLimit: true },
+    { source: 'pool', agentLimit: true, accountLimit: true },
+    { source: 'chain', agentLimit: false, accountLimit: false },
+    { source: 'chain', agentLimit: true, accountLimit: false },
+  ])(
+    'every read of a $source takes the lock only with a limiter (agent: $agentLimit, account: $accountLimit)',
+    async ({ source, agentLimit, accountLimit }) => {
+      const { reads, store } = countingStore();
+      let readsBeforeChild = 0;
+      const pool: CredentialPool = {
+        acquire: ({ parent, triedKeys }) =>
+          Promise.resolve({
+            key: parent?.key ?? (triedKeys.length === 0 ? 'first' : 'second'),
+            store,
+            ...(accountLimit
+              ? { concurrency: { limiter: trackedLimiter(5).limiter } }
+              : {}),
+            release: ({ error }) =>
+              Promise.resolve(
+                error === undefined ? undefined : { retry: true },
+              ),
+          }),
+      };
+      const child = createAgent({
+        model: 'fake/model',
+        credentials:
+          source === 'pool'
+            ? { type: 'pool', pool }
+            : { type: 'shared', key: 'child', store },
+        pi: { extensions: [fakeProvider(() => ({ text: 'child' }))] },
+      });
+      const agent = createAgent({
+        model: 'fake/model',
+        credentials:
+          source === 'pool'
+            ? { type: 'pool', pool }
+            : [
+                { type: 'shared', key: 'first', store },
+                { type: 'shared', key: 'second', store },
+              ],
+        ...(agentLimit
+          ? { concurrency: { limiter: trackedLimiter(5).limiter } }
+          : {}),
+        tools: {
+          spawn: {
+            description: 'Start a run.',
+            schema: z.object({}),
+            execute: async () => {
+              readsBeforeChild = reads.length;
+              return (await child.run({ prompt: 'child' })).text;
+            },
+          },
+        },
+        pi: {
+          extensions: [
+            fakeProvider(({ index, toolResults }) => {
+              // The first login is refused; then one request is repeated.
+              if (index === 0) return { error: '401 Unauthorized' };
+              if (index === 1) return { error: 'overloaded_error' };
+              return toolResults === 0
+                ? { toolCall: { name: 'spawn', arguments: {} } }
+                : { text: 'done' };
+            }),
+          ],
+        },
+      });
+
+      expect((await agent.run({ prompt: 'go' })).text).toBe('done');
+
+      const keys = reads.map(({ key }) => key);
+      expect(new Set(keys.slice(0, readsBeforeChild))).toEqual(
+        new Set(['first', 'second']),
+      );
+      expect(keys[readsBeforeChild]).toBe(
+        source === 'pool' ? 'second' : 'child',
+      );
+      expect(keys.at(-1)).toBe('second');
+      expect(new Set(reads.map(({ isShared }) => isShared))).toEqual(
+        new Set([!agentLimit && !accountLimit]),
+      );
+    },
+  );
 });

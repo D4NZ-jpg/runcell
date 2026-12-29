@@ -256,11 +256,15 @@ multiple providers in parallel, so concurrent `withLock` calls for the same key
 holds the lock. Within one run, concurrent reads share a single `withLock`
 call; a write always takes its own.
 
-A store can also offer `read(key)`, which returns the blob without keeping
+A store can also offer `readShared(key)`, which returns the blob without keeping
 other readers out, so that parallel runs do not queue for one login. It must
 wait for a `withLock` call in progress for the key, in any process: a provider
 may refuse the old token as soon as a refresh starts. If it returns
 `undefined`, runcell reads again with `withLock`. The Postgres store has it.
+
+A run with a concurrency limiter, from the agent's `concurrency` or from the
+`limits` of `@runcell/accounts`, does not call `readShared`. It reads with
+`withLock`, also when the limiter is in memory or has its own pool.
 
 ```ts
 type StoredCredential =

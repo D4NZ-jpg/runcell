@@ -2703,9 +2703,9 @@ describe('defaultRuntime', () => {
       anthropic: { type: 'api_key', key: 'v1' },
     };
     let locks = 0;
-    const read = vi.fn(() => Promise.resolve(blob));
+    const readShared = vi.fn(() => Promise.resolve(blob));
     const store: CredentialStore = {
-      read,
+      readShared,
       async withLock(_key, fn) {
         locks += 1;
         const { result, next } = await fn(blob);
@@ -2739,7 +2739,7 @@ describe('defaultRuntime', () => {
       type: 'api_key',
       key: 'v1',
     });
-    expect(read).toHaveBeenCalledWith('tenant-a');
+    expect(readShared).toHaveBeenCalledWith('tenant-a');
     expect(locks).toBe(0);
 
     const rotated = { type: 'api_key', key: 'v2' };
@@ -2751,6 +2751,39 @@ describe('defaultRuntime', () => {
     blob = undefined;
     await expect(piCredentials.read('anthropic')).resolves.toBeUndefined();
     expect(locks).toBe(2);
+  });
+
+  it('does not call a `read` helper that a store has for itself', async () => {
+    const read = vi.fn(() =>
+      Promise.resolve({ anthropic: { type: 'api_key', key: 'unlocked' } }),
+    );
+    const store = {
+      read,
+      withLock: (_key, fn) =>
+        fn({ anthropic: { type: 'api_key', key: 'locked' } }).then(
+          ({ result }) => result,
+        ),
+    } satisfies CredentialStore & { read: unknown };
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [];
+      },
+    ]);
+    const runtime = await loadRuntime();
+    await runtime.run(
+      createRuntimeInput(z.object({ ok: z.boolean() }), {
+        config: { credentials: { mode: 'shared', key: 'tenant-a', store } },
+      }),
+    );
+    const { piCredentials } = state.piSettings[0] as {
+      piCredentials: { read(providerId: string): Promise<unknown> };
+    };
+    await expect(piCredentials.read('anthropic')).resolves.toEqual({
+      type: 'api_key',
+      key: 'locked',
+    });
+    expect(read).not.toHaveBeenCalled();
   });
 
   it('shares one locked read between concurrent shared credential reads and drops it on every write', async () => {

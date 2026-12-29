@@ -41,9 +41,10 @@ export interface CredentialStore {
    * `withLock` call in progress for the key, in any process: a provider may
    * refuse the old token as soon as a refresh starts. Return `undefined` when
    * nothing is stored; runcell then reads again with `withLock`. Without this
-   * method runcell reads with `withLock` only.
+   * method, and in a run with a concurrency limiter, runcell reads with
+   * `withLock` only.
    */
-  read?(key: string): Promise<AuthBlob | undefined>;
+  readShared?(key: string): Promise<AuthBlob | undefined>;
 }
 
 /**

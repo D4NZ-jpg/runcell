@@ -117,10 +117,10 @@ const blobB: AuthBlob = {
   anthropic: { type: 'oauth', access: 'a2', refresh: 'r2', expires: 2 },
 };
 
-/** `read` is optional in the contract; this store always has it. */
+/** `readShared` is optional in the contract; this store always has it. */
 async function read(store: CredentialStore, key = 'k') {
-  if (!store.read) throw new Error('The store has no "read".');
-  return store.read(key);
+  if (!store.readShared) throw new Error('The store has no "readShared".');
+  return store.readShared(key);
 }
 
 /** An OAuth provider that refuses a refresh token it has already seen. */
@@ -1038,7 +1038,7 @@ describe('derived key reuse', () => {
   }, 30_000);
 });
 
-describe('read', () => {
+describe('readShared', () => {
   /** Holds every shared read until the test releases it, in call order. */
   function createGatedDb() {
     const db = createFakeDb();
@@ -1498,6 +1498,42 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
       await close();
     }
   });
+
+  it.each([
+    { limit: 'lockTimeoutMs', config: { lockTimeoutMs: 100 } },
+    { limit: 'the session', config: { options: '-c lock_timeout=100' } },
+  ])(
+    'waits for a lock on the table within the limit of $limit',
+    async ({ limit, config }) => {
+      const { store, pool, table, close } = await openLogin(
+        `table${limit.length}`,
+        4,
+        config,
+      );
+      const migration = await pool.connect();
+      try {
+        await migration.query('BEGIN');
+        await migration.query(`LOCK TABLE "${table}" IN ACCESS EXCLUSIVE MODE`);
+        const running = read(store).catch((error: unknown) => error);
+        await new Promise(resolve => setTimeout(resolve, 300));
+        const checkedOut = pool.totalCount - pool.idleCount - 1;
+        if (limit === 'the session') {
+          expect(checkedOut).toBe(0);
+          await expect(running).resolves.toMatchObject({ code: '55P03' });
+        } else {
+          // PostgreSQL locks the table before the statement sets its timeout.
+          expect(checkedOut).toBe(1);
+          await expect(read(store)).rejects.toMatchObject({ code: '55P03' });
+          await migration.query('COMMIT');
+          await expect(running).resolves.toEqual(blobA);
+        }
+      } finally {
+        await migration.query('ROLLBACK');
+        migration.release();
+        await close();
+      }
+    },
+  );
 
   it('returns undefined when the row is deleted while a read waits', async () => {
     const { store, pool, table, close } = await openLogin('delete', 4);

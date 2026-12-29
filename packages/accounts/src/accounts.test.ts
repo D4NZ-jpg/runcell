@@ -1208,15 +1208,16 @@ describe('credentials', () => {
     await expect(statuses()).resolves.toEqual({ a: 'ready' });
   });
 
-  it.each(['withLock', 'read'] as const)(
+  it.each(['withLock', 'readShared'] as const)(
     'marks a refused login that the run got from %s as lost',
     async method => {
       const { accounts, add, fake, statuses } = setup();
       await add('a');
       fake.revoke('a');
       const lease = await poolOf(accounts).acquire(request());
-      if (method === 'read') await lease.store.read?.(lease.key);
-      else {
+      if (method === 'readShared') {
+        await lease.store.readShared?.(lease.key);
+      } else {
         await lease.store.withLock(lease.key, () =>
           Promise.resolve({ result: undefined }),
         );
@@ -1564,7 +1565,7 @@ describe('admin', () => {
     ]);
 
     // The run can neither read the login nor write it back.
-    await expect(lease.store.read?.(lease.key)).resolves.toBeUndefined();
+    await expect(lease.store.readShared?.(lease.key)).resolves.toBeUndefined();
     await expect(
       lease.store.withLock(lease.key, () =>
         Promise.resolve({

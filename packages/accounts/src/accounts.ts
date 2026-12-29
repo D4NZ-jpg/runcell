@@ -690,11 +690,11 @@ export function createAccounts<W extends string = string>(
     let writes: Promise<unknown> = Promise.resolve();
     /** `onResponse` saw a `429`, so a failure of the run for it is the same one. */
     let isRejected = false;
-    const read = store.read?.bind(store);
+    const readShared = store.readShared?.bind(store);
     const observed: CredentialStore = {
-      ...(read && {
-        read: async lockKey => {
-          const current = await read(lockKey);
+      ...(readShared && {
+        readShared: async lockKey => {
+          const current = await readShared(lockKey);
           // Without a login, runcell asks again with `withLock`, which throws.
           if (current) accessToken = oauthOf(current, provider.id)?.access;
           return current;

@@ -59,6 +59,11 @@ export interface PostgresCredentialStoreOptions {
    * value only as a last-resort guard against a wedged holder; on expiry
    * the call rejects with an error whose `code` is `55P03`, whether it
    * waited on the row lock or on a call in this process.
+   *
+   * `readShared` sends one statement, so its timeout does not cover a lock on
+   * the whole table, such as a migration's `ALTER TABLE`: the read that is
+   * running waits until the table is free. Set `lock_timeout` on the role or
+   * the connection to limit that wait too.
    */
   lockTimeoutMs?: number;
 
@@ -147,7 +152,7 @@ export function postgresCredentialStoreSql(
  * blob before deciding to refresh. Calls for a key from one process run
  * one at a time in that process, whether they reach the database or not.
  *
- * Reading: `read` takes `SELECT ... FOR KEY SHARE`, which waits for a
+ * Reading: `readShared` takes `SELECT ... FOR KEY SHARE`, which waits for a
  * `withLock` call in any process but not for other readers. Concurrent reads
  * of a key in one process share a query that starts after each of them asked,
  * so they hold one connection and never see an older blob.
@@ -444,7 +449,7 @@ export function createPostgresCredentialStore(
   };
 
   /** Read the row in one statement, without keeping other readers out. */
-  const readShared = async (key: string): Promise<AuthBlob | undefined> => {
+  const readRow = async (key: string): Promise<AuthBlob | undefined> => {
     // The exclusive lock also saves the rotated blob.
     if (unsaved.has(key)) return attempt(key, keepBlob);
     const cached = cache.get(key);
@@ -475,14 +480,14 @@ export function createPostgresCredentialStore(
       return queued(key, () => task(key, fn));
     },
 
-    async read(key) {
+    async readShared(key) {
       if (!(await reach(key))) return queued(key, () => offline(key, keepBlob));
       let next = nextReads.get(key);
       if (!next) {
         const previous = queues.get(key) ?? Promise.resolve();
         const blob = previous.then(() => {
           nextReads.delete(key);
-          return readShared(key);
+          return readRow(key);
         });
         enqueue(key, previous, blob);
         next = { previous, blob };
