@@ -113,6 +113,22 @@ its tools.
 npm install pdfjs-dist @napi-rs/canvas   # enables readPdfPages
 ```
 
+The model, `onToolResult`, and threads get the page images. UI message streams
+send a short text with the type and size of each image instead, because chat
+clients post every tool output back on each later turn, and runcell does not
+read it there. To show the pages in your UI, list the tool:
+
+```ts
+return agent
+  .stream({ messages, signal: req.signal })
+  .toUIMessageStreamResponse({
+    sendTools: { readPdfPages: true }, // unlisted tools still stream in full
+  });
+```
+
+Images from your own tools are always sent. To keep them off the wire, use
+`'names-only'` for that tool.
+
 ### Wire-level controls
 
 `toUIMessageStreamResponse` and `toUIMessageStream` accept options mirroring
