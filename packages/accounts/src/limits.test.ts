@@ -1,3 +1,4 @@
+import { createPostgresConcurrencyLimiter } from '@runcell/postgres-concurrency';
 import {
   ConcurrencyConfigError,
   ConcurrencyTimeoutError,
@@ -10,7 +11,7 @@ import {
   createAccounts,
   type Accounts,
 } from './accounts.js';
-import { openDatabase } from './database.js';
+import { accountsSql, openDatabase } from './database.js';
 import { createAccountLimiter } from './limits.js';
 import {
   accountsSql010,
@@ -376,6 +377,83 @@ describe('limits', () => {
     },
   );
 
+  it('uses the default limiter tables for an empty prefix', async () => {
+    const { accounts, add, sql } = setup({
+      limits: { maxConcurrent: 1 },
+      concurrencyTablePrefix: '',
+    });
+    await add('a');
+    const run = await limiterOf(accounts);
+    await run.start();
+    const { rows } = await sql.query(
+      `SELECT state FROM runcell_concurrency_entries WHERE limiter = $1`,
+      [run.lease.key],
+    );
+    expect(rows).toEqual([{ state: 'granted' }]);
+  });
+
+  it('writes the default limiter tables into the migration for an empty prefix', () => {
+    const migration = accountsSql({ concurrencyTablePrefix: '' });
+    expect(migration).toBe(accountsSql());
+    expect(migration).toContain('"runcell_concurrency_limiters"');
+  });
+
+  it('counts the demand on each account as its limiter does', async () => {
+    const { accounts, actor, fake, sql, tables } = setup({
+      limits: { maxConcurrent: 4 },
+    });
+    await accounts.list(); // Create the tables.
+    const { account } = await accounts.importAccount(
+      { name: 'a', credential: fake.issue('a'), externalId: "o'ne, two" },
+      { actor },
+    );
+    const names = [`account:${account.id}`, `account:o'ne "two", {}`, 'none'];
+    const live = "now() + interval '1 hour'";
+    const over = "now() - interval '1 hour'";
+    const entries = [
+      ['granted', live, 'NULL', live],
+      ['granted', over, 'NULL', live], // Its heartbeat does not count.
+      ['granted', live, 'NULL', over],
+      ['waiting', live, 'NULL', 'NULL'],
+      ['waiting', live, live, 'NULL'],
+      ['waiting', live, over, 'NULL'],
+      ['waiting', over, 'NULL', 'NULL'],
+      ['expired', live, 'NULL', live],
+    ];
+    const table = `${tables.concurrencyTablePrefix}_entries`;
+    for (const [index, name] of names.slice(0, 2).entries()) {
+      for (const [state, heartbeat, deadline, lease] of entries.slice(index)) {
+        await sql.query(
+          `INSERT INTO ${table} (id, limiter, workload, state,
+             heartbeat_expires_at, wait_deadline, lease_expires_at,
+             request_id, run_id, root_run_id)
+           VALUES (gen_random_uuid()::text, $1, 'default', $2,
+             ${heartbeat}, ${deadline}, ${lease}, 'r', 'r', 'r')`,
+          [name, state],
+        );
+      }
+    }
+
+    const demands = await openDatabase({
+      ...tables,
+      ensureSchema: false,
+      limited: true,
+    }).demands(names);
+    const expected = await Promise.all(
+      names.map(async name => {
+        const { active, queued } = await createPostgresConcurrencyLimiter({
+          db: tables.pool,
+          name,
+          tablePrefix: tables.concurrencyTablePrefix,
+          maxConcurrent: 4,
+        }).stats();
+        return active + queued;
+      }),
+    );
+    expect(names.map(name => demands.get(name) ?? 0)).toEqual(expected);
+    expect(expected).toEqual([4, 3, 0]);
+  });
+
   it('skips an account whose slot another process holds', async () => {
     const { accounts, add, another } = setup({
       limits: { maxConcurrent: 1 },
@@ -706,6 +784,23 @@ describe('limits of one account', () => {
       keys.push((await limiterOf(accounts, 'chat')).lease.key);
     }
     expect(keys).toEqual([`account:${id}`, `account:${id}`, `account:${id}`]);
+  });
+
+  it('count an account as full by its limits in another process', async () => {
+    const { accounts, actor, add, another } = setup({
+      limits: { maxConcurrent: 2 },
+      strategy: 'fill-first',
+    });
+    const { id: first } = await add('a');
+    const { id: second } = await add('b');
+    await accounts.setLimits(first, { maxConcurrent: 1 }, { actor });
+    const busy = await limiterOf(accounts);
+    expect(busy.lease.key).toBe(`account:${first}`);
+    await busy.start();
+
+    // One of two common slots is free, but not one of the account's own.
+    const { lease } = await limiterOf(another());
+    expect(lease.key).toBe(`account:${second}`);
   });
 
   it('are stored on the upgraded table of 0.1.0', async () => {

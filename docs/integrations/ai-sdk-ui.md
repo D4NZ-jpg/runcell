@@ -47,6 +47,10 @@ parts with their `input`, `output`, and state. `message.metadata` carries
 the run's `usage` (token counts, `costUsd`, `costMeasured`) and `sessionId`
 from the finish chunk.
 
+The output of the built-in `readPdfPages` tool has a short text in place of
+each page image. To send the images, set `sendTools: { readPdfPages: true }`;
+`sendTools: true` alone does not send them.
+
 ## Controlling what crosses the wire
 
 `toUIMessageStreamResponse` accepts the same option names as the AI SDK's,

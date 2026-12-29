@@ -633,6 +633,151 @@ describe('snapshot and restoreSandbox', () => {
     }
   });
 
+  describe('on a custom provider', () => {
+    type Session = Awaited<ReturnType<SandboxProvider['createSession']>>;
+    type Read = Session['readBinaryFile'];
+
+    /** A handle whose reads go through `onRead`, with the peak of reads at once. */
+    async function createObservedSandbox(
+      onRead: (input: Parameters<Read>[0], read: Read) => ReturnType<Read>,
+      options: { maxConcurrentFileCalls?: number } = {
+        maxConcurrentFileCalls: 16,
+      },
+    ) {
+      const reads = { inFlight: 0, peak: 0, paths: [] as string[] };
+      const base = createSandboxProvider({ type: 'virtual' });
+      const sandbox = await createSandbox({
+        type: 'custom',
+        ...options,
+        provider: {
+          specificationVersion: 'harness-sandbox-v1',
+          providerId: 'observed',
+          createSession: async sessionOptions => {
+            const session = await base.createSession(sessionOptions);
+            const read = session.readBinaryFile.bind(session);
+            return new Proxy(session, {
+              get(target, property) {
+                if (property === 'readBinaryFile') {
+                  return async (input: Parameters<Read>[0]) => {
+                    reads.paths.push(path.posix.basename(input.path));
+                    reads.inFlight += 1;
+                    reads.peak = Math.max(reads.peak, reads.inFlight);
+                    try {
+                      await new Promise(resolve => setTimeout(resolve, 2));
+                      return await onRead(input, read);
+                    } finally {
+                      reads.inFlight -= 1;
+                    }
+                  };
+                }
+                const value = Reflect.get(target, property, target) as unknown;
+                return typeof value === 'function'
+                  ? (value as (...args: unknown[]) => unknown).bind(target)
+                  : value;
+              },
+            });
+          },
+        },
+      });
+      return { sandbox, reads };
+    }
+
+    const names = Array.from(
+      { length: 40 },
+      (_, index) => `f${String(index).padStart(2, '0')}.txt`,
+    );
+    const snapshotOf = (paths: string[]) => ({
+      version: 1,
+      files: paths.map(name => ({
+        path: name,
+        data: Buffer.from(name).toString('base64'),
+      })),
+    });
+
+    it.each([
+      [undefined, 1],
+      [16, 16],
+      [3, 3],
+    ])(
+      'reads files in path order with maxConcurrentFileCalls %s, %i at once',
+      async (maxConcurrentFileCalls, peak) => {
+        const { sandbox, reads } = await createObservedSandbox(
+          (input, read) => read(input),
+          maxConcurrentFileCalls === undefined
+            ? {}
+            : { maxConcurrentFileCalls },
+        );
+        try {
+          for (const name of [...names].reverse()) {
+            await sandbox.writeFile(name, name);
+          }
+          expect(await sandbox.snapshot()).toEqual(snapshotOf(names));
+          expect(reads.peak).toBe(peak);
+        } finally {
+          await sandbox.destroy();
+        }
+      },
+    );
+
+    it('leaves out a file that disappears and captures an empty workspace', async () => {
+      const { sandbox } = await createObservedSandbox((input, read) =>
+        input.path.endsWith('f05.txt') ? Promise.resolve(null) : read(input),
+      );
+      try {
+        expect(await sandbox.snapshot()).toEqual(snapshotOf([]));
+        for (const name of names) await sandbox.writeFile(name, name);
+        expect(await sandbox.snapshot()).toEqual(
+          snapshotOf(names.filter(name => name !== 'f05.txt')),
+        );
+      } finally {
+        await sandbox.destroy();
+      }
+    });
+
+    it('rejects with a failed read once no read is in flight', async () => {
+      const { sandbox, reads } = await createObservedSandbox((input, read) =>
+        input.path.endsWith('f05.txt')
+          ? Promise.reject(new Error('connection lost'))
+          : read(input),
+      );
+      try {
+        for (const name of names) await sandbox.writeFile(name, name);
+        await expect(sandbox.snapshot()).rejects.toThrow('connection lost');
+        expect(reads.inFlight).toBe(0);
+        expect(reads.paths.length).toBeLessThan(names.length);
+      } finally {
+        await sandbox.destroy();
+      }
+    });
+
+    it('reads files above 1 MiB one at a time', async () => {
+      const largeInFlight = { now: 0, peak: 0 };
+      const { sandbox } = await createObservedSandbox(async (input, read) => {
+        const isLarge = input.path.endsWith('.bin');
+        if (isLarge) largeInFlight.now += 1;
+        largeInFlight.peak = Math.max(largeInFlight.peak, largeInFlight.now);
+        await new Promise(resolve => setTimeout(resolve, 2));
+        if (isLarge) largeInFlight.now -= 1;
+        return read(input);
+      });
+      try {
+        const large = ['a.bin', 'm.bin', 'z.bin'];
+        for (const name of large) {
+          await sandbox.writeFile(name, new Uint8Array(1024 * 1024 + 1));
+        }
+        for (const name of names) await sandbox.writeFile(name, name);
+        const { files } = await sandbox.snapshot();
+        expect(files.map(file => file.path)).toEqual(
+          [...names, ...large].sort(),
+        );
+        expect(files[0]?.data).toHaveLength(1_398_104);
+        expect(largeInFlight.peak).toBe(1);
+      } finally {
+        await sandbox.destroy();
+      }
+    });
+  });
+
   it('rejects when the file listing fails', async () => {
     const base = createSandboxProvider({ type: 'virtual' });
     const session = await base.createSession();

@@ -61,7 +61,8 @@ export function Chat() {
   into the run workspace under `attachments/`, and the agent reads them with
   its file tools. With the optional peers `pdfjs-dist` and `@napi-rs/canvas`
   installed, PDF attachments get a built-in `readPdfPages` tool that renders
-  pages as images the model can view. See
+  pages as images the model can view. The browser gets a short text instead
+  of the images unless you set `sendTools: { readPdfPages: true }`. See
   [messages input](../streaming.md#zero-glue-chat-frontends) for limits.
 
 ## Controlling what crosses the wire

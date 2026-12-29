@@ -182,12 +182,14 @@ function upgrades(
 
 /** The table definitions, for a migration when `ensureSchema` is `false`. */
 export function accountsSql(options: TableOptions = {}): string {
+  // An empty prefix means the default too, as in `createAccounts`.
+  const prefix = options.concurrencyTablePrefix;
   return [
     ...statements(options),
     ...upgrades(options.table ?? 'runcell_accounts').map(
       ({ statement }) => statement,
     ),
-    ...postgresConcurrencySchemaSql(options.concurrencyTablePrefix),
+    ...postgresConcurrencySchemaSql(prefix === '' ? undefined : prefix),
   ]
     .map(statement => `${statement};\n`)
     .join('\n');
@@ -207,8 +209,11 @@ export function openDatabase({
   const {
     table = 'runcell_accounts',
     credentialsTable,
-    concurrencyTablePrefix = DEFAULT_CONCURRENCY_PREFIX,
+    concurrencyTablePrefix: prefix = '',
   } = tables;
+  // An empty prefix means the default too, as for each account's limiter.
+  const concurrencyTablePrefix =
+    prefix === '' ? DEFAULT_CONCURRENCY_PREFIX : prefix;
   const accounts = quote(table);
   const state = quote(`${table}_state`);
   const credentials = quote(credentialsTable ?? 'runcell_credentials');
