@@ -737,6 +737,7 @@ async function runAttemptInWorkDir({
     ownsSandbox,
     outlivesRun,
     fileCallLimits,
+    stopGrepEarly,
   } = resolveRunSandbox({ config, runOptions });
 
   // A thread carries its own compressed journal, so it can resume the exact
@@ -768,8 +769,8 @@ async function runAttemptInWorkDir({
 
   const harnessAgent = new HarnessAgent({
     id: 'runcell',
-    harness: createPi(
-      await createPiSettings(
+    harness: createPi({
+      ...(await createPiSettings(
         { ...config, credentials, maxConcurrentReads: fileCallLimits.reads },
         providerEnv,
         runOptions.pi?.thinkingLevel,
@@ -782,8 +783,9 @@ async function runAttemptInWorkDir({
           adapterSession = session;
           onAdapterSession?.(session);
         },
-      ),
-    ),
+      )),
+      stopGrepEarly,
+    }),
     permissionMode: 'allow-all',
     instructions: schema
       ? 'When the task is complete, call submitResult with the structured result.'
@@ -1745,6 +1747,7 @@ export function resolveRunSandbox({
   /** Whether the workspace files can still exist after the run. */
   outlivesRun: boolean;
   fileCallLimits: FileCallLimits;
+  stopGrepEarly: boolean;
 } {
   const reused = getSandboxInternals(runOptions.sandbox);
   if (reused) {
@@ -1754,6 +1757,7 @@ export function resolveRunSandbox({
       ownsSandbox: false,
       outlivesRun: true,
       fileCallLimits: reused.fileCallLimits,
+      stopGrepEarly: reused.stopGrepEarly,
     };
   }
 
@@ -1768,6 +1772,7 @@ export function resolveRunSandbox({
     outlivesRun:
       sandboxConfig.type === 'host' || sandboxConfig.type === 'custom',
     fileCallLimits: fileCallLimitsFor(sandboxConfig),
+    stopGrepEarly: sandboxConfig.type === 'virtual',
   };
 }
 

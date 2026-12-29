@@ -151,7 +151,11 @@ export async function createSandbox(
   option: SandboxOption = { type: 'virtual' },
 ): Promise<Sandbox> {
   const config = resolveSandboxConfig(option);
-  return createHandleFromProvider(createSandboxProvider(config), config);
+  return createHandleFromProvider(
+    createSandboxProvider(config),
+    config,
+    config.type === 'virtual',
+  );
 }
 
 /**
@@ -162,6 +166,8 @@ interface SandboxInternals {
   reusedSession: HarnessV1NetworkSandboxSession;
   sessionToken: string;
   fileCallLimits: FileCallLimits;
+  /** `grep` in this sandbox is just-bash's own; see `PiSessionSettings`. */
+  stopGrepEarly: boolean;
 }
 
 const internalsRegistry = new WeakMap<Sandbox, SandboxInternals>();
@@ -189,12 +195,18 @@ export async function createVirtualSandbox(
   const provider = createVirtualSandboxProvider(
     options.env ? { env: options.env } : {},
   );
-  return createHandleFromProvider(provider, { type: 'virtual' });
+  return createHandleFromProvider(
+    provider,
+    { type: 'virtual' },
+    // A caller's PATH may put another grep first.
+    options.env?.['PATH'] === undefined,
+  );
 }
 
 async function createHandleFromProvider(
   provider: SandboxProvider,
   config: SandboxConfig,
+  stopGrepEarly: boolean,
 ): Promise<Sandbox> {
   const fileCallLimits = fileCallLimitsFor(config);
   const sessionToken = randomUUID();
@@ -223,6 +235,7 @@ async function createHandleFromProvider(
       reusedSession: guardSession(session),
       sessionToken,
       fileCallLimits,
+      stopGrepEarly,
     });
     return sandbox;
   } catch (error) {
