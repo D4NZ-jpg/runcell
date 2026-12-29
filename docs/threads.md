@@ -77,6 +77,11 @@ provider's prompt cache for their common history. When two branches run at the
 same time in one process, one of them gets a new workspace directory name. Its
 first turn after the split can miss the cache.
 
+On `host`, `vercel` and `custom` sandboxes, a run without a `sessionId` or a
+sandbox handle gets a new workspace directory. runcell states its path at the
+end of the prompt that it sends to the model, not in the system prompt, so these
+runs share the prompt cache too. `thread.messages` keeps your text as it is.
+
 ## Threads and sandboxes are independent
 
 A thread remembers the **conversation**; a sandbox holds the **files**. They
