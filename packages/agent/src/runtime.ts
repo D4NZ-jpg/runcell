@@ -605,7 +605,10 @@ async function runAttemptInWorkDir({
   const { credentials, account } = runAttempt;
   const files = normalizeFiles(runOptions.files ?? []);
   const changedFiles = new Map<string, ChangedFile>();
-  let text = '';
+  // One entry for each text part, so that the part of a failed request can be
+  // left out when the request is repeated.
+  const textParts = new Map<string, string>();
+  const droppedTextIds = new Set<string>();
   let finishReason: string;
   const usage: PiSessionUsageTotals = {
     inputTokens: 0,
@@ -624,6 +627,12 @@ async function runAttemptInWorkDir({
 
   const schema = runOptions.schema;
   const events = mergeEvents(agentOptions.events, runOptions.events);
+  const isTextRead =
+    onTextDelta !== undefined ||
+    onStreamPart !== undefined ||
+    // The merged events always have every callback.
+    agentOptions.events?.onText !== undefined ||
+    runOptions.events?.onText !== undefined;
   const threadInternals = getThreadInternals(runOptions.thread);
   const outcome = { succeeded: false };
   let interrupted = false;
@@ -739,6 +748,13 @@ async function runAttemptInWorkDir({
         session => {
           adapterSession = session;
         },
+        textIds => {
+          // Text that someone already read cannot be taken back. A schema
+          // run goes on, because its result is the submitted value.
+          if (isTextRead && schema === undefined) return 'fail';
+          for (const id of textIds) droppedTextIds.add(id);
+          return 'replace';
+        },
       ),
     ),
     permissionMode: 'allow-all',
@@ -818,6 +834,10 @@ async function runAttemptInWorkDir({
     );
 
   const complete = (data: unknown): RunResult<unknown> => {
+    const text = [...textParts]
+      .filter(([id]) => !droppedTextIds.has(id))
+      .map(([, part]) => part)
+      .join('');
     recordThreadTurn(threadInternals, runOptions.prompt, text, data);
     outcome.succeeded = true;
     return {
@@ -875,8 +895,8 @@ async function runAttemptInWorkDir({
             changedFiles,
             abortSignal: runOptions.signal,
             sessionId: session.sessionId,
-            appendText(delta) {
-              text += delta;
+            appendText(id, delta) {
+              textParts.set(id, (textParts.get(id) ?? '') + delta);
               runAttempt.progress.textProduced = true;
               onTextDelta?.(delta);
             },
@@ -2028,7 +2048,7 @@ async function handleStreamPart({
   changedFiles: Map<string, ChangedFile>;
   abortSignal?: AbortSignal;
   sessionId: string;
-  appendText: (delta: string) => void;
+  appendText: (id: string, delta: string) => void;
   setFinishReason: (reason: string) => void;
   addUsage: (usage: PiSessionUsageTotals) => void;
   setStreamError: (cause: unknown) => void;
@@ -2037,7 +2057,7 @@ async function handleStreamPart({
   switch (part.type) {
     case 'text-delta': {
       const delta = typeof part['text'] === 'string' ? part['text'] : '';
-      appendText(delta);
+      appendText(typeof part['id'] === 'string' ? part['id'] : '', delta);
       safeEmit(events?.onText, delta);
       return;
     }
@@ -2168,6 +2188,7 @@ async function createPiSettings(
   onProviderResponse?: CredentialLease['onResponse'],
   onAnswered?: () => void,
   onSessionStart?: PiHarnessSettings['onSessionStart'],
+  onTextDropped?: PiHarnessSettings['onTextDropped'],
 ): Promise<PiHarnessSettings> {
   const { credentials, model, systemPrompt, extensions } = config;
   const thinkingLevel = runThinkingLevel ?? config.thinkingLevel;
@@ -2228,6 +2249,7 @@ async function createPiSettings(
         }
       : {}),
     ...(onSessionStart ? { onSessionStart } : {}),
+    ...(onTextDropped ? { onTextDropped } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(transport ? { transport } : {}),
     ...(config.httpIdleTimeoutMs !== undefined
