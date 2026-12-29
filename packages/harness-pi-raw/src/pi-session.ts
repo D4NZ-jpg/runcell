@@ -53,6 +53,7 @@ import {
 } from './pi-translate';
 import {
   cachesWholeBlocks,
+  extensionsReadPrompt,
   insertPriorTurns,
   priorTurnsFit,
   type PiPriorTurns,
@@ -362,8 +363,9 @@ export interface PiSessionSettings {
    * An earlier conversation to send as real turns before the first prompt of a
    * fresh session. The caller's prompt text must also contain that history: it
    * is sent instead when real turns would not save prompt cache cost on the
-   * resolved model (see {@link cachesWholeBlocks}) or the history is too long
-   * for it (see {@link priorTurnsFit}). Resumed sessions ignore this.
+   * session's model (see {@link cachesWholeBlocks}), the history is too long
+   * for it (see {@link priorTurnsFit}), or an extension handles the prompt (see
+   * {@link extensionsReadPrompt}). Resumed sessions ignore this.
    */
   readonly priorTurns?: PiPriorTurns;
 
@@ -1221,13 +1223,16 @@ export async function createPiSession(
    * prompt that asks Pi to continue its own thread after a rerun resume).
    */
   async function runTurn(turnOpts: {
-    text: string;
+    /** Runs right before the prompt, when model and extensions are known. */
+    preparePrompt: (session: AgentSession) => {
+      text: string;
+      priorTurns?: PiPriorTurns['turns'];
+    };
     tools: ReadonlyArray<HarnessV1ToolSpec>;
     emit: (part: HarnessV1StreamPart) => void;
     abortSignal?: AbortSignal;
     /** Runs once Pi has the prompt; a cancelled setup never gets there. */
     onPromptStart?: () => void;
-    priorTurns?: PiPriorTurns['turns'];
   }): Promise<HarnessV1PromptControl> {
     if (stopped) {
       throw new Error('Pi session has been stopped.');
@@ -1288,6 +1293,8 @@ export async function createPiSession(
       hostToolNames: userTools.map(spec => spec.name),
       nativeToCommon: NATIVE_TO_COMMON,
     });
+
+    const { text, priorTurns = [] } = turnOpts.preparePrompt(piSession!);
 
     turnOpts.emit({ type: 'stream-start' });
     for (const part of pendingCompactionParts.splice(0)) {
@@ -1409,7 +1416,6 @@ export async function createPiSession(
         });
       };
 
-      const priorTurns = turnOpts.priorTurns ?? [];
       const stopInsertingPriorTurns =
         priorTurns.length > 0
           ? insertPriorTurns(session, priorTurns)
@@ -1417,13 +1423,10 @@ export async function createPiSession(
 
       try {
         // With history, a message that starts with "/" stays plain text, as it
-        // does inside a transcript. For other messages expansion stays on,
-        // because an `input` handler can turn them into a "/skill:name".
+        // does inside a transcript.
         await session.prompt(
-          turnOpts.text,
-          priorTurns.length > 0 && turnOpts.text.startsWith('/')
-            ? { expandPromptTemplates: false }
-            : undefined,
+          text,
+          priorTurns.length > 0 ? { expandPromptTemplates: false } : undefined,
         );
 
         // Pi can surface an abort or a provider error as a resolved prompt
@@ -1550,25 +1553,33 @@ export async function createPiSession(
     doPromptTurn: async (
       promptOpts: HarnessV1PromptTurnOptions,
     ): Promise<HarnessV1PromptControl> => {
-      const priorTurns =
-        !instructionsApplied &&
-        input.settings.priorTurns &&
-        resolvedModel &&
-        cachesWholeBlocks(resolvedModel) &&
-        priorTurnsFit(
-          input.settings.priorTurns,
-          resolvedModel.contextWindow,
-          settingsManager.getCompactionReserveTokens(resolvedModel),
-        )
-          ? input.settings.priorTurns
-          : undefined;
-      let text = priorTurns?.prompt ?? extractUserText(promptOpts.prompt);
-      if (!instructionsApplied && promptOpts.instructions) {
-        text = frameInstructions(promptOpts.instructions, text);
-      }
+      const promptText = extractUserText(promptOpts.prompt);
 
       return runTurn({
-        text,
+        preparePrompt: session => {
+          const { model } = session;
+          const priorTurns =
+            !instructionsApplied &&
+            input.settings.priorTurns &&
+            model &&
+            cachesWholeBlocks(model) &&
+            !extensionsReadPrompt(session) &&
+            priorTurnsFit(
+              input.settings.priorTurns,
+              model.contextWindow,
+              settingsManager.getCompactionReserveTokens(model),
+            )
+              ? input.settings.priorTurns
+              : undefined;
+          const text = priorTurns?.prompt ?? promptText;
+          return {
+            text:
+              !instructionsApplied && promptOpts.instructions
+                ? frameInstructions(promptOpts.instructions, text)
+                : text,
+            ...(priorTurns ? { priorTurns: priorTurns.turns } : {}),
+          };
+        },
         tools: promptOpts.tools ?? [],
         emit: promptOpts.emit,
         abortSignal: promptOpts.abortSignal,
@@ -1577,7 +1588,6 @@ export async function createPiSession(
         onPromptStart: () => {
           instructionsApplied = true;
         },
-        ...(priorTurns ? { priorTurns: priorTurns.turns } : {}),
       });
     },
 
@@ -1601,7 +1611,7 @@ export async function createPiSession(
        * runtime cannot do a lossless attach.
        */
       return runTurn({
-        text: '',
+        preparePrompt: () => ({ text: '' }),
         tools: continueOpts.tools ?? [],
         emit: continueOpts.emit,
         abortSignal: continueOpts.abortSignal,

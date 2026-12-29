@@ -87,15 +87,33 @@ because its prompt cache reuses only whole blocks, and a transcript is a single
 block that changes on every turn. Neighboring messages with the same role are
 joined. This applies to Claude models on the Anthropic Messages API, on Amazon
 Bedrock, and on OpenAI-compatible APIs whose model entry sets
-`compat.cacheControlFormat` to `'anthropic'`. The model that serves the attempt
-decides, also after a [credential fallback](./credentials.md#fallback-chain).
+`compat.cacheControlFormat` to `'anthropic'`. The format is chosen right before
+the prompt, for the model that the session has then, also after a
+[credential fallback](./credentials.md#fallback-chain).
+
+The provider can reuse the history only if everything before it stays the same,
+including the workspace path in the system prompt. Today, only the built-in
+virtual sandbox keeps that path across runs, and only without a `sessionId`.
+Host, Vercel, and custom sandboxes use a new path for each session, so there the
+format changes but the history is still paid for in full on every turn, unless
+the path is fixed, as with a
+[caller-owned sandbox](./api.md#conversation-cache-identity).
+
 Claude still receives the transcript when:
 
+- an extension handles `input`, `before_agent_start`, `message_start`,
+  `message_end`, or `agent_end`. These events carry only the prompt, so with real
+  turns a handler that masks or blocks text would miss the earlier messages.
+  `context` and `before_provider_request` handlers get the whole conversation in
+  either format
 - the history starts with an assistant message or contains a `system` message
 - the user message before the newest one has no text answer, because the
   assistant only used tools, the answer was aborted before any text, or the user
   sent several messages in a row. The transcript keeps that earlier request apart
   from the new message, but does not say what the tools did
+- an answer was stopped in the browser in the middle of its text. The AI SDK marks
+  such a text part with `state: 'streaming'`. An answer that failed or was aborted
+  on the server has no such mark and is sent as a finished turn
 - a message consists only of characters that Claude would not receive as text,
   such as half of a split emoji
 - the run has a `schema`
@@ -104,12 +122,12 @@ Claude still receives the transcript when:
 
 A slash command such as `/skill:name args` is expanded only when it is the only
 message in the history. Otherwise it is sent as plain text. A skill that an
-extension's `input` handler chooses for a message without a leading slash is
-still expanded.
+extension's `input` handler chooses is always expanded.
 
 **The client controls `messages`.** It can change or invent any message,
-including assistant messages, and those reach Claude as its own earlier turns. Do not rely on this history for permissions or approvals. When the
-history must be trusted, keep it on the server with [threads](./threads.md) and
+including assistant messages, and those reach Claude as its own earlier turns. Do
+not rely on this history for permissions or approvals. When the history must be
+trusted, keep it on the server with [threads](./threads.md) and
 accept only the new message from the client.
 
 Attachments (`file` parts with data URLs, the format `useChat` and

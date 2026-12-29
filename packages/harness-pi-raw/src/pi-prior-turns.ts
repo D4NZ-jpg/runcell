@@ -75,6 +75,29 @@ export function priorTurnsFit(
 }
 
 /**
+ * Extension events that carry the new prompt but not the session journal. On a
+ * transcript an extension can mask, block, or record the whole conversation in
+ * them. Every other event has the journal or the request, or no text at all.
+ */
+const PROMPT_ONLY_EVENTS = [
+  'input',
+  'before_agent_start',
+  'message_start',
+  'message_end',
+  'agent_end',
+];
+
+/**
+ * Whether an extension of this session would miss earlier turns that are not
+ * part of the prompt.
+ */
+export function extensionsReadPrompt(
+  session: Pick<AgentSession, 'hasExtensionHandlers'>,
+): boolean {
+  return PROMPT_ONLY_EVENTS.some(event => session.hasExtensionHandlers(event));
+}
+
+/**
  * Write earlier turns into the session journal when the next prompt starts.
  *
  * Pi writes its system prompt to the journal together with the first user

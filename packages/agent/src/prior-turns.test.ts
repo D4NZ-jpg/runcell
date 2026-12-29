@@ -542,29 +542,185 @@ describe('slash commands in a messages history', () => {
     ]);
   });
 
-  it('expands a skill that an input handler chose for a message with history', async () => {
+  it.each(['send the invoice', '/invoice'])(
+    'expands a skill that an input handler chose for %j after earlier messages',
+    async newest => {
+      const { agent, requests } = setup(undefined, {
+        extensions: [
+          pi => {
+            pi.on('input', event => ({
+              action: 'transform',
+              text: `/skill:invoice ${event.text}`,
+            }));
+          },
+        ],
+      });
+      await agent.run({
+        files: [
+          {
+            path: '.pi/skills/invoice/SKILL.md',
+            text: '---\nname: invoice\ndescription: Invoices.\n---\nSKILL BODY',
+          },
+        ],
+        messages: [user('hi'), assistant('hello'), user(newest)],
+      });
+      const turns = conversation(requests[0]);
+      expect(turns).toHaveLength(1);
+      expect(turns[0]?.text).toMatch(/^<skill name="invoice"/);
+      expect(turns[0]?.text).toContain(
+        'SKILL BODY\n</skill>\n\nConversation so far:\nUser: hi\n' +
+          `Assistant: hello\n\n${newest}`,
+      );
+    },
+  );
+});
+
+describe('a messages history with extensions that handle the prompt', () => {
+  const CARD = '4111-1111';
+  const messages = [user(`my card is ${CARD}`), assistant('ok'), user('go on')];
+  const transcript = (card: string) => [
+    {
+      role: 'user',
+      text: `Conversation so far:\nUser: my card is ${card}\nAssistant: ok\n\ngo on`,
+    },
+  ];
+  const mask = <T>(value: T): T =>
+    JSON.parse(JSON.stringify(value).replaceAll(CARD, '****')) as T;
+
+  it.each<[string, ExtensionFactory]>([
+    [
+      'input',
+      pi => {
+        pi.on('input', event => ({
+          action: 'transform',
+          text: mask(event.text),
+        }));
+      },
+    ],
+    [
+      'message_start',
+      pi => {
+        pi.on('message_start', event => {
+          Object.assign(event.message, mask(event.message));
+        });
+      },
+    ],
+    [
+      'message_end',
+      pi => {
+        pi.on('message_end', event => ({ message: mask(event.message) }));
+      },
+    ],
+  ])('lets handlers of %s mask earlier messages', async (_name, extension) => {
+    const { agent, requests } = setup(undefined, { extensions: [extension] });
+    await agent.run({ messages });
+    expect(requests).toHaveLength(1);
+    expect(conversation(requests[0])).toEqual(transcript('****'));
+  });
+
+  it('lets an input handler block a run because of an earlier message', async () => {
     const { agent, requests } = setup(undefined, {
       extensions: [
         pi => {
-          pi.on('input', event => ({
-            action: 'transform',
-            text: `/skill:invoice ${event.text}`,
-          }));
+          pi.on('input', event =>
+            event.text.includes(CARD) ? { action: 'handled' } : undefined,
+          );
         },
       ],
     });
-    await agent.run({
-      files: [
-        {
-          path: '.pi/skills/invoice/SKILL.md',
-          text: '---\nname: invoice\ndescription: Invoices.\n---\nSKILL BODY',
+    await agent.run({ messages });
+    expect(requests).toHaveLength(0);
+  });
+
+  it('lets a before_agent_start handler abort because of an earlier message', async () => {
+    const { agent, requests } = setup(undefined, {
+      extensions: [
+        pi => {
+          pi.on('before_agent_start', (event, context) => {
+            if (event.messageType === 'user' && event.prompt.includes(CARD)) {
+              context.abort();
+            }
+          });
         },
       ],
-      messages: [user('hi'), assistant('hello'), user('send the invoice')],
     });
-    expect(conversation(requests[0]).at(-1)?.text).toMatch(
-      /SKILL BODY\n<\/skill>\n\n[\s\S]*send the invoice$/,
-    );
+    await expect(agent.run({ messages })).rejects.toThrow('aborted');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('shows earlier messages to an agent_end handler', async () => {
+    const seen: string[] = [];
+    const { agent, requests } = setup(undefined, {
+      extensions: [
+        pi => {
+          pi.on('agent_end', event => {
+            seen.push(JSON.stringify(event.messages));
+          });
+        },
+      ],
+    });
+    await agent.run({ messages });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain(CARD);
+    expect(conversation(requests[0])).toEqual(transcript(CARD));
+  });
+
+  it('keeps real turns when handlers get the whole request anyway', async () => {
+    const seen: string[] = [];
+    const { agent, requests } = setup(undefined, {
+      extensions: [
+        pi => {
+          pi.on('context', event => ({ messages: mask(event.messages) }));
+          pi.on('turn_end', event => {
+            seen.push(JSON.stringify(event.context.contextMessages));
+          });
+          pi.on('agent_before_settle', event => {
+            seen.push(JSON.stringify(event.context.contextMessages));
+          });
+          pi.on('tool_call', () => undefined);
+        },
+      ],
+    });
+    await agent.run({ messages });
+    expect(conversation(requests[0])).toEqual([
+      { role: 'user', text: 'my card is ****' },
+      { role: 'assistant', text: 'ok' },
+      { role: 'user', text: 'go on' },
+    ]);
+    expect(seen).toHaveLength(2);
+    for (const context of seen) expect(context).toContain(CARD);
+  });
+
+  it('keeps the transcript when an extension switches away from Claude', async () => {
+    const requests: Turn[][] = [];
+    const other: Turn[][] = [];
+    const agent = createAgent({
+      model: 'fake/claude-model',
+      credentials: {
+        type: 'apiKeys',
+        keys: { fake: 'fake-key', other: 'fake-key' },
+      },
+      pi: {
+        extensions: [
+          fakeProvider(requests, () => ({ text: 'done' }), CONTEXT_WINDOW),
+          fakeProvider(other, () => ({ text: 'done' }), CONTEXT_WINDOW, {
+            provider: 'other',
+            id: 'gpt-model',
+            api: 'other-api',
+          }),
+          pi => {
+            pi.on('before_agent_start', async (_event, context) => {
+              const model = context.modelRegistry.find('other', 'gpt-model');
+              if (model) await pi.setModel(model);
+            });
+          },
+        ],
+      },
+    });
+    await agent.run({ messages });
+    expect(requests).toHaveLength(0);
+    expect(other).toHaveLength(1);
+    expect(conversation(other[0])).toEqual(transcript(CARD));
   });
 });
 
@@ -742,6 +898,26 @@ describe('messages history that stays a transcript', () => {
       ],
       'Conversation so far:\nUser: hi\nAssistant: hello\n' +
         'User: delete the old records\n\nnever mind',
+    ],
+    [
+      'the user stopped an answer in the middle of its text',
+      [
+        user('hi'),
+        {
+          role: 'assistant',
+          parts: [
+            { type: 'step-start' },
+            { type: 'text', text: 'Hello, I c', state: 'streaming' } as {
+              type: string;
+            },
+          ],
+        },
+        user('go on'),
+        assistant('Sure.'),
+        user('thanks'),
+      ],
+      'Conversation so far:\nUser: hi\nAssistant: Hello, I c\n' +
+        'User: go on\nAssistant: Sure.\n\nthanks',
     ],
     [
       'several messages before the newest one have no answer',

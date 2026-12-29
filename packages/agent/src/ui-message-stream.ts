@@ -24,6 +24,18 @@ export function uiChatMessageText(message: UIChatMessage): string {
   return typeof message.content === 'string' ? message.content : '';
 }
 
+/**
+ * Whether the client stopped reading an answer in the middle of a text part:
+ * the AI SDK then leaves the part's state at "streaming". An answer that the
+ * server aborted looks finished, because its text parts are closed.
+ */
+function hasUnfinishedText(message: UIChatMessage): boolean {
+  return (message.parts ?? []).some(
+    part =>
+      part.type === 'text' && 'state' in part && part.state === 'streaming',
+  );
+}
+
 /** File parts of one UI chat message (AI SDK attachment shape). */
 export function uiChatMessageFileParts(
   message: UIChatMessage,
@@ -169,6 +181,8 @@ const VISIBLE_TEXT = /[^\s\p{Cc}\p{Surrogate}]/u;
  * - the user message before the newest one has no answer with text, for example
  *   because the assistant only used tools: joining the two would repeat an old
  *   request, or run an old "/command", as part of the new message
+ * - the user stopped an answer in the middle of its text, which would become a
+ *   finished answer
  * - a turn has no visible text: Pi drops half surrogate pairs, and Claude
  *   rejects a turn that is blank without them
  *
@@ -176,9 +190,12 @@ const VISIBLE_TEXT = /[^\s\p{Cc}\p{Surrogate}]/u;
  * attachment note cannot become its argument.
  */
 function toPriorTurns(
-  messages: readonly { role: string; text: string }[],
+  messages: readonly { role: string; text: string; stopped: boolean }[],
 ): PiPriorTurns | undefined {
-  if (messages.at(-2)?.role === 'user') {
+  if (
+    messages.at(-2)?.role === 'user' ||
+    messages.some(message => message.stopped)
+  ) {
     return undefined;
   }
   const turns: { role: 'user' | 'assistant'; text: string }[] = [];
@@ -331,6 +348,7 @@ export function uiChatMessagesToRunInput(
     .map((message, messageIndex) => ({
       role: message.role,
       text: describe(message, messageIndex),
+      stopped: hasUnfinishedText(message),
     }))
     .filter(message => message.text.trim().length > 0);
   // `last` always has text or a file, so it is never filtered out above.
