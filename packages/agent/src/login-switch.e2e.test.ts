@@ -351,6 +351,33 @@ describe('a rate-limited login', { timeout: 30_000 }, () => {
     expect(provider.requests).toEqual(['a', 'a']);
   });
 
+  it('sends nothing more to the login it leaves, not even a queued message', async () => {
+    const provider = await startProvider((key, count) =>
+      key === 'a' && count === 0 ? limitedFor(20) : { text: `from ${key}` },
+    );
+    const { pool, released } = createPool(['a', 'b']);
+    let isQueued = false;
+
+    const result = await createPoolAgent(pool, provider.baseUrl, {
+      pi: {
+        extensions: [
+          pi => {
+            pi.registerProvider('anthropic', { baseUrl: provider.baseUrl });
+            pi.on('agent_end', () => {
+              if (isQueued) return;
+              isQueued = true;
+              pi.sendUserMessage('one more thing', { deliverAs: 'followUp' });
+            });
+          },
+        ],
+      },
+    }).run({ prompt: 'hi' });
+
+    expect(provider.requests).toEqual(['a', 'b']);
+    expect(result.text).toBe('from b');
+    expect(released.map(([key]) => key)).toEqual(['a', 'b']);
+  });
+
   it('returns a lease that comes after the wait, and goes on', async () => {
     const provider = await startProvider((_key, count) =>
       count === 0 ? limitedFor(0) : { text: 'from a' },

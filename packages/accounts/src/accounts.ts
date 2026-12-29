@@ -841,6 +841,9 @@ export function createAccounts<W extends string = string>(
         if (!allowsMove(failover, request, { answered, failure })) {
           return undefined;
         }
+        // The next account can fail too. Without an attempt left to come back
+        // with, the run would lose the retries it still has on this one.
+        if ((next.attempt ?? 1) >= failover.maxAttempts) return undefined;
         // Only the first wait of a request is short; each later one doubles.
         if (failure.kind === 'paused' && isRejected && !hasWaitedShortly) {
           const { pausedUntil } = await find(row.id);

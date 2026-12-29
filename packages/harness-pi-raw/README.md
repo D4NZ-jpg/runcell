@@ -81,8 +81,8 @@ every `@earendil-works/pi-coding-agent` upgrade, including Dependabot PRs:
    agent dir, `~/.agents`, and context files above the workspace.
 8. The move to another login during a retry wait (`onRetryWait` in
    `pi-session.ts`) relies on `auto_retry_start` firing before the wait, on
-   `isRetrying` and `retryAttempt` describing that wait, and on `abortRetry`
-   ending it without a new request. `login-switch.e2e.test.ts` in
+   `isRetrying` and `retryAttempt` describing that wait, and on `abort` ending
+   it without a new request. `login-switch.e2e.test.ts` in
    `packages/agent` covers this with the real session. The package range
    accepts newer Pi minors without a runcell release, so check it for each one.
 9. Run the tests, the live tests (`RUNCELL_LIVE=1`), and the multi-process

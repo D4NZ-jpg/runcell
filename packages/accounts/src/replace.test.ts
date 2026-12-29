@@ -105,6 +105,8 @@ describe('replace', () => {
 
   it.each<Partial<CredentialLeaseRequest> & { failover: object }>([
     { failover: { maxAttempts: 1 } },
+    // The next account would be the last one, and the run could not come back.
+    { failover: { maxAttempts: 2 } },
     { failover: { allowStreaming: false }, streaming: true },
     { failover: { allowThreadContinuation: false }, continuesThread: true },
     { failover: { allowSubagents: false }, parentRunId: 'parent' },
@@ -116,6 +118,13 @@ describe('replace', () => {
     );
     limitedFor(lease, 20);
     expect(await replace(lease)).toBeUndefined();
+  });
+
+  it('lends another account while an attempt is left to come back with', async () => {
+    const { lease, replace } = await lendFirst(['a', 'b'], {
+      failover: { maxAttempts: 3 },
+    });
+    expect((await replace(lease))?.account?.name).toBe('b');
   });
 
   it('fills the next account only up to its limit when 100 runs move at once', async () => {

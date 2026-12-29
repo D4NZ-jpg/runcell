@@ -1345,7 +1345,9 @@ export async function createPiSession(
                 return false;
               }
               terminalError = errorMessage;
-              session.abortRetry();
+              // Unlike `abortRetry()`, this also stops the compaction and the
+              // queued messages that Pi would send on this login next.
+              void session.abort().catch(() => {});
               return true;
             },
           });

@@ -85,7 +85,9 @@ to an account than it has slots; the surplus waits for a slot there. When no
 account is ready, the run stays, waits and asks again before each new attempt.
 It also stays for the first pause of at most two seconds: a short wait costs
 less than a move, because prompt caches belong to one account. A run that moved
-can come back once if the next account fails.
+can come back once if the next account fails. That takes one more attempt, so
+with [`failover.maxAttempts`](#move-to-another-account) a run does not leave
+early for the last account it may try.
 
 The package reads the quota, `429` status and `Retry-After` of every provider
 response of the run. For that, runs on accounts use SSE unless the agent sets
