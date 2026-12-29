@@ -20,7 +20,9 @@ function recorded(
     },
     maxSize,
     hangMs: HANG_MS,
-    lockWaitMs: LOCK_WAIT_MS,
+    isLockWait: (error, elapsedMs) =>
+      (error as { code?: string }).code === '55P03' &&
+      elapsedMs >= LOCK_WAIT_MS,
     isNeeded,
   });
   return { batches, ...batcher };
@@ -202,6 +204,57 @@ describe('createBatcher', () => {
     const result = submit('a').catch((error: unknown) => error);
     expect(await Promise.race([result, later(HANG_MS * 10)])).toBe(lost);
   });
+
+  it('fails an operation whose second attempt never answers after a failure', async () => {
+    const lost = new Error('connection lost');
+    const { submit } = recorded((_, attempt) => {
+      if (attempt === 1) throw lost;
+      return pending().answer;
+    });
+    const result = submit('a').catch((error: unknown) => error);
+    expect(await Promise.race([result, later(HANG_MS * 10)])).toBe(lost);
+  });
+
+  it('fails an operation whose first attempt fails while the second one never answers', async () => {
+    const first = pending();
+    const { batches, submit } = recorded((_, attempt) =>
+      attempt === 1 ? first.answer : pending().answer,
+    );
+    const result = submit('a').catch((error: unknown) => error);
+    await expect.poll(() => batches.length).toBe(2);
+    await later(HANG_MS * 1.5);
+    const lost = new Error('connection lost');
+    first.reject(lost);
+    expect(await Promise.race([result, later(HANG_MS * 10)])).toBe(lost);
+  });
+
+  it.each(['before', 'after'])(
+    'does not count a late lock timeout that comes %s another failure',
+    async order => {
+      const first = pending();
+      const second = pending();
+      const { batches, submit } = recorded(
+        (_, attempt) => [first, second][attempt - 1]?.answer,
+      );
+      const result = submit('a');
+      await expect.poll(() => batches.length).toBe(2);
+      const failures = [
+        () => {
+          first.reject(locked());
+        },
+        () => {
+          second.reject(new Error('connection lost'));
+        },
+      ];
+      if (order === 'after') failures.reverse();
+      for (const failure of failures) {
+        failure();
+        await later(1);
+      }
+      expect(await Promise.race([result, later(HANG_MS * 10)])).toBe('A');
+      expect(batches).toHaveLength(3);
+    },
+  );
 
   it('waits a moment before it sends a failed batch again', async () => {
     const times: number[] = [];

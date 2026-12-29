@@ -12,8 +12,12 @@ interface Pending<Item, Result> {
   attempts: number;
   /** The attempts that have not ended. */
   running: number;
-  /** The newest attempt. Only it decides what happens after a failure. */
   latest: object | undefined;
+  /** Whether `drain` still waits for the newest attempt. */
+  isAwaited: boolean;
+  /** Of the last attempt that failed for another reason than a lock. */
+  error: unknown;
+  hasFailed: boolean;
   resolve: (result: Result) => void;
   reject: (error: unknown) => void;
 }
@@ -27,11 +31,8 @@ export interface BatcherOptions<Item, Result> {
    * without an answer are then sent again with that next one.
    */
   hangMs: number;
-  /**
-   * How long `run` waits for a lock. A lock timeout after less time comes from
-   * a setting of the application, and is a failure like any other.
-   */
-  lockWaitMs: number;
+  /** Whether `run` failed only because it gave up waiting for a lock. */
+  isLockWait: (error: unknown, elapsedMs: number) => boolean;
   /**
    * Whether an operation that did not get its lock should be sent again.
    * Without a limit, abandoned operations would ask the database forever.
@@ -58,7 +59,7 @@ export function createBatcher<Item, Result>({
   run,
   maxSize,
   hangMs,
-  lockWaitMs,
+  isLockWait,
   isNeeded,
 }: BatcherOptions<Item, Result>): Batcher<Item, Result> {
   type Operation = Pending<Item, Result>;
@@ -107,27 +108,26 @@ export function createBatcher<Item, Result>({
     operation.reject(error);
   };
 
-  /** Whether to send an operation again after its newest attempt failed. */
-  const shouldRepeat = (
-    operation: Operation,
-    error: unknown,
-    isBusy: boolean,
-  ): boolean => {
-    if (isBusy) {
-      const age = performance.now() - operation.submittedAt;
-      if (!isNeeded(operation.item, age)) {
-        fail(operation, error);
-        return false;
-      }
-      operation.attempts -= 1;
+  /**
+   * Whether to send an operation again now. Fails it when that is its end.
+   * An operation without any answer yet stays open: the database may only be
+   * slow, and the caller has its own limit.
+   */
+  const shouldRepeat = (operation: Operation, isLast = false): boolean => {
+    const { isSettled, isQueued, isAwaited, attempts, latest } = operation;
+    if (isSettled || isQueued || isAwaited) return false;
+    if (attempts < MAX_ATTEMPTS) return true;
+    if (!operation.hasFailed) return false;
+    if (operation.running > 0 && !isLast) {
+      // The other attempt may still answer, but it can also hang forever.
+      setTimeout(() => {
+        if (operation.latest === latest && shouldRepeat(operation, true)) {
+          queueAgain([operation]);
+        }
+      }, hangMs);
+      return false;
     }
-    if (operation.attempts < MAX_ATTEMPTS) return true;
-    if (operation.running > 0) {
-      // An earlier attempt may still answer, but it can also hang forever.
-      setTimeout(fail, hangMs, operation, error);
-    } else {
-      fail(operation, error);
-    }
+    fail(operation, operation.error);
     return false;
   };
 
@@ -143,16 +143,18 @@ export function createBatcher<Item, Result>({
       operation.attempts += 1;
       operation.running += 1;
       operation.latest = token;
+      operation.isAwaited = true;
     }
     const startedAt = performance.now();
     let lastError: unknown;
+    let hasFailed = false;
     let isBusy = false;
     try {
       await send(batch);
     } catch (error) {
       lastError = error;
-      isBusy =
-        isLockTimeout(error) && performance.now() - startedAt >= lockWaitMs;
+      hasFailed = true;
+      isBusy = isLockWait(error, performance.now() - startedAt);
       if (isDataError(error)) {
         // A value that PostgreSQL refuses must fail only its own operation.
         for (const operation of batch) {
@@ -167,14 +169,19 @@ export function createBatcher<Item, Result>({
         }
       }
     }
-    for (const operation of batch) operation.running -= 1;
-    const again = batch.filter(
-      operation =>
-        !operation.isSettled &&
-        !operation.isQueued &&
-        operation.latest === token &&
-        shouldRepeat(operation, lastError, isBusy),
-    );
+    for (const operation of batch) {
+      operation.running -= 1;
+      if (operation.latest === token) operation.isAwaited = false;
+      if (isBusy) {
+        operation.attempts -= 1;
+        const age = performance.now() - operation.submittedAt;
+        if (!isNeeded(operation.item, age)) fail(operation, lastError);
+      } else if (hasFailed) {
+        operation.hasFailed = true;
+        operation.error = lastError;
+      }
+    }
+    const again = batch.filter(operation => shouldRepeat(operation));
     queueAgain(again);
     return again.length > 0 && !isBusy;
   };
@@ -187,15 +194,10 @@ export function createBatcher<Item, Result>({
       // Do not wait forever for a batch on a connection that hangs.
       const needsPause = await within(attempt(batch, token), hangMs);
       if (needsPause === undefined) {
-        queueAgain(
-          batch.filter(
-            ({ isSettled, isQueued, latest, attempts }) =>
-              !isSettled &&
-              !isQueued &&
-              latest === token &&
-              attempts < MAX_ATTEMPTS,
-          ),
-        );
+        for (const operation of batch) {
+          if (operation.latest === token) operation.isAwaited = false;
+        }
+        queueAgain(batch.filter(operation => shouldRepeat(operation)));
       } else if (needsPause) {
         // Give a database that restarts a moment. Workers that lost their
         // connections together must not all come back together.
@@ -217,6 +219,9 @@ export function createBatcher<Item, Result>({
           attempts: 0,
           running: 0,
           latest: undefined,
+          isAwaited: false,
+          error: undefined,
+          hasFailed: false,
           resolve,
           reject,
         });
@@ -239,11 +244,6 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
   ]);
   clearTimeout(timer);
   return result;
-}
-
-/** SQLSTATE 55P03: another transaction held a lock for too long. */
-function isLockTimeout(error: unknown): boolean {
-  return (error as { code?: unknown } | undefined)?.code === '55P03';
 }
 
 /** SQLSTATE class 22 or 23: PostgreSQL cannot convert or store a value. */

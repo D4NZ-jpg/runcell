@@ -720,6 +720,90 @@ describe.runIf(Boolean(pgUrl))(
       expect(await indexes()).toContain(index);
     });
 
+    it('finds its index when another schema has one with the same name', async () => {
+      const { default: pg } = await import('pg');
+      const tablePrefix = freshPrefix();
+      const [first, second] = [`${tablePrefix}_a`, `${tablePrefix}_b`];
+      await db.query(`CREATE SCHEMA "${first}"; CREATE SCHEMA "${second}"`);
+      const pool = new pg.Pool({
+        connectionString: pgUrl,
+        max: 2,
+        options: `-c search_path=${first},${second}`,
+      });
+      const sent: string[] = [];
+      const create = (prefix: string) =>
+        createPostgresConcurrencyLimiter({
+          db: observed(pool, sql => {
+            sent.push(sql);
+          }),
+          name: 'shared',
+          tablePrefix: prefix,
+          maxConcurrent: 1,
+        });
+      try {
+        await create(`${second}.${tablePrefix}`).stats();
+        expect(sent.join()).toContain('CREATE INDEX');
+        await db.query(
+          `CREATE TABLE "${first}".other (n int);
+           CREATE INDEX "${tablePrefix}_entries_limiter_state_seq" ON "${first}".other (n)`,
+        );
+        sent.length = 0;
+        await create(tablePrefix).stats();
+        expect(sent.join()).not.toContain('CREATE INDEX');
+      } finally {
+        await pool.end();
+        await db.query(
+          `DROP SCHEMA "${first}" CASCADE; DROP SCHEMA "${second}" CASCADE`,
+        );
+      }
+    });
+
+    it('returns a slot that a late renewal extended after its release gave up', async () => {
+      const tablePrefix = freshPrefix();
+      let arrive!: () => void;
+      const late = new Promise<void>(resolve => {
+        arrive = resolve;
+      });
+      let isLate = false;
+      const worker = createPostgresConcurrencyLimiter({
+        db: observed(db, sql => (isLate && isRenewal(sql) ? late : undefined)),
+        name: 'shared',
+        tablePrefix,
+        maxConcurrent: 1,
+        leaseTtlMs: 1_500,
+        queueEntryTtlMs: 1_000,
+      });
+      const blocker = await db.connect();
+      try {
+        const held = await worker.acquire(request());
+        isLate = true;
+        const renewed = worker
+          .renew(held, { signal: signal() })
+          .catch(() => undefined);
+        await blocker.query('BEGIN');
+        await blocker.query(
+          `SELECT fingerprint FROM "${tablePrefix}_limiters" FOR UPDATE`,
+        );
+        const released = worker.release(held).catch(() => undefined);
+        await new Promise(resolve => setTimeout(resolve, 1_300));
+        arrive();
+        await renewed;
+        await released;
+        const lateLease = await db.query(
+          `SELECT id FROM "${tablePrefix}_entries" WHERE lease_expires_at > clock_timestamp()`,
+        );
+        expect(lateLease.rows).toHaveLength(1);
+        await blocker.query('COMMIT');
+        const start = performance.now();
+        await worker.release(await worker.acquire(request()));
+        // Much sooner than the end of the extended lease.
+        expect(performance.now() - start).toBeLessThan(500);
+      } finally {
+        arrive();
+        blocker.release(true);
+      }
+    }, 30_000);
+
     it('stops asking for a row lock that nobody needs any more', async () => {
       const tablePrefix = freshPrefix();
       let messages = 0;

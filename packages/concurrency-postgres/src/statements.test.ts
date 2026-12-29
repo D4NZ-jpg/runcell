@@ -90,7 +90,7 @@ it('grants the same requests as selectConcurrencyGrants', async () => {
       tables: {
         limiters: 'grants_limiters',
         entries: 'grants_entries',
-        index: 'entries_index',
+        index: 'grants_entries_limiter_state_seq',
       },
       name: 'n',
       fingerprint: concurrencyLimitsFingerprint(limits),

@@ -60,6 +60,7 @@ export interface NewEntry {
 }
 
 export function limiterStatements(options: {
+  /** The tables as SQL identifiers, and the name of the index. */
   tables: { limiters: string; entries: string; index: string };
   name: string;
   fingerprint: string;
@@ -76,11 +77,17 @@ export function limiterStatements(options: {
     lockSchema: (prefix: string) =>
       `SELECT pg_advisory_xact_lock(hashtext(${text(`runcell-concurrency-schema:${prefix}`)}))`,
 
-    /** `exist`: whether the tables and the index are there. Takes no lock. */
-    schemaExists: `SELECT to_regclass(${text(limiters)}) IS NOT NULL AND EXISTS (
-        SELECT 1 FROM pg_index
-        WHERE indexrelid = to_regclass(${text(index)}) AND indrelid = to_regclass(${text(entries)}) AND indisvalid
-      ) AS exist`,
+    /**
+     * `exist`: whether the tables and the index are there. The index is always
+     * in the schema of its table, which can be anywhere on the `search_path`.
+     * `lock_timeout`: the setting of the application in ms. Takes no lock.
+     */
+    probe: `SELECT to_regclass(${text(limiters)}) IS NOT NULL AND EXISTS (
+        SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+        WHERE i.indrelid = to_regclass(${text(entries)}) AND c.relname = ${text(index)} AND i.indisvalid
+      ) AS exist, (
+        SELECT setting::float8 FROM pg_settings WHERE name = 'lock_timeout'
+      ) AS lock_timeout`,
 
     /** Wait for a lock for at most `ms`, or less if the application set less. */
     limitLockWait: (ms: number) =>

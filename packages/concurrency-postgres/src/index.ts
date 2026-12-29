@@ -155,8 +155,7 @@ function tables(prefix: string) {
     limiters: `${qualifier}"${name}_limiters"`,
     entries: `${qualifier}"${name}_entries"`,
     entriesIndex: `"${entriesIndex}"`,
-    /** With the schema of its table, where PostgreSQL creates it. */
-    index: `${qualifier}"${entriesIndex}"`,
+    index: entriesIndex,
   };
 }
 
@@ -392,16 +391,19 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   };
 
   let canSendTogether = false;
+  let hasShortLockTimeout = false;
   let isReady: Promise<void> | undefined;
   const ready = (): Promise<void> => {
     if (isReady) return isReady;
     const attempt = withClient(async client => {
       canSendTogether = await askSendTogether(client);
+      const { rows } = await client.query(sql.probe);
+      const setting = Number(rows[0]?.lock_timeout);
+      hasShortLockTimeout = setting > 0 && setting < maxLockWaitMs;
       if (options.ensureSchema === false) return;
       // `CREATE INDEX IF NOT EXISTS` locks the table also when the index
       // exists. It would wait for each open transaction that wrote to the
       // table, and the renewals of all workers would wait behind it.
-      const { rows } = await client.query(sql.schemaExists);
       if (rows[0]?.exist === true) return;
       // `CREATE ... IF NOT EXISTS` is not safe when several workers run it at
       // the same time on a fresh database. A transaction-scoped advisory lock
@@ -743,26 +745,68 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     });
   };
 
+  /**
+   * Whether the limiter's own lock timeout ended the attempt. A shorter one of
+   * the application is a failure like any other. The time also rules out a
+   * fast loop if only some connections have a shorter one.
+   */
+  const isLockWait = (error: unknown, elapsedMs: number): boolean =>
+    (error as { code?: unknown } | undefined)?.code === '55P03' &&
+    !hasShortLockTimeout &&
+    elapsedMs >= maxLockWaitMs;
+
   // One transaction at a time holds or waits for the row lock. More would
   // only wait for each other, each on a connection that a renewal can need.
   const allocations = createBatcher({
     run: (operations: Allocation[]) => runAllocations(operations),
     maxSize: MAX_BATCH_SIZE,
     hangMs,
-    lockWaitMs: maxLockWaitMs,
+    isLockWait,
     // A request waits as long as its caller does. Later than this, what a
-    // release or a cancellation would remove has expired.
+    // release or a cancellation would remove has expired, unless a renewal
+    // arrived late: then `whileRenewing` cancels again.
     isNeeded: (operation, ageMs) =>
       operation.type === 'acquire'
         ? !operation.request.hasLeft
         : ageMs < Math.max(leaseTtlMs, queueEntryTtlMs * 1.1),
   });
 
+  // The renewals of each slot that have not ended, and the slots of them that
+  // were returned. A renewal that reaches the database late extends a slot
+  // whose release still waits for the row lock, and no one would renew or
+  // return it any more.
+  const renewing = new Map<string, number>();
+  const released = new Set<string>();
+
+  /** Cancel the slots that were returned while a renewal was on its way. */
+  const whileRenewing = async <T>(
+    ids: string[],
+    send: () => Promise<T>,
+  ): Promise<T> => {
+    for (const id of ids) renewing.set(id, (renewing.get(id) ?? 0) + 1);
+    try {
+      return await send();
+    } finally {
+      for (const id of ids) {
+        const left = (renewing.get(id) ?? 1) - 1;
+        if (left > 0) {
+          renewing.set(id, left);
+        } else {
+          renewing.delete(id);
+          if (released.delete(id)) void cancelEntry(id).catch(() => undefined);
+        }
+      }
+    }
+  };
+
   // Renewals take no row lock of the limiter, so they never wait for an
   // allocation, except for a connection.
   const renewals = createBatcher({
     async run(ids: string[]): Promise<QueueCheck[]> {
-      const { started, results } = await transaction([sql.renew(ids)]);
+      const held = ids.filter(id => !released.has(id));
+      const { started, results } = await whileRenewing(held, () =>
+        transaction([sql.renew(held)]),
+      );
       const byId = new Map(
         (results[0] ?? []).map(row => [String(row.id), row]),
       );
@@ -770,8 +814,8 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     },
     maxSize: MAX_BATCH_SIZE,
     hangMs,
-    lockWaitMs: maxLockWaitMs,
-    isNeeded: (_, ageMs) => ageMs < leaseTtlMs,
+    isLockWait,
+    isNeeded: (id, ageMs) => ageMs < leaseTtlMs && !released.has(id),
   });
 
   const cancelEntry = (id: string) =>
@@ -950,7 +994,9 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     acquire,
 
     async renew(current) {
-      const { started, row } = await renewals.submit(current.id);
+      const { started, row } = await whileRenewing([current.id], () =>
+        renewals.submit(current.id),
+      );
       if (!row) {
         return undefined;
       }
@@ -970,6 +1016,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     async release(current) {
       const request = sending.get(current.id);
       if (request) request.hasLeft = true;
+      if (renewing.has(current.id)) released.add(current.id);
       await allocations.submit({ type: 'release', id: current.id }, true);
     },
 
