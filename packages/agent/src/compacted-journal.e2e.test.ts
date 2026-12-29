@@ -200,7 +200,7 @@ const contextHandler: ExtensionFactory = pi => {
 };
 
 interface Conversation {
-  keep: boolean;
+  keep: boolean | undefined;
   model?: string;
   extensions?: ExtensionFactory[];
   cacheSeconds?: number;
@@ -376,9 +376,10 @@ describe('threads after a compaction', { timeout: 60_000 }, () => {
     }
   });
 
-  it.each([
+  it.each<[boolean | undefined, string]>([
+    [undefined, 'the full text by default'],
     [false, 'the marker'],
-    [true, 'the full text with keepCompactedToolResults'],
+    [true, 'the full text'],
   ])('shows extensions every old entry (keep: %s, %s)', async keep => {
     const conversation = createConversation(`extension-${keep}`);
     const thread = createThread();
@@ -408,7 +409,8 @@ describe('threads after a compaction', { timeout: 60_000 }, () => {
     expect(last.ids).toEqual(
       expect.arrayContaining(views.flatMap(view => view.ids)),
     );
-    expect(last.first.includes(MARKER)).toBe(!keep);
-    expect(last.first.length > RESULT_CHARS).toBe(keep);
+    const kept = keep ?? true;
+    expect(last.first.includes(MARKER)).toBe(!kept);
+    expect(last.first.length > RESULT_CHARS).toBe(kept);
   });
 });

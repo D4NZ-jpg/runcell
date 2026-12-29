@@ -72,8 +72,9 @@ delay a Node timer accepts). When unset, Pi's own idle timeout applies. Invalid
 values of either option make `createAgent()` throw `InvalidOptionError`.
 
 `keepCompactedToolResults` keeps the full content of tool results that a
-compaction replaced in the thread's continuation. The default is `false`. Set
-it to `true` only when an extension reads old tool results; see
+compaction replaced in the thread's continuation. The default is `true` for an
+agent with `extensions` and `false` for any other agent. Set it to `false` when
+no extension reads old tool results; see
 [Old tool results after a compaction](./pi-extensions.md#old-tool-results-after-a-compaction).
 
 `runcell` exports `PiThinkingLevel` and `PiTransport`. See

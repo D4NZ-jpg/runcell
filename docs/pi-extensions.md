@@ -152,9 +152,24 @@ createAgent({ model: 'corporate-ai/coder', pi: { extensions: [corp] } });
 
 Extensions can read the whole conversation with `ctx.sessionManager`
 (`getEntries()`, `getBranch()`), also the part that a compaction replaced with
-a summary. In a thread, the tool results from that part lose their content when
-the run ends, if they hold more than 2,048 characters of text and image data.
-Later runs see a marker instead:
+a summary. An agent with `extensions` therefore keeps all tool results in its
+threads, and each run loads and stores all of them.
+
+If none of your extensions reads old tool results, for example because they
+only add a provider or a tool, turn this off. Long threads then stay much
+smaller:
+
+```ts
+const agent = createAgent({
+  model: 'corporate-ai/coder',
+  pi: { extensions: [corp], keepCompactedToolResults: false },
+});
+```
+
+With `false`, which is the default for an agent without extensions, the tool
+results from before a compaction lose their content when the run ends, if they
+hold more than 2,048 characters of text and image data. Later runs see a marker
+instead:
 
 ```text
 [runcell removed this tool result after compaction: 102400 characters of text, 0 images]
@@ -165,24 +180,19 @@ messages, tool call arguments, custom entries, labels and smaller tool results
 keep their content. A tool result also keeps it while another branch of the
 session still uses it.
 
-The model does not get these tool results after a compaction, so its requests
-stay the same. There is one exception: an extension that goes back to before a
-compaction, with a branch from an older entry or a `firstKeptEntryId` older
-than the previous one, sends the marker to the model.
+Pi itself does not send these tool results to the model after a compaction, so
+its requests stay the same. But every extension that reads entries from before
+a compaction gets the marker, and may pass it on to a model. This includes:
 
-If your extension needs the old content, store what it needs with
-`pi.appendEntry()`, or keep everything:
+- `getEntries()` and `getBranch()`, for example in a `context` handler;
+- `branchEntries` in `session_before_compact`, which holds the whole branch and
+  not only the part since the last compaction;
+- a branch from an entry before the compaction, or a compaction with a
+  `firstKeptEntryId` older than the previous one.
 
-```ts
-const agent = createAgent({
-  model: 'anthropic/claude-sonnet-5-6',
-  pi: { extensions: [history], keepCompactedToolResults: true },
-});
-```
-
-The thread then grows with every tool result, and each run loads and stores all
-of them. The option does not bring back content that is already gone, so use
-the same value for every run on a thread.
+The removal is permanent: `true` does not bring back content that is already
+gone. The agent that runs the turn decides, so use the same value for every
+agent that shares a thread.
 
 ## Versioning
 

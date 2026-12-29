@@ -197,10 +197,10 @@ export interface PiOptions {
    * Keep the full content of old tool results in a thread's continuation.
    * After Pi compacts a conversation, the model no longer sees the tool
    * results before the compaction, and runcell replaces the large ones with a
-   * short marker. Set this to `true` when an extension reads them from
-   * `ctx.sessionManager`; the thread then grows with every tool result. It
-   * does not bring back a result that was already replaced. Defaults to
-   * `false`.
+   * short marker. Extensions can still read the old results, so this defaults
+   * to `true` when `extensions` is not empty, and to `false` otherwise. Set it
+   * to `false` when no extension needs them: the thread then stays small. A
+   * replaced result is gone for good; `true` does not bring it back.
    */
   keepCompactedToolResults?: boolean;
 }

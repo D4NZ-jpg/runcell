@@ -4,6 +4,7 @@ import { createAgent, resolveAgentConfig } from './create-agent.js';
 import { InvalidOptionError } from './errors.js';
 import { createThread } from './thread.js';
 import type { RuncellRuntime, RuntimeRunInput } from './runtime.js';
+import type { PiOptions } from './types.js';
 
 describe('resolveAgentConfig', () => {
   it('resolves a minimal config with defaults', () => {
@@ -220,12 +221,20 @@ describe('resolveAgentConfig', () => {
     }
   });
 
-  it('accepts a boolean pi keepCompactedToolResults and rejects the rest', () => {
-    expect(
-      resolveAgentConfig({ model: 'm', pi: { keepCompactedToolResults: true } })
-        .keepCompactedToolResults,
-    ).toBe(true);
+  it('keeps compacted tool results by default only for an agent with extensions', () => {
+    const keeps = (pi?: PiOptions) =>
+      resolveAgentConfig({ model: 'm', ...(pi ? { pi } : {}) })
+        .keepCompactedToolResults;
+    const extensions = [() => undefined];
 
+    expect(keeps()).toBe(false);
+    expect(keeps({ extensions: [] })).toBe(false);
+    expect(keeps({ extensions })).toBe(true);
+    expect(keeps({ keepCompactedToolResults: true })).toBe(true);
+    expect(keeps({ extensions, keepCompactedToolResults: false })).toBe(false);
+  });
+
+  it('rejects a pi keepCompactedToolResults that is not a boolean', () => {
     for (const value of ['true', 1, null]) {
       expect(() =>
         resolveAgentConfig({

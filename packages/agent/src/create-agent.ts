@@ -188,7 +188,8 @@ export function resolveAgentConfig(
     thinkingLevel,
     transport,
     httpIdleTimeoutMs,
-    keepCompactedToolResults: keepCompactedToolResults ?? false,
+    // Only an extension can read old tool results, and a trim is permanent.
+    keepCompactedToolResults: keepCompactedToolResults ?? extensions.length > 0,
   };
 }
 
