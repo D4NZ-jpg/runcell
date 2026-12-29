@@ -1008,7 +1008,7 @@ describe('defaultRuntime', () => {
   });
 
   it('asks the harness to remove old tool results only for an explicit false', async () => {
-    const values = [undefined, true, false] as boolean[];
+    const values = [undefined, true, false];
     const state = installRuntimeMocks(
       values.map(() => agent => {
         agent.submit({ ok: true });

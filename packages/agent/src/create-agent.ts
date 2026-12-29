@@ -61,7 +61,8 @@ export interface ResolvedAgentConfig {
   thinkingLevel: PiThinkingLevel | undefined;
   transport: PiTransport | undefined;
   httpIdleTimeoutMs: number | undefined;
-  keepCompactedToolResults: boolean;
+  /** Only `false` removes old tool results. */
+  keepCompactedToolResults: boolean | undefined;
 }
 
 const THINKING_LEVELS: readonly PiThinkingLevel[] = [
