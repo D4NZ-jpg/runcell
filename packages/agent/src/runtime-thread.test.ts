@@ -23,7 +23,20 @@ const JOURNAL_HEAD = new TextEncoder().encode(
   journalLines(seededRandom(1), 24, '{"type":"session","version":3}\n'),
 );
 const JOURNAL_BYTES = new TextEncoder().encode('{"pi":"journal","turn":1}\n');
-const JOURNAL_PATH = '/work/.pi-sessions/session.jsonl';
+
+const journalPath = (file: string) => `/work/.pi-sessions/${file}`;
+
+/** `resume` as the next run passes it on: with a journal file of its own. */
+function withOwnJournalFile(resume: unknown): unknown {
+  return {
+    ...(resume as object),
+    data: {
+      sessionFileName: expect.stringMatching(
+        /^[0-9a-f-]{36}\.jsonl$/,
+      ) as unknown,
+    },
+  };
+}
 
 /** The journal the mock harness leaves in the sandbox after `turns` turns. */
 function journalAfter(turns: number): Uint8Array {
@@ -102,6 +115,7 @@ class MockSession {
   constructor(
     readonly sessionId: string,
     private readonly sandbox: FakeSandbox,
+    private readonly journalFile: string,
   ) {}
   hasUnfinishedTurn(): boolean {
     return this.unfinishedTurn;
@@ -111,18 +125,16 @@ class MockSession {
     // Simulate Pi flushing its journal into the sandbox on detach: like Pi, a
     // turn appends to whatever journal was re-materialized, and the first
     // turn of a new session writes the head.
+    const path = journalPath(this.journalFile);
     this.sandbox.files.set(
-      JOURNAL_PATH,
-      concatBytes(
-        this.sandbox.files.get(JOURNAL_PATH) ?? JOURNAL_HEAD,
-        JOURNAL_BYTES,
-      ),
+      path,
+      concatBytes(this.sandbox.files.get(path) ?? JOURNAL_HEAD, JOURNAL_BYTES),
     );
     return Promise.resolve({
       type: 'resume-session',
       harnessId: 'pi',
       specificationVersion: 'harness-v1',
-      data: { sessionFileName: 'session.jsonl' },
+      data: { sessionFileName: this.journalFile },
     });
   }
   destroy(): Promise<void> {
@@ -146,6 +158,8 @@ class MockHarnessAgent {
   readonly createSessionCalls: { sessionId?: string; resumeFrom?: unknown }[] =
     [];
   readonly sandbox = new FakeSandbox();
+  /** Like Pi, a resumed session keeps the journal file it was given. */
+  journalFile = 'session.jsonl';
   session: MockSession | undefined;
 
   constructor(settings: MockHarnessAgent['settings']) {
@@ -162,7 +176,14 @@ class MockHarnessAgent {
       session: this.sandbox,
       sessionWorkDir: '/work',
     });
-    this.session = new MockSession(options?.sessionId ?? 'sess', this.sandbox);
+    const resume = options?.resumeFrom as
+      { data: { sessionFileName: string } } | undefined;
+    if (resume) this.journalFile = resume.data.sessionFileName;
+    this.session = new MockSession(
+      options?.sessionId ?? 'sess',
+      this.sandbox,
+      this.journalFile,
+    );
     return this.session;
   }
 
@@ -183,11 +204,15 @@ class MockHarnessAgent {
 vi.doMock('@ai-sdk/harness/agent', () => ({
   HarnessAgent: MockHarnessAgent,
 }));
-vi.doMock('@local/harness-pi-raw', () => ({
+vi.doMock('@local/harness-pi-raw', async () => ({
+  ...(await vi.importActual<object>(
+    '../../harness-pi-raw/src/concurrent-calls.ts',
+  )),
   HARNESS_ID: 'pi',
   PI_SILENT_TURN_ABORT_REASON: Symbol.for('runcell.pi.silent-turn-abort'),
   createPi: (settings: unknown) => ({ settings }),
   getPiSessionUsageTotals: () => undefined,
+  getUnfinishedPiTurn: () => undefined,
   loadPiCodingAgent: () => import('@earendil-works/pi-coding-agent'),
 }));
 vi.doMock('@earendil-works/pi-coding-agent', () => ({
@@ -294,7 +319,9 @@ describe('thread continuation lifecycle', () => {
     state.scripts = [
       okScript('one'),
       agent => {
-        journalAtSecondTurn = agent.sandbox.files.get(JOURNAL_PATH);
+        journalAtSecondTurn = agent.sandbox.files.get(
+          journalPath(agent.journalFile),
+        );
         agent.submit({ ok: true });
         return [{ type: 'text-delta', text: 'two' }];
       },
@@ -308,7 +335,7 @@ describe('thread continuation lifecycle', () => {
 
     // The second run resumes rather than replaying neutral context.
     expect(second?.createSessionCalls[0]?.resumeFrom).toEqual(
-      continuation?.resume,
+      withOwnJournalFile(continuation?.resume),
     );
     // Copies of a thread can run at once, so no run reuses a session id.
     expect(second?.createSessionCalls[0]?.sessionId).toMatch(/^[0-9a-f-]{36}$/);
@@ -434,7 +461,7 @@ describe('thread continuation lifecycle', () => {
     expect(second?.createSessionCalls[0]?.resumeFrom).toBeUndefined();
     expect(second?.streamCalls[0]?.prompt).toContain('Conversation so far:');
     expect(second?.streamCalls[0]?.prompt).toContain('User: first');
-    expect(second?.sandbox.files.has(JOURNAL_PATH)).toBe(true);
+    expect(second?.sandbox.files.has(journalPath('session.jsonl'))).toBe(true);
     expect(damaged.messages.map(message => message.content)).toEqual([
       'first',
       'one',
@@ -447,6 +474,61 @@ describe('thread continuation lifecycle', () => {
       gunzipSync(Buffer.from(refreshed?.journalGz ?? '', 'base64')),
     ).toEqual(Buffer.from(journalAfter(1)));
   });
+
+  it.each([
+    {
+      damage: 'cut exactly between two gzip members',
+      damageStream: (stream: Buffer, lastMember: number) =>
+        stream.subarray(0, lastMember),
+    },
+    {
+      damage: 'damaged in the first bytes of a later gzip member',
+      damageStream: (stream: Buffer, lastMember: number) => {
+        const damaged = Buffer.from(stream);
+        damaged.fill(0, lastMember, lastMember + 2);
+        return damaged;
+      },
+    },
+  ])(
+    'replays messages when the saved journal is $damage',
+    async ({ damageStream }) => {
+      const thread = createThread({ id: 'chat' });
+      state.scripts = [okScript('one'), okScript('two'), okScript('three')];
+      await defaultRuntime.run(makeInput('first', { thread }));
+      const lastMember = Buffer.from(
+        thread.toJSON().continuation?.journalGz ?? '',
+        'base64',
+      ).length;
+      await defaultRuntime.run(makeInput('second', { thread }));
+      const saved = thread.toJSON();
+      if (!saved.continuation) throw new Error('expected a continuation');
+      expect(saved.continuation.journalMembers).toBe(2);
+
+      const journalGz = damageStream(
+        Buffer.from(saved.continuation.journalGz, 'base64'),
+        lastMember,
+      ).toString('base64');
+      // gunzip accepts the damaged stream and returns only the first turn.
+      expect(gunzipBase64(journalGz)).toEqual(Buffer.from(journalAfter(1)));
+
+      const damaged = threadFromJSON({
+        ...saved,
+        continuation: { ...saved.continuation, journalGz },
+      });
+      await defaultRuntime.run(makeInput('third', { thread: damaged }));
+
+      const third = state.instances[2];
+      expect(third?.createSessionCalls[0]?.resumeFrom).toBeUndefined();
+      expect(third?.streamCalls[0]?.prompt).toContain('Conversation so far:');
+      expect(third?.streamCalls[0]?.prompt).toContain('User: second');
+      // The damaged stream is not extended: the capture is a full gzip.
+      const refreshed = damaged.toJSON().continuation;
+      expect(refreshed?.journalMembers).toBe(1);
+      expect(gunzipBase64(refreshed?.journalGz)).toEqual(
+        Buffer.from(journalAfter(1)),
+      );
+    },
+  );
 
   it('appends the interrupted turn to the capture and keeps extending it', async () => {
     const thread = createThread({ id: 'chat' });
@@ -589,7 +671,7 @@ describe('thread continuation lifecycle', () => {
     await defaultRuntime.run(makeInput('third', { thread }));
     const third = state.instances[2];
     expect(third?.createSessionCalls[0]?.resumeFrom).toEqual(
-      before.continuation?.resume,
+      withOwnJournalFile(before.continuation?.resume),
     );
     expect(third?.streamCalls[0]?.prompt).toBe('third');
     expect(thread.messages.map(message => message.content)).toEqual([
@@ -635,7 +717,9 @@ describe('thread continuation lifecycle', () => {
 
     await defaultRuntime.run(makeInput('third', { thread }));
     const third = state.instances[2];
-    expect(third?.createSessionCalls[0]?.resumeFrom).toEqual(after?.resume);
+    expect(third?.createSessionCalls[0]?.resumeFrom).toEqual(
+      withOwnJournalFile(after?.resume),
+    );
     expect(third?.streamCalls[0]?.prompt).toBe('third');
   });
 
@@ -669,7 +753,7 @@ describe('thread continuation lifecycle', () => {
     await defaultRuntime.run(makeInput('third', { thread }));
     const third = state.instances[2];
     expect(third?.createSessionCalls[0]?.resumeFrom).toEqual(
-      before.continuation?.resume,
+      withOwnJournalFile(before.continuation?.resume),
     );
     expect(third?.streamCalls[0]?.prompt).toBe('third');
   });
@@ -701,7 +785,7 @@ describe('thread continuation lifecycle', () => {
 
     await defaultRuntime.run(makeInput('third', { thread }));
     expect(state.instances[2]?.createSessionCalls[0]?.resumeFrom).toEqual(
-      before.continuation?.resume,
+      withOwnJournalFile(before.continuation?.resume),
     );
   });
 
