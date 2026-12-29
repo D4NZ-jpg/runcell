@@ -756,6 +756,42 @@ describe('changed histories', { timeout: 60_000 }, () => {
     expect(request).toContain(`<cwd>\\n${pwd}\\nBranch: main\\n</cwd>`);
   });
 
+  it('sends later turns as Pi wrote them after a changed cwd section, until a compaction', async () => {
+    const long = 'word '.repeat(20_000);
+    let turn = 0;
+    const agent = customAgent([
+      pi => {
+        pi.on('before_agent_start', (event, ctx) => {
+          turn += 1;
+          if (turn !== 2) return;
+          event.systemPromptOptions.sections = {
+            ...event.systemPromptOptions.sections,
+            cwd: `${ctx.cwd}\nBranch: main`,
+          };
+        });
+      },
+    ]);
+    const thread = createThread();
+    script = ({ system, messages }) => {
+      if (/summar/i.test(system)) return { text: 'SUMMARY' };
+      const full = text(messages.at(-1)).startsWith('four');
+      return { text: 'done', ...(full ? { inputTokens: 990_000 } : {}) };
+    };
+    const prompts = ['one', 'two', 'three', 'four', 'five', 'six'];
+    for (const prompt of prompts) {
+      await agent.run({ prompt: `${prompt} ${long}`, thread });
+    }
+    const turns = prompts.map(prompt =>
+      sent.find(({ messages }) => text(messages.at(-1)).startsWith(prompt)),
+    );
+    expect(
+      turns.map(request => text(request?.messages.at(-1)).includes('<cwd>')),
+    ).toEqual([true, false, false, false, true, true]);
+    expect(statedCwd(turns[3])).toMatch(UUID_DIR);
+    expect(turns[3]?.system).not.toBe(turns[2]?.system);
+    expectExtends(turns[5], turns[4]);
+  });
+
   it('sends what an extension writes about the directory unchanged', async () => {
     let written = '';
     await customAgent([

@@ -83,10 +83,13 @@ On `custom` and other `vercel` sandboxes, a run without a `sessionId` or a
 sandbox handle gets a new workspace directory. runcell states its path at the
 end of the prompt that it sends to the model, not in the system prompt, so these
 runs share the prompt cache too. `thread.messages` keeps your text as it is.
-Two kinds of Pi extension lose this gain:
+Three kinds of Pi extension lose this gain:
 
 - One that returns `systemPrompt` from `before_agent_start`, also if it only
   appends to it. Add an entry to `systemPromptOptions.sections` instead.
+- One that changes the `cwd` entry of `systemPromptOptions.sections`, also if it
+  does so only once. The changed entry stays in the history of the thread, so
+  runcell sends the later turns as Pi wrote them, until a compaction removes it.
 - One that returns changed messages from `context`. The path then goes to the
   oldest user message, so that request shares no history with the others.
 
