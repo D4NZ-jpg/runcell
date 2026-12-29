@@ -130,11 +130,11 @@ keep the savings, and so do tools from the `tools` option.
 runcell decides this before the first request and checks it again before every
 later one, including Pi's compaction requests. If an extension that had only
 registered provider settings adds code after that decision, for example a handler
-from a timer or a host callback, or calls `pi.setModel()` with a model that is
-not Claude, the run fails with a `TurnError` before the next request. It is not
-retried, and no other credentials are tried. To avoid the error, register all
-handlers, tools and commands in the extension factory, and choose the model in
-the agent options.
+from a timer or a host callback, or calls `pi.setModel()` with a model that does
+not get real turns, the run fails with a `TurnError` before the next request. It
+is not retried, and no other credentials are tried. To avoid the error, register
+all handlers, tools and commands in the extension factory, and choose the model
+in the agent options.
 
 runcell does not notice code that acts elsewhere, which must cover `assistant`
 messages itself:
@@ -142,6 +142,7 @@ messages itself:
 - a proxy behind `baseUrl` that rewrites requests
 - a stream function that an extension registers for a whole API with
   `registerApiProvider()` from `@earendil-works/pi-ai/compat`
+- a handler that is registered later and removes itself again when it runs
 
 A slash command such as `/skill:name args` is expanded only when it is the only
 message in the history. Otherwise it is sent as plain text.

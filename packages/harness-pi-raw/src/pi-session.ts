@@ -1252,10 +1252,10 @@ export async function createPiSession(
       // A rebuilt Pi session starts with an empty journal.
       if (piSession === session && !realTurnsAllowed(model, loaded)) {
         throw new Error(
-          'A Pi extension registered code or selected a non-Claude model after ' +
-            'the `messages` history was prepared for Claude. Register all ' +
-            'handlers, tools and commands in the extension factory, and choose ' +
-            'the model in the agent options.',
+          'A Pi extension registered code, or selected a model that does not ' +
+            'get real turns, after the `messages` history was prepared for ' +
+            'Claude. Register all handlers, tools and commands in the ' +
+            'extension factory, and choose the model in the agent options.',
         );
       }
     });
