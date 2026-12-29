@@ -402,8 +402,17 @@ interface VercelSandboxModule {
 // sandboxes created by earlier runcell versions stay resumable.
 const VERCEL_SESSION_NAME_PREFIX = 'ai-sdk-harness-session';
 
-// Settings `Sandbox.get` needs to find an existing sandbox on resume.
-const VERCEL_LOOKUP_KEYS = ['fetch', 'projectId', 'teamId', 'token'] as const;
+// Settings `Sandbox.get` needs to find an existing sandbox on resume. They must
+// name the same endpoint and account as `createSession`, because a 404 from the
+// lookup makes runcell create the sandbox.
+const VERCEL_LOOKUP_KEYS = [
+  'baseUrl',
+  'fetch',
+  'getAuthHeaders',
+  'projectId',
+  'teamId',
+  'token',
+] as const;
 
 class LazyVercelSandboxProvider implements SandboxProvider {
   readonly specificationVersion = 'harness-sandbox-v1';
@@ -456,7 +465,7 @@ class LazyVercelSandboxProvider implements SandboxProvider {
     // runcell deletes the sandbox after each run, so the next run with the same
     // id finds none. The journal in the thread restores the conversation.
     const session = await this.createSession(options);
-    warnSandboxRecreatedOnce(options.sessionId);
+    warnSandboxRecreatedOnce();
     return session;
   };
 
@@ -480,15 +489,18 @@ function isVercelNotFoundError(error: unknown): boolean {
 
 let warnedSandboxRecreated = false;
 
-/** One warning per process: with a fixed `sessionId`, every turn gets here. */
-function warnSandboxRecreatedOnce(sessionId: string): void {
+/**
+ * One warning per process: with a fixed `sessionId`, every turn gets here. The
+ * text leaves out the id, which can name a user or a conversation.
+ */
+function warnSandboxRecreatedOnce(): void {
   if (warnedSandboxRecreated) return;
   warnedSandboxRecreated = true;
   process.emitWarning(
-    `The Vercel sandbox for sessionId "${sessionId}" does not exist, so ` +
-      'runcell created an empty one. Files from earlier runs are gone. To ' +
-      'keep files between runs, pass a handle from createSandbox(). This ' +
-      'warning is shown once per process.',
+    'The Vercel sandbox for the sessionId of a run does not exist, so runcell ' +
+      'created an empty one. Files from earlier runs are gone. To keep files ' +
+      'between runs, pass a handle from createSandbox(). This warning is ' +
+      'shown once per process, not for every such run.',
     { code: 'RUNCELL_SANDBOX_RECREATED' },
   );
 }

@@ -1011,14 +1011,16 @@ describe('vercel sandbox provider', () => {
     vi.resetModules();
     const fresh = await import('./sandbox.js');
     const provider = fresh.createSandboxProvider({ type: 'vercel' });
-    await provider.resumeSession?.({ sessionId: 'first' });
-    await provider.resumeSession?.({ sessionId: 'second' });
+    await provider.resumeSession?.({ sessionId: 'user-1' });
+    await provider.resumeSession?.({ sessionId: 'user-2' });
 
     expect(emitWarning).toHaveBeenCalledOnce();
     expect(emitWarning).toHaveBeenCalledWith(
-      expect.stringContaining('sessionId "first"'),
+      expect.stringContaining('created an empty one'),
       { code: 'RUNCELL_SANDBOX_RECREATED' },
     );
+    // The id can name a user or a conversation, so it stays out of the logs.
+    expect(emitWarning.mock.calls[0]?.[0]).not.toContain('user-1');
   });
 });
 

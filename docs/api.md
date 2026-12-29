@@ -300,7 +300,8 @@ after the run, unless the sandbox is a handle from `createSandbox()`.
 runcell calls `resumeSession` only when you pass a `sessionId` and a thread that
 has a stored continuation. runcell deletes the sandbox after the run. Use one
 `sessionId` for one run at a time: when two runs share a sandbox, the first one
-to finish deletes it. Every other run calls `createSession`.
+to finish deletes it. Overlapping runs with one `sessionId` can also delete the
+sandbox of a later run. Every other run calls `createSession`.
 
 When the sandbox no longer exists, your `resumeSession` decides what happens: if
 it throws, the run fails. The built-in Vercel provider creates an empty sandbox
