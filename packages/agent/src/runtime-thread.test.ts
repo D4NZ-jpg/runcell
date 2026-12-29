@@ -204,7 +204,10 @@ class MockHarnessAgent {
 vi.doMock('@ai-sdk/harness/agent', () => ({
   HarnessAgent: MockHarnessAgent,
 }));
-vi.doMock('@local/harness-pi-raw', () => ({
+vi.doMock('@local/harness-pi-raw', async () => ({
+  ...(await vi.importActual<object>(
+    '../../harness-pi-raw/src/concurrent-calls.ts',
+  )),
   HARNESS_ID: 'pi',
   PI_SILENT_TURN_ABORT_REASON: Symbol.for('runcell.pi.silent-turn-abort'),
   createPi: (settings: unknown) => ({ settings }),

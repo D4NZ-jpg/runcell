@@ -301,7 +301,11 @@ type SandboxOption =
       timeout?: number;
       [key: string]: unknown;
     }
-  | { type: 'custom'; provider: SandboxProvider };
+  | {
+      type: 'custom';
+      provider: SandboxProvider;
+      maxConcurrentFileCalls?: number;
+    };
 ```
 
 See [Sandboxes](./sandboxes.md) for semantics. `vercel` requires the optional
@@ -319,6 +323,10 @@ after the run, unless the sandbox is a handle from `createSandbox()`.
 Return the same session `id` each time you attach to the same sandbox. Runcell
 uses it to order the edits of concurrent runs with one `sessionId`; with a new
 `id` each time, they can overwrite each other's edits of a file.
+
+`maxConcurrentFileCalls` (default `1`) is the most file reads or writes that
+runcell itself starts at once on a session. See
+[Custom sandboxes](./sandboxes.md#custom) for when to raise it.
 
 The `@ai-sdk/sandbox-*` packages deprecate their provider objects in favor of
 session factories. Wrap a factory to build a provider:

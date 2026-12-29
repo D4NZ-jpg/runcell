@@ -15,7 +15,9 @@ import type {
   StandardSchemaV1,
 } from '@standard-schema/spec';
 import {
+  createConcurrentCalls,
   createPi,
+  forEachConcurrent,
   getPiSessionUsageTotals,
   getUnfinishedPiTurn,
   loadPiCodingAgent,
@@ -72,7 +74,9 @@ import {
 import { assertSafeWorkspacePath } from './paths.js';
 import {
   createSandboxProvider,
+  fileCallLimitsFor,
   resolveSandboxConfig,
+  type FileCallLimits,
   type SandboxProvider,
 } from './sandbox.js';
 import {
@@ -704,7 +708,13 @@ async function runAttemptInWorkDir({
       // A caller cancellation that wins the race stays authoritative. If the
       // validated submission arrived first, preserve it and stop only the
       // active Pi turn with the adapter's silent terminal reason.
-      if (runOptions.signal?.aborted || submission.hasValue) {
+      // Before a submission only a failed read-back aborts the turn itself, and
+      // that fails the run.
+      if (
+        runOptions.signal?.aborted ||
+        activeTurnAbortController?.signal.aborted ||
+        submission.hasValue
+      ) {
         return;
       }
       submission.data = data;
@@ -726,6 +736,7 @@ async function runAttemptInWorkDir({
     sessionId: pinnedSessionId,
     ownsSandbox,
     outlivesRun,
+    fileCallLimits,
   } = resolveRunSandbox({ config, runOptions });
 
   // A thread carries its own compressed journal, so it can resume the exact
@@ -759,7 +770,7 @@ async function runAttemptInWorkDir({
     id: 'runcell',
     harness: createPi(
       await createPiSettings(
-        { ...config, credentials },
+        { ...config, credentials, maxConcurrentReads: fileCallLimits.reads },
         providerEnv,
         runOptions.pi?.thinkingLevel,
         concurrency?.gate,
@@ -799,6 +810,7 @@ async function runAttemptInWorkDir({
             session,
             workDir: sessionWorkDir,
             files,
+            maxConcurrentWrites: fileCallLimits.writes,
             abortSignal,
           });
           abortSignal?.throwIfAborted();
@@ -954,6 +966,28 @@ async function runAttemptInWorkDir({
       let streamError: { cause: unknown } | undefined;
       let streamThrown: unknown;
       let didStreamThrow = false;
+      const readBack = { failed: false };
+      let endFailedReadBack!: () => void;
+      const readBackFailure = new Promise<void>(resolve => {
+        endFailedReadBack = resolve;
+      }).then(() => fileChanges.settled());
+      const fileChanges = createFileChangeReader({
+        sandboxContext,
+        changedFiles,
+        maxConcurrentReads: fileCallLimits.reads,
+        abortSignal: readBackAbortController.signal,
+        isRunOver: () => graceEnded,
+        mayFail: () => submission.hasValue,
+        onFileChange: events?.onFileChange,
+        onFailure(error) {
+          readBack.failed = true;
+          turnAbortController.abort(error);
+          // After a caller abort the failed read alone does not end the run. The
+          // thread keeps the interrupted conversation only if the turn has ended
+          // when the run leaves the stream.
+          if (!runOptions.signal?.aborted) endFailedReadBack();
+        },
+      });
       const readStream = async () => {
         const result = await harnessAgent.stream({
           session,
@@ -965,7 +999,7 @@ async function runAttemptInWorkDir({
         });
 
         for await (const part of result.stream) {
-          if (graceEnded) break;
+          if (graceEnded || readBack.failed) break;
           if (isSyntheticCompactionPart(part)) {
             continue;
           }
@@ -973,10 +1007,7 @@ async function runAttemptInWorkDir({
           await handleStreamPart({
             part,
             events,
-            sandboxContext,
-            changedFiles,
-            abortSignal: readBackAbortController.signal,
-            isRunOver: () => graceEnded,
+            fileChanges,
             sessionId: session.sessionId,
             appendText(delta) {
               text += delta;
@@ -1004,9 +1035,16 @@ async function runAttemptInWorkDir({
         }
       };
       try {
+        // The run needs every changed file. A failed read ended the turn, so it
+        // replaces whatever the stream threw after it. It also ends the run when
+        // the stream does not end, because a tool in Pi ignores the abort.
         // One race for the whole loop: a race per part would keep every part
         // in memory until `graceEnd` settles.
-        await Promise.race([readStream(), graceEnd]);
+        await Promise.race([
+          readStream().finally(() => fileChanges.settled()),
+          readBackFailure,
+          graceEnd,
+        ]);
       } catch (error) {
         streamThrown = error;
         didStreamThrow = true;
@@ -1706,6 +1744,7 @@ export function resolveRunSandbox({
   ownsSandbox: boolean;
   /** Whether the workspace files can still exist after the run. */
   outlivesRun: boolean;
+  fileCallLimits: FileCallLimits;
 } {
   const reused = getSandboxInternals(runOptions.sandbox);
   if (reused) {
@@ -1714,6 +1753,7 @@ export function resolveRunSandbox({
       sessionId: reused.sessionToken,
       ownsSandbox: false,
       outlivesRun: true,
+      fileCallLimits: reused.fileCallLimits,
     };
   }
 
@@ -1727,6 +1767,7 @@ export function resolveRunSandbox({
     ownsSandbox: true,
     outlivesRun:
       sandboxConfig.type === 'host' || sandboxConfig.type === 'custom',
+    fileCallLimits: fileCallLimitsFor(sandboxConfig),
   };
 }
 
@@ -1977,11 +2018,13 @@ async function seedFiles({
   session,
   workDir,
   files,
+  maxConcurrentWrites,
   abortSignal,
 }: {
   session: SandboxContext['session'];
   workDir: string;
   files: NormalizedFile[];
+  maxConcurrentWrites: number;
   abortSignal?: AbortSignal;
 }): Promise<void> {
   // Every `session.run` is a shell spawn (host) or an HTTP round trip
@@ -2005,7 +2048,7 @@ async function seedFiles({
     });
   }
 
-  for (const file of files) {
+  const writeSeedFile = async (file: NormalizedFile): Promise<void> => {
     abortSignal?.throwIfAborted();
     const filePath = path.posix.join(workDir, file.path);
     if (file.kind === 'text') {
@@ -2021,7 +2064,28 @@ async function seedFiles({
         ...(abortSignal ? { abortSignal } : {}),
       });
     }
+  };
+  const rounds = maxConcurrentWrites === 1 ? [files] : toSeedRounds(files);
+  for (const round of rounds) {
+    await forEachConcurrent(round, maxConcurrentWrites, writeSeedFile);
   }
+}
+
+/**
+ * Split files into rounds that are written one after the other. Paths that
+ * differ only in case or Unicode form go into different rounds: a filesystem
+ * that stores them as one file keeps the last one, whatever finishes first.
+ */
+function toSeedRounds(files: NormalizedFile[]): NormalizedFile[][] {
+  const rounds: NormalizedFile[][] = [];
+  const roundsByPath = new Map<string, number>();
+  for (const file of files) {
+    const key = file.path.normalize('NFC').toLowerCase();
+    const round = roundsByPath.get(key) ?? 0;
+    roundsByPath.set(key, round + 1);
+    (rounds[round] ??= []).push(file);
+  }
+  return rounds;
 }
 
 /**
@@ -2169,10 +2233,7 @@ function isSyntheticCompactionPart(part: {
 async function handleStreamPart({
   part,
   events,
-  sandboxContext,
-  changedFiles,
-  abortSignal,
-  isRunOver,
+  fileChanges,
   sessionId,
   appendText,
   setFinishReason,
@@ -2182,11 +2243,7 @@ async function handleStreamPart({
 }: {
   part: { type: string; [key: string]: unknown };
   events: AgentOptions['events'];
-  sandboxContext: SandboxContext | undefined;
-  changedFiles: Map<string, ChangedFile>;
-  abortSignal?: AbortSignal;
-  /** Whether the run returned while this part was handled. */
-  isRunOver: () => boolean;
+  fileChanges: FileChangeReader;
   sessionId: string;
   appendText: (delta: string) => void;
   setFinishReason: (reason: string) => void;
@@ -2227,21 +2284,19 @@ async function handleStreamPart({
     case 'tool-result': {
       const name = typeof part['toolName'] === 'string' ? part['toolName'] : '';
       if (name === 'fileChange') {
-        await recordFileChange({
-          payload: part['output'],
-          sandboxContext,
-          changedFiles,
-          abortSignal,
-          isRunOver,
-          onFileChange: events?.onFileChange,
-        });
+        if (isFileChangePayload(part['output'])) {
+          await fileChanges.add(part['output']);
+        }
         return;
       }
       if (name && name !== 'submitResult') {
-        safeEmit(events?.onToolResult, {
-          id: typeof part['toolCallId'] === 'string' ? part['toolCallId'] : '',
-          name,
-          output: part['output'],
+        fileChanges.reportAfterChanges(() => {
+          safeEmit(events?.onToolResult, {
+            id:
+              typeof part['toolCallId'] === 'string' ? part['toolCallId'] : '',
+            name,
+            output: part['output'],
+          });
         });
       }
       return;
@@ -2252,8 +2307,11 @@ async function handleStreamPart({
         typeof part['finishReason'] === 'string'
           ? part['finishReason']
           : 'unknown';
-      setFinishReason(reason);
       addUsage(readTurnUsage(part));
+      // `onFinish` reports a turn whose file changes are all reported. A failed
+      // read throws before `setFinishReason` marks `onFinish` as emitted.
+      await fileChanges.settled();
+      setFinishReason(reason);
       safeEmit(events?.onFinish, { sessionId, finishReason: reason });
       return;
     }
@@ -2264,51 +2322,131 @@ async function handleStreamPart({
   }
 }
 
-async function recordFileChange({
-  payload,
-  sandboxContext,
-  changedFiles,
-  abortSignal,
-  isRunOver,
-  onFileChange,
-}: {
-  payload: unknown;
-  sandboxContext: SandboxContext | undefined;
-  changedFiles: Map<string, ChangedFile>;
-  abortSignal?: AbortSignal;
-  isRunOver: () => boolean;
-  onFileChange?: (file: ChangedFile) => void;
-}): Promise<void> {
-  if (!sandboxContext || !isFileChangePayload(payload)) {
-    return;
-  }
-  if (payload.event === 'delete') {
-    changedFiles.delete(payload.path);
-    return;
-  }
-
-  const safePath = assertSafeWorkspacePath(payload.path);
-  const bytes = await sandboxContext.session.readBinaryFile({
-    path: path.posix.join(sandboxContext.workDir, safePath),
-    ...(abortSignal ? { abortSignal } : {}),
-  });
-  if (bytes == null || isRunOver()) {
-    return;
-  }
-
-  const previous = changedFiles.get(safePath);
-  const file: ChangedFile = {
-    path: safePath,
-    change: previous?.change === 'create' ? 'create' : payload.event,
-    bytes,
-  };
-  changedFiles.set(safePath, file);
-  safeEmit(onFileChange, file);
+interface FileChangeReader {
+  /** Read a changed file back. With a limit of 1 it resolves when that is done. */
+  add(change: FileChangePayload): Promise<void>;
+  /** Call `report` when every change added so far is recorded and reported. */
+  reportAfterChanges(report: () => void): void;
+  /** Resolves when every change is recorded, or rejects with a failed read. */
+  settled(): Promise<void>;
 }
 
-function isFileChangePayload(
-  value: unknown,
-): value is { event: 'create' | 'modify' | 'delete'; path: string } {
+/**
+ * Reads changed files back from the sandbox, and records and reports them in the
+ * order of the changes. With a limit above 1 the stream goes on meanwhile.
+ */
+function createFileChangeReader({
+  sandboxContext,
+  changedFiles,
+  maxConcurrentReads,
+  abortSignal,
+  isRunOver,
+  mayFail,
+  onFileChange,
+  onFailure,
+}: {
+  sandboxContext: SandboxContext | undefined;
+  changedFiles: Map<string, ChangedFile>;
+  maxConcurrentReads: number;
+  abortSignal?: AbortSignal;
+  /** Whether the run returned while a file was read. */
+  isRunOver: () => boolean;
+  /** Whether the run succeeds without a file that cannot be read. */
+  mayFail: () => boolean;
+  onFileChange?: (file: ChangedFile) => void;
+  onFailure: (error: unknown) => void;
+}): FileChangeReader {
+  const read = async (
+    change: FileChangePayload,
+  ): Promise<Uint8Array | null> => {
+    // `isRunOver`: a queued read must not start on a sandbox that the run left.
+    if (!sandboxContext || change.event === 'delete' || isRunOver()) {
+      return null;
+    }
+    return sandboxContext.session.readBinaryFile({
+      path: path.posix.join(
+        sandboxContext.workDir,
+        assertSafeWorkspacePath(change.path),
+      ),
+      ...(abortSignal ? { abortSignal } : {}),
+    });
+  };
+  const record = (bytes: Uint8Array | null, change: FileChangePayload) => {
+    if (change.event === 'delete') {
+      changedFiles.delete(change.path);
+      return;
+    }
+    if (bytes == null) {
+      return;
+    }
+    const safePath = assertSafeWorkspacePath(change.path);
+    const previous = changedFiles.get(safePath);
+    const file: ChangedFile = {
+      path: safePath,
+      change: previous?.change === 'create' ? 'create' : change.event,
+      bytes,
+    };
+    changedFiles.set(safePath, file);
+    safeEmit(onFileChange, file);
+  };
+
+  if (maxConcurrentReads === 1) {
+    return {
+      async add(change) {
+        const bytes = await read(change);
+        if (!isRunOver()) record(bytes, change);
+      },
+      reportAfterChanges(report) {
+        report();
+      },
+      settled: () => Promise.resolve(),
+    };
+  }
+
+  interface PendingChange {
+    change: FileChangePayload;
+    reports: (() => void)[];
+  }
+  let latest: PendingChange | undefined;
+  const reads = createConcurrentCalls<PendingChange, Uint8Array | null>({
+    limit: maxConcurrentReads,
+    onFailure,
+    call: pending =>
+      read(pending.change).catch((error: unknown) => {
+        if (mayFail()) return null;
+        throw error;
+      }),
+    consume: (bytes, pending) => {
+      if (isRunOver()) return;
+      record(bytes, pending.change);
+      if (latest === pending) latest = undefined;
+      for (const report of pending.reports) report();
+    },
+  });
+  return {
+    add(change) {
+      latest = { change, reports: [] };
+      reads.add(latest);
+      return Promise.resolve();
+    },
+    reportAfterChanges(report) {
+      if (latest) latest.reports.push(report);
+      else report();
+    },
+    async settled() {
+      await reads.settled();
+      // The run already reported `onFinish`.
+      if (isRunOver()) throw new Error('The run is over.');
+    },
+  };
+}
+
+interface FileChangePayload {
+  event: 'create' | 'modify' | 'delete';
+  path: string;
+}
+
+function isFileChangePayload(value: unknown): value is FileChangePayload {
   if (value == null || typeof value !== 'object') {
     return false;
   }
@@ -2323,6 +2461,7 @@ function isFileChangePayload(
 async function createPiSettings(
   config: Omit<ResolvedAgentConfig, 'credentials'> & {
     credentials: SessionCredentials;
+    maxConcurrentReads: number;
   },
   providerEnv: Record<string, string>,
   runThinkingLevel?: PiThinkingLevel,
@@ -2341,6 +2480,7 @@ async function createPiSettings(
     config.transport ?? (onProviderResponse ? 'sse' : undefined);
   const base = {
     model,
+    maxConcurrentReads: config.maxConcurrentReads,
     ...(conversationId !== undefined
       ? {
           // Keep application identifiers out of provider keys and journal paths.

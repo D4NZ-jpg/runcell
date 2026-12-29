@@ -259,6 +259,13 @@ export interface VercelSandboxOption {
 export interface CustomSandboxOption {
   type: 'custom';
   provider: SandboxProvider;
+  /**
+   * Most file reads or writes runcell starts at once on a session when it seeds
+   * files, syncs skills, reads changed files back, or takes a snapshot. Raise it
+   * only for a provider that accepts that many calls at once. Tool calls of the
+   * model are not limited. Default: `1`.
+   */
+  maxConcurrentFileCalls?: number;
 }
 
 export type SandboxConfig =
@@ -331,11 +338,52 @@ export function resolveSandboxConfig(sandbox: unknown): SandboxConfig {
           'Custom sandbox mode requires a valid sandbox provider.',
         );
       }
-      return { type: 'custom', provider };
+      const maxConcurrentFileCalls = sandbox['maxConcurrentFileCalls'];
+      if (
+        maxConcurrentFileCalls !== undefined &&
+        !isPositiveInteger(maxConcurrentFileCalls)
+      ) {
+        throw new InvalidOptionError(
+          'Custom sandbox "maxConcurrentFileCalls" must be a positive integer.',
+        );
+      }
+      return {
+        type: 'custom',
+        provider,
+        ...(maxConcurrentFileCalls !== undefined
+          ? { maxConcurrentFileCalls }
+          : {}),
+      };
     }
 
     default:
       throw new InvalidOptionError('"sandbox" must be a valid sandbox option.');
+  }
+}
+
+/** Most file calls runcell starts at once on one sandbox session. */
+export interface FileCallLimits {
+  reads: number;
+  writes: number;
+}
+
+export function fileCallLimitsFor(config: SandboxConfig): FileCallLimits {
+  switch (config.type) {
+    // In-process calls have no round trip to wait for.
+    case 'virtual':
+    case 'host':
+      return { reads: 1, writes: 1 };
+
+    // `@ai-sdk/sandbox-vercel` sends two requests per write, and the first of
+    // them is not retried when the service answers 429. Reads are retried.
+    case 'vercel':
+      return { reads: 16, writes: 4 };
+
+    // The session contract does not promise that concurrent calls work.
+    case 'custom': {
+      const limit = config.maxConcurrentFileCalls ?? 1;
+      return { reads: limit, writes: limit };
+    }
   }
 }
 
@@ -353,6 +401,10 @@ export function createSandboxProvider(config: SandboxConfig): SandboxProvider {
     case 'custom':
       return config.provider;
   }
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) > 0;
 }
 
 function normalizeVercelSandboxConfig(

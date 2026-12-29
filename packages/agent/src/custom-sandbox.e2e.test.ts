@@ -5,7 +5,9 @@
  */
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
-import { describe, expect, it } from 'vitest';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { createAgent } from './create-agent.js';
 import { TurnError } from './errors.js';
 import { createSandbox } from './sandbox-handle.js';
@@ -46,15 +48,19 @@ function customProvider(
   };
 }
 
-type TextWrite = Parameters<SandboxSession['writeTextFile']>[0];
-
-/** Replace `writeTextFile`, also on the restricted view of the session. */
-function overrideWrites<T extends object>(
+/** Replace one method, also on the restricted view of the session. */
+function overrideMethod<
+  T extends object,
+  Name extends 'readBinaryFile' | 'writeTextFile',
+>(
   session: T,
-  onWrite: (
-    input: TextWrite,
-    write: (input: TextWrite) => PromiseLike<void>,
-  ) => Promise<void>,
+  name: Name,
+  replacement: (
+    input: Parameters<SandboxSession[Name]>[0],
+    original: (
+      input: Parameters<SandboxSession[Name]>[0],
+    ) => ReturnType<SandboxSession[Name]>,
+  ) => ReturnType<SandboxSession[Name]>,
 ): T {
   return new Proxy(session, {
     get(target, property) {
@@ -62,15 +68,29 @@ function overrideWrites<T extends object>(
       if (typeof value !== 'function') return value;
       const method = (value as (...args: unknown[]) => unknown).bind(target);
       if (property === 'restricted') {
-        return () => overrideWrites(method() as object, onWrite);
+        return () => overrideMethod(method() as object, name, replacement);
       }
-      return property === 'writeTextFile'
-        ? (input: TextWrite) =>
-            onWrite(input, method as (input: TextWrite) => PromiseLike<void>)
+      return property === name
+        ? (input: Parameters<SandboxSession[Name]>[0]) =>
+            replacement(input, method as never)
         : method;
     },
   });
 }
+
+type TextWrite = Parameters<SandboxSession['writeTextFile']>[0];
+
+function overrideWrites<T extends object>(
+  session: T,
+  onWrite: (
+    input: TextWrite,
+    write: (input: TextWrite) => PromiseLike<void>,
+  ) => Promise<void>,
+): T {
+  return overrideMethod(session, 'writeTextFile', onWrite);
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 /** Drop `stderr` from command results, as a plain JavaScript provider may. */
 function withoutStderr<T extends object>(session: T): T {
@@ -99,9 +119,12 @@ interface ToolCall {
   arguments: Record<string, unknown>;
 }
 
-/** Register `fake/model`, which makes each tool call in turn, then stops. */
+/**
+ * Register `fake/model`, which makes each tool call in turn, then stops. The
+ * calls of a nested list go into one message. `'hang'` never answers.
+ */
 function toolCallingProvider(
-  toolCalls: readonly ToolCall[],
+  steps: readonly (ToolCall | readonly ToolCall[] | 'hang')[],
   toolResults: string[],
 ): ExtensionFactory {
   return pi => {
@@ -120,44 +143,71 @@ function toolCallingProvider(
           maxTokens: 1_000,
         },
       ],
-      streamSimple: (_model, context) => {
-        const results = (
-          context.messages as { role: string; content: unknown }[]
-        ).filter(message => message.role === 'toolResult');
+      streamSimple: (_model, context, options) => {
+        const messages = context.messages as {
+          role: string;
+          content: unknown;
+        }[];
+        const results = messages.filter(
+          message => message.role === 'toolResult',
+        );
         const latest = results.at(-1);
         if (latest) toolResults.push(JSON.stringify(latest.content));
-        const call = toolCalls[results.length];
-        const reason = call ? 'toolUse' : 'stop';
+        const stepIndex = messages.filter(
+          message => message.role === 'assistant',
+        ).length;
+        const step = steps[stepIndex];
+        const calls =
+          step === undefined || step === 'hang' ? [] : [step].flat();
+        const hangs = step === 'hang';
+        const reason = hangs ? 'aborted' : step ? 'toolUse' : 'stop';
         const stream = createAssistantMessageEventStream();
-        stream.push({
-          type: 'done',
-          reason,
-          message: {
-            role: 'assistant',
-            content: call
-              ? [{ type: 'toolCall', id: `call-${results.length}`, ...call }]
-              : [{ type: 'text', text: 'done' }],
-            api: 'fake-api',
-            provider: 'fake',
-            model: 'model',
-            usage: {
-              input: 1,
-              output: 1,
+        const message = {
+          role: 'assistant',
+          content: step
+            ? calls.map((call, index) => ({
+                type: 'toolCall',
+                id: `call-${stepIndex}-${index}`,
+                ...call,
+              }))
+            : [{ type: 'text', text: 'done' }],
+          api: 'fake-api',
+          provider: 'fake',
+          model: 'model',
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: {
+              input: 0,
+              output: 0,
               cacheRead: 0,
               cacheWrite: 0,
-              totalTokens: 2,
-              cost: {
-                input: 0,
-                output: 0,
-                cacheRead: 0,
-                cacheWrite: 0,
-                total: 0,
-              },
+              total: 0,
             },
-            stopReason: reason,
-            timestamp: Date.now(),
           },
-        } as never);
+          stopReason: reason,
+          timestamp: Date.now(),
+        };
+        const push = (event: object) => {
+          stream.push(event as never);
+        };
+        if (hangs) {
+          options?.signal?.addEventListener('abort', () => {
+            push({ type: 'error', reason, error: message });
+          });
+          return stream;
+        }
+        if (!step) {
+          const partial = { contentIndex: 0, partial: message };
+          push({ type: 'start', partial: message });
+          push({ type: 'text_start', ...partial });
+          push({ type: 'text_delta', delta: 'done', ...partial });
+          push({ type: 'text_end', content: 'done', ...partial });
+        }
+        push({ type: 'done', reason, message });
         return stream;
       },
     });
@@ -419,5 +469,770 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
 
     await expect(run).rejects.toBe(broken);
     expect(reported).toEqual([]);
+  });
+
+  describe('concurrent file calls', () => {
+    const seeds = Array.from({ length: 60 }, (_, index) => ({
+      path: `src/f${index}.txt`,
+      text: `${index}`,
+    }));
+
+    it.each([
+      [undefined, 1],
+      [16, 16],
+    ])(
+      'seeds files with maxConcurrentFileCalls %s, %i at once, and names that differ in case in order',
+      async (maxConcurrentFileCalls, expectedPeak) => {
+        let inFlight = 0;
+        let peak = 0;
+        const written: string[] = [];
+        const sandbox = await createSandbox({
+          type: 'custom',
+          ...(maxConcurrentFileCalls !== undefined
+            ? { maxConcurrentFileCalls }
+            : {}),
+          provider: customProvider(session =>
+            overrideWrites(session, async (input, write) => {
+              inFlight += 1;
+              peak = Math.max(peak, inFlight);
+              await sleep(input.content === 'old' ? 30 : 2);
+              await write(input);
+              written.push(input.content);
+              inFlight -= 1;
+            }),
+          ),
+        });
+        try {
+          await createAgent({
+            model: 'fake/model',
+            pi: { extensions: [toolCallingProvider([], [])] },
+          }).run({
+            prompt: 'go',
+            sandbox,
+            files: [
+              { path: 'Note.txt', text: 'old' },
+              ...seeds,
+              { path: 'note.txt', text: 'last' },
+            ],
+          });
+          expect(peak).toBe(expectedPeak);
+          // One file on a case-insensitive filesystem, where the last one wins.
+          expect(written.at(-1)).toBe('last');
+          const { files } = await sandbox.snapshot();
+          expect(
+            Object.fromEntries(
+              files.map(file => [
+                file.path,
+                Buffer.from(file.data, 'base64').toString(),
+              ]),
+            ),
+          ).toEqual({
+            'Note.txt': 'old',
+            'note.txt': 'last',
+            ...Object.fromEntries(seeds.map(file => [file.path, file.text])),
+          });
+        } finally {
+          await sandbox.destroy();
+        }
+      },
+    );
+
+    it.each([
+      [undefined, 1],
+      [16, 16],
+    ])(
+      'syncs skills with maxConcurrentFileCalls %s, %i at once',
+      async (maxConcurrentFileCalls, expectedPeak) => {
+        let inFlight = 0;
+        let peak = 0;
+        const sandbox = await createSandbox({
+          type: 'custom',
+          ...(maxConcurrentFileCalls !== undefined
+            ? { maxConcurrentFileCalls }
+            : {}),
+          provider: customProvider(session =>
+            overrideMethod(session, 'readBinaryFile', async (input, read) => {
+              inFlight += 1;
+              peak = Math.max(peak, inFlight);
+              await sleep(2);
+              inFlight -= 1;
+              return read(input);
+            }),
+          ),
+        });
+        try {
+          for (let index = 0; index < 40; index += 1) {
+            await sandbox.writeFile(
+              `.agents/skills/s${index}/SKILL.md`,
+              `---\nname: s${index}\ndescription: skill ${index}\n---\n`,
+            );
+          }
+          await createAgent({
+            model: 'fake/model',
+            pi: { extensions: [toolCallingProvider([], [])] },
+          }).run({ prompt: 'go', sandbox });
+          expect(peak).toBe(expectedPeak);
+        } finally {
+          await sandbox.destroy();
+        }
+      },
+    );
+
+    it.each(['a dropped connection', 'an abort'])(
+      'writes nothing after a run rejects because of %s while it seeds files',
+      async cause => {
+        const stop = new Error(cause);
+        const abort = new AbortController();
+        let started = 0;
+        let settled = 0;
+        const run = createAgent({
+          model: 'fake/model',
+          sandbox: {
+            type: 'custom',
+            maxConcurrentFileCalls: 16,
+            provider: customProvider(session =>
+              overrideWrites(session, async ({ path, content }, write) => {
+                started += 1;
+                const isTwentieth = started === 20;
+                // Without the signal, like a provider that ignores it.
+                await sleep(isTwentieth ? 1 : 15);
+                try {
+                  if (isTwentieth && cause === 'an abort') abort.abort(stop);
+                  else if (isTwentieth) throw stop;
+                  await write({ path, content });
+                } finally {
+                  settled += 1;
+                }
+              }),
+            ),
+          },
+          pi: { extensions: [toolCallingProvider([], [])] },
+        }).run({ prompt: 'go', files: seeds, signal: abort.signal });
+
+        const failure = await run.catch((error: unknown) => error);
+        const startedAtRejection = started;
+        expect(settled).toBe(started);
+        expect(started).toBeLessThan(seeds.length);
+        if (cause === 'an abort') {
+          expect(failure).toBeInstanceOf(TurnError);
+          expect((failure as TurnError).cause).toBe(stop);
+        } else {
+          expect(failure).toBe(stop);
+        }
+        await sleep(40);
+        expect(started).toBe(startedAtRejection);
+      },
+    );
+
+    it('works by default with a provider that allows 8 requests at once', async () => {
+      let inFlight = 0;
+      async function limited<T>(call: () => PromiseLike<T>): Promise<T> {
+        if (inFlight >= 8) throw new Error('429 too many requests');
+        inFlight += 1;
+        try {
+          await sleep(1);
+          return await call();
+        } finally {
+          inFlight -= 1;
+        }
+      }
+      const sandbox = await createSandbox({
+        type: 'custom',
+        provider: customProvider(session =>
+          overrideMethod(
+            overrideWrites(session, (input, write) =>
+              limited(() => write(input)),
+            ),
+            'readBinaryFile',
+            (input, read) => limited(() => read(input)),
+          ),
+        ),
+      });
+      try {
+        const agent = createAgent({
+          model: 'fake/model',
+          pi: { extensions: [toolCallingProvider([], [])] },
+        });
+        const skills = seeds.map((_, index) => ({
+          path: `.agents/skills/s${index}/SKILL.md`,
+          text: `---\nname: s${index}\ndescription: skill ${index}\n---\n`,
+        }));
+        await agent.run({
+          prompt: 'go',
+          sandbox,
+          files: [...seeds, ...skills],
+        });
+        // Syncs the skills of the first run.
+        await agent.run({ prompt: 'go', sandbox });
+        const { files } = await sandbox.snapshot();
+        expect(files).toHaveLength(120);
+      } finally {
+        await sandbox.destroy();
+      }
+    });
+
+    /**
+     * Seeds two names that differ in case, writes two files in turn, then sends text. Logs
+     * the file calls on a provider with the default limit, and the events.
+     */
+    async function logDefaultRun(failingCall?: string) {
+      const log: string[] = [];
+      let failing = failingCall;
+      const logged = async <T>(name: string, call: () => PromiseLike<T>) => {
+        log.push(name);
+        await sleep(5);
+        if (name === failing) throw new Error('connection lost');
+        const result = await call();
+        log.push(`${name} done`);
+        return result;
+      };
+      const sandbox = await createSandbox({
+        type: 'custom',
+        provider: customProvider(session =>
+          overrideMethod(
+            overrideWrites(session, (input, write) =>
+              logged(`write ${path.basename(input.path)}`, () => write(input)),
+            ),
+            'readBinaryFile',
+            (input, read) =>
+              logged(`read ${path.basename(input.path)}`, () => read(input)),
+          ),
+        ),
+      });
+      try {
+        const error = await createAgent({
+          model: 'fake/model',
+          pi: {
+            extensions: [
+              toolCallingProvider(
+                [
+                  {
+                    name: 'write',
+                    arguments: { file_path: 'x', content: 'x' },
+                  },
+                  {
+                    name: 'write',
+                    arguments: { file_path: 'y', content: 'y' },
+                  },
+                ],
+                [],
+              ),
+            ],
+          },
+          events: {
+            onText: text => log.push(`text ${text}`),
+            onToolResult: result => log.push(`result ${result.id}`),
+            onFileChange: file => log.push(`change ${file.path}`),
+            onFinish: () => log.push('finish'),
+          },
+        })
+          .run({
+            prompt: 'go',
+            sandbox,
+            files: ['A', 'b', 'a', 'c'].map(name => ({
+              path: name,
+              text: name,
+            })),
+          })
+          .then(
+            () => undefined,
+            (failure: unknown) => failure,
+          );
+        // The agent writes x and y while runcell handles the events before.
+        const calls = log.filter(entry => !/^write [xy]/.test(entry));
+        failing = undefined;
+        const { files } = await sandbox.snapshot();
+        return { calls, error, files: files.map(file => file.path) };
+      } finally {
+        await sandbox.destroy();
+      }
+    }
+
+    it('makes the calls one after the other by default', async () => {
+      const run = await logDefaultRun();
+      expect(run.calls).toEqual([
+        'write A',
+        'write A done',
+        'write b',
+        'write b done',
+        'write a',
+        'write a done',
+        'write c',
+        'write c done',
+        'read x',
+        'read x done',
+        'change x',
+        'result call-0-0',
+        'read y',
+        'read y done',
+        'change y',
+        'result call-1-0',
+        'text done',
+        'finish',
+      ]);
+      expect(run.files).toEqual(['A', 'a', 'b', 'c', 'x', 'y']);
+    });
+
+    it('stops at a failed seed write by default', async () => {
+      const run = await logDefaultRun('write b');
+      expect(run.calls).toEqual(['write A', 'write A done', 'write b']);
+      expect(run.error).toMatchObject({ message: 'connection lost' });
+      expect(run.files).toEqual(['A']);
+    });
+
+    it('stops at a failed read of a changed file by default', async () => {
+      const run = await logDefaultRun('read x');
+      expect(run.calls.slice(8)).toEqual(['read x']);
+      expect(run.error).toBeInstanceOf(TurnError);
+      expect(run.error).toMatchObject({
+        cause: { message: 'connection lost' },
+      });
+    });
+
+    /**
+     * An agent that makes the calls of `steps` on a provider with 16 file calls
+     * at once by default, whose reads of files that a tool has written go through
+     * `onReadBack`.
+     */
+    function createReadBackAgent(
+      steps: Parameters<typeof toolCallingProvider>[0],
+      onReadBack: (
+        path: string,
+        read: () => PromiseLike<Uint8Array | null>,
+      ) => Promise<Uint8Array | null>,
+      {
+        maxConcurrentFileCalls = 16,
+        tools,
+        extensions = [],
+      }: {
+        maxConcurrentFileCalls?: number;
+        tools?: Parameters<typeof createAgent>[0]['tools'];
+        extensions?: ExtensionFactory[];
+      } = {},
+    ) {
+      const written = new Set<string>();
+      return createAgent({
+        model: 'fake/model',
+        sandbox: {
+          type: 'custom',
+          maxConcurrentFileCalls,
+          provider: customProvider(session =>
+            overrideMethod(
+              overrideWrites(session, async (input, write) => {
+                await write(input);
+                written.add(input.path);
+              }),
+              'readBinaryFile',
+              (input, read) =>
+                written.has(input.path)
+                  ? onReadBack(input.path, () => read(input))
+                  : read(input),
+            ),
+          ),
+        },
+        tools,
+        pi: { extensions: [toolCallingProvider(steps, []), ...extensions] },
+      });
+    }
+
+    function runWithReadBack(
+      steps: Parameters<typeof createReadBackAgent>[0],
+      onReadBack: Parameters<typeof createReadBackAgent>[1],
+      options: Pick<
+        Parameters<ReturnType<typeof createAgent>['run']>[0],
+        'events' | 'signal'
+      > = {},
+    ) {
+      return createReadBackAgent(steps, onReadBack).run({
+        prompt: 'go',
+        ...options,
+      });
+    }
+
+    const writeCall = (file_path: string, content: string): ToolCall => ({
+      name: 'write',
+      arguments: { file_path, content },
+    });
+    const writes = seeds
+      .slice(0, 40)
+      .map(file => writeCall(file.path, file.text));
+
+    it('reads changed files back while the text streams, and resolves with all of them', async () => {
+      let showText!: () => void;
+      const textShown = new Promise<void>(resolve => {
+        showText = resolve;
+      });
+      let inFlight = 0;
+      let peak = 0;
+      const order: string[] = [];
+      const result = await runWithReadBack(
+        [writes],
+        async (_, read) => {
+          inFlight += 1;
+          peak = Math.max(peak, inFlight);
+          await textShown;
+          inFlight -= 1;
+          return read();
+        },
+        {
+          events: {
+            onText: () => {
+              showText();
+            },
+            onFileChange: file => order.push(file.path),
+            onFinish: () => order.push('finish'),
+          },
+        },
+      );
+      expect(peak).toBe(16);
+      expect(result.files.map(file => file.path)).toEqual(order.slice(0, -1));
+      expect(order.at(-1)).toBe('finish');
+      expect(
+        Object.fromEntries(
+          result.files.map(file => [
+            file.path,
+            Buffer.from(file.bytes).toString(),
+          ]),
+        ),
+      ).toEqual(
+        Object.fromEntries(
+          seeds.slice(0, 40).map(file => [file.path, file.text]),
+        ),
+      );
+    });
+
+    it('reports each changed file before the result of the write, without holding the text back', async () => {
+      const order: string[] = [];
+      await runWithReadBack(
+        [writes],
+        async (_, read) => {
+          await sleep(20);
+          return read();
+        },
+        {
+          events: {
+            onText: () => order.push('text'),
+            onFileChange: file => order.push(file.path),
+            onToolResult: result => order.push(result.id),
+            onFinish: () => order.push('finish'),
+          },
+        },
+      );
+      writes.forEach((write, index) => {
+        const changed = order.indexOf(String(write.arguments['file_path']));
+        expect(changed).toBeGreaterThanOrEqual(0);
+        expect(order.indexOf(`call-0-${index}`)).toBeGreaterThan(changed);
+      });
+      expect(order.indexOf('text')).toBeLessThan(order.indexOf('call-0-39'));
+      expect(order.at(-1)).toBe('finish');
+    });
+
+    it('still reports onFinish when a read fails after an accepted submitResult', async () => {
+      const finished: unknown[] = [];
+      const result = await createReadBackAgent(
+        [
+          writeCall('note.txt', 'one'),
+          { name: 'submitResult', arguments: { answer: 42 } },
+        ],
+        async () => {
+          await sleep(100);
+          throw new Error('connection lost');
+        },
+      ).run({
+        prompt: 'go',
+        schema: z.object({ answer: z.number() }),
+        events: { onFinish: event => finished.push(event) },
+      });
+      expect(result.data).toEqual({ answer: 42 });
+      expect(finished).toHaveLength(1);
+    });
+
+    it('keeps the other changed files when a read fails after an accepted submitResult', async () => {
+      const finished: unknown[] = [];
+      const result = await createReadBackAgent(
+        [
+          [writeCall('lost.txt', 'one'), writeCall('kept.txt', 'two')],
+          { name: 'submitResult', arguments: { answer: 42 } },
+        ],
+        async (filePath, read) => {
+          await sleep(filePath.endsWith('/lost.txt') ? 100 : 150);
+          if (filePath.endsWith('/lost.txt'))
+            throw new Error('connection lost');
+          return read();
+        },
+      ).run({
+        prompt: 'go',
+        schema: z.object({ answer: z.number() }),
+        events: { onFinish: event => finished.push(event) },
+      });
+      expect(result.data).toEqual({ answer: 42 });
+      expect(result.files.map(file => file.path)).toEqual(['kept.txt']);
+      expect(finished).toHaveLength(1);
+    });
+
+    it.each([1, 16])(
+      'reports and reads nothing after the grace period of a submission with maxConcurrentFileCalls %i',
+      async maxConcurrentFileCalls => {
+        let accepted = false;
+        let started = 0;
+        let answer!: () => void;
+        const answered = new Promise<void>(resolve => {
+          answer = resolve;
+        });
+        const abort = new AbortController();
+        const reported: string[] = [];
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+          const run = createReadBackAgent(
+            [
+              // More files than the limit, so that some reads are queued.
+              writes.slice(0, 20),
+              { name: 'submitResult', arguments: { answer: 42 } },
+            ],
+            // Ignores the signal and answers after the run.
+            async () => {
+              started += 1;
+              await answered;
+              return new Uint8Array([1]);
+            },
+            { maxConcurrentFileCalls },
+          ).run({
+            prompt: 'go',
+            signal: abort.signal,
+            schema: z.object({ answer: z.number() }).refine(() => {
+              accepted = true;
+              return true;
+            }),
+            events: {
+              onFileChange: file => reported.push(file.path),
+              onToolResult: result => reported.push(result.name),
+              onFinish: () => reported.push('finish'),
+            },
+          });
+          await vi.waitFor(() => {
+            expect({ accepted, started }).toEqual({
+              accepted: true,
+              started: maxConcurrentFileCalls,
+            });
+          }, 20_000);
+          abort.abort(new Error('caller left'));
+          await vi.advanceTimersByTimeAsync(10_000);
+          const { data, files } = await run;
+          expect(data).toEqual({ answer: 42 });
+          expect(files).toEqual([]);
+
+          answer();
+          await vi.advanceTimersByTimeAsync(100);
+          await new Promise(resolve => setImmediate(resolve));
+          expect(reported).toEqual(['finish']);
+          expect(started).toBe(maxConcurrentFileCalls);
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it('reports what the sandbox stored after several writes to one file', async () => {
+      const seen: string[] = [];
+      let reads = 0;
+      const result = await runWithReadBack(
+        ['one', 'two', 'three'].map(text => writeCall('note.txt', text)),
+        async (_, read) => {
+          reads += 1;
+          const bytes = await read();
+          // The first read answers last.
+          await sleep(40 - reads * 10);
+          return new TextEncoder().encode(
+            `${Buffer.from(bytes ?? []).toString()} as stored`,
+          );
+        },
+        {
+          events: {
+            onFileChange: file => seen.push(Buffer.from(file.bytes).toString()),
+          },
+        },
+      );
+      expect(seen).toHaveLength(3);
+      expect(seen.at(-1)).toBe('three as stored');
+      expect(result.files).toMatchObject([
+        { path: 'note.txt', change: 'create' },
+      ]);
+      expect(Buffer.from(result.files[0]?.bytes ?? []).toString()).toBe(
+        'three as stored',
+      );
+    });
+
+    it('fails the run at once when a changed file cannot be read back', async () => {
+      const lost = new Error('connection lost');
+      const finished: unknown[] = [];
+      const failure = await runWithReadBack(
+        [writes, 'hang'],
+        async (path, read) => {
+          await sleep(5);
+          if (path.endsWith('/f3.txt')) throw lost;
+          return read();
+        },
+        { events: { onFinish: event => finished.push(event) } },
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(TurnError);
+      expect((failure as TurnError).cause).toBe(lost);
+      expect(finished).toEqual([]);
+    });
+
+    it.each([1, 16])(
+      'accepts no submission after a failed read ended the turn, with maxConcurrentFileCalls %i',
+      async maxConcurrentFileCalls => {
+        const lost = new Error('connection lost');
+        let startValidation!: () => void;
+        const validating = new Promise<void>(resolve => {
+          startValidation = resolve;
+        });
+        let endTurn!: () => void;
+        const turnEnded = new Promise<void>(resolve => {
+          endTurn = resolve;
+        });
+        const finished: unknown[] = [];
+        const failure = await createReadBackAgent(
+          [
+            [
+              { name: 'watchTurn', arguments: {} },
+              writeCall('lost.txt', 'one'),
+              { name: 'submitResult', arguments: { answer: 42 } },
+            ],
+          ],
+          async () => {
+            await validating;
+            throw lost;
+          },
+          {
+            maxConcurrentFileCalls,
+            tools: {
+              watchTurn: {
+                description: 'Returns when the turn is aborted.',
+                schema: z.object({}),
+                execute: (_input, context) => {
+                  context?.abortSignal.addEventListener('abort', endTurn);
+                  return turnEnded;
+                },
+              },
+            },
+          },
+        )
+          .run({
+            prompt: 'go',
+            schema: z.object({ answer: z.number() }).refine(async () => {
+              startValidation();
+              await turnEnded;
+              return true;
+            }),
+            events: { onFinish: event => finished.push(event) },
+          })
+          .catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(TurnError);
+        expect((failure as TurnError).cause).toBe(lost);
+        expect(finished).toEqual([]);
+      },
+    );
+
+    it.each([1, 16])(
+      'fails the run after a failed read while a Pi tool ignores the abort, with maxConcurrentFileCalls %i',
+      async maxConcurrentFileCalls => {
+        const lost = new Error('connection lost');
+        let startTool!: () => void;
+        const toolStarted = new Promise<void>(resolve => {
+          startTool = resolve;
+        });
+        let inFlight = 0;
+        const failure = await createReadBackAgent(
+          [
+            [writeCall('lost.txt', 'one'), writeCall('slow.txt', 'two')],
+            { name: 'stuck', arguments: {} },
+          ],
+          async (filePath, read) => {
+            inFlight += 1;
+            try {
+              // With a limit of 1 the stream waits for this read.
+              if (maxConcurrentFileCalls > 1) await toolStarted;
+              await sleep(filePath.endsWith('/lost.txt') ? 50 : 150);
+              if (filePath.endsWith('/lost.txt')) throw lost;
+              return await read();
+            } finally {
+              inFlight -= 1;
+            }
+          },
+          {
+            maxConcurrentFileCalls,
+            extensions: [
+              pi => {
+                pi.registerTool({
+                  name: 'stuck',
+                  label: 'stuck',
+                  description: 'Never returns.',
+                  parameters: { type: 'object', properties: {} } as never,
+                  execute: () => {
+                    startTool();
+                    return new Promise<never>(() => undefined);
+                  },
+                });
+              },
+            ],
+          },
+        )
+          .run({ prompt: 'go' })
+          .catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(TurnError);
+        expect((failure as TurnError).cause).toBe(lost);
+        // The reads that had started are over before the sandbox is disposed.
+        expect(inFlight).toBe(0);
+      },
+      10_000,
+    );
+
+    it('keeps the interrupted conversation when the caller leaves during the read-back', async () => {
+      const abort = new AbortController();
+      const thread = createThread();
+      const failure = await createReadBackAgent(
+        [writeCall('note.txt', 'one'), 'hang'],
+        () =>
+          new Promise((_resolve, reject) => {
+            abort.signal.addEventListener('abort', () => {
+              reject(new Error('read aborted'));
+            });
+            setTimeout(() => {
+              abort.abort(new Error('caller left'));
+            }, 50);
+          }),
+      )
+        .run({ prompt: 'go', thread, signal: abort.signal })
+        .catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(TurnError);
+
+      const toolResults: string[] = [];
+      await createAgent({
+        model: 'fake/model',
+        pi: { extensions: [toolCallingProvider([], toolResults)] },
+      }).run({ prompt: 'go on', thread });
+      expect(toolResults).toEqual([expect.stringContaining('Wrote note.txt')]);
+    });
+
+    it('rejects with the abort reason when the caller leaves during the read-back', async () => {
+      const stop = new Error('caller left');
+      const abort = new AbortController();
+      let started = 0;
+      const failure = await runWithReadBack(
+        [writes],
+        async (_, read) => {
+          started += 1;
+          if (started === 5) abort.abort(stop);
+          await sleep(5);
+          abort.signal.throwIfAborted();
+          return read();
+        },
+        { signal: abort.signal },
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(TurnError);
+      expect((failure as TurnError).cause).toBe(stop);
+      expect(started).toBeLessThanOrEqual(16);
+    });
   });
 });
