@@ -72,11 +72,13 @@ of what the UI renders. Redaction therefore happens server-side, on the
 response:
 
 ```ts
-return agent.stream({ messages }).toUIMessageStreamResponse({
-  sendReasoning: false,
-  sendTools: { queryBilling: false, weather: 'names-only' },
-  onError: () => 'Something went wrong.',
-});
+return agent
+  .stream({ messages, signal: req.signal })
+  .toUIMessageStreamResponse({
+    sendReasoning: false,
+    sendTools: { queryBilling: false, weather: 'names-only' },
+    onError: () => 'Something went wrong.',
+  });
 ```
 
 See [wire-level controls](../streaming.md#wire-level-controls) for the full

@@ -146,7 +146,9 @@ and AI SDK's `useChat` consume. The whole backend is one route handler:
 ```ts
 export async function POST(req: Request) {
   const { messages } = await req.json();
-  return agent.stream({ messages }).toUIMessageStreamResponse();
+  return agent
+    .stream({ messages, signal: req.signal })
+    .toUIMessageStreamResponse();
 }
 ```
 
