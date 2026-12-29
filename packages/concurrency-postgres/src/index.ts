@@ -788,12 +788,14 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
       return await send();
     } finally {
       for (const id of ids) {
+        // After each one: another renewal may never answer.
+        if (released.has(id)) void cancelEntry(id).catch(() => undefined);
         const left = (renewing.get(id) ?? 1) - 1;
         if (left > 0) {
           renewing.set(id, left);
         } else {
           renewing.delete(id);
-          if (released.delete(id)) void cancelEntry(id).catch(() => undefined);
+          released.delete(id);
         }
       }
     }

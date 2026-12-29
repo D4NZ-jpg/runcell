@@ -122,7 +122,8 @@ takes these options:
   `queueEntryTtlMs` at a time. It then returns the connection and asks again,
   so that renewals can use it. A release or a cancellation stops asking when
   what it would remove has expired. A shorter `lock_timeout` of your database
-  role stays in force and counts as a failure. A run that reaches its
+  role stays in force and counts as a failure. The limiter reads this
+  setting once, so use the same one for all connections of the pool. A run that reaches its
   `timeoutMs` counts as a cancelled request. When the `maxWaitMs` of a queued request passes, its
   cancellation stops after 250 ms without the lock. If a worker gives that request a slot
   at the same time, the slot can stay idle until its lease ends

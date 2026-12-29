@@ -758,51 +758,71 @@ describe.runIf(Boolean(pgUrl))(
       }
     });
 
-    it('returns a slot that a late renewal extended after its release gave up', async () => {
-      const tablePrefix = freshPrefix();
-      let arrive!: () => void;
-      const late = new Promise<void>(resolve => {
-        arrive = resolve;
-      });
-      let isLate = false;
-      const worker = createPostgresConcurrencyLimiter({
-        db: observed(db, sql => (isLate && isRenewal(sql) ? late : undefined)),
-        name: 'shared',
-        tablePrefix,
-        maxConcurrent: 1,
-        leaseTtlMs: 1_500,
-        queueEntryTtlMs: 1_000,
-      });
-      const blocker = await db.connect();
-      try {
-        const held = await worker.acquire(request());
-        isLate = true;
-        const renewed = worker
-          .renew(held, { signal: signal() })
-          .catch(() => undefined);
-        await blocker.query('BEGIN');
-        await blocker.query(
-          `SELECT fingerprint FROM "${tablePrefix}_limiters" FOR UPDATE`,
-        );
-        const released = worker.release(held).catch(() => undefined);
-        await new Promise(resolve => setTimeout(resolve, 1_300));
-        arrive();
-        await renewed;
-        await released;
-        const lateLease = await db.query(
-          `SELECT id FROM "${tablePrefix}_entries" WHERE lease_expires_at > clock_timestamp()`,
-        );
-        expect(lateLease.rows).toHaveLength(1);
-        await blocker.query('COMMIT');
-        const start = performance.now();
-        await worker.release(await worker.acquire(request()));
-        // Much sooner than the end of the extended lease.
-        expect(performance.now() - start).toBeLessThan(500);
-      } finally {
-        arrive();
-        blocker.release(true);
-      }
-    }, 30_000);
+    it.each([
+      ['is the only one', false],
+      ['follows one that never answers', true],
+    ])(
+      'returns a slot that a late renewal extended after its release gave up, when it %s',
+      async (_, hangsFirst) => {
+        const tablePrefix = freshPrefix();
+        let arrive!: () => void;
+        const late = new Promise<void>(resolve => {
+          arrive = resolve;
+        });
+        let answer!: () => void;
+        const never = new Promise<void>(resolve => {
+          answer = resolve;
+        });
+        let isLate = false;
+        let renewals = 0;
+        const delay = (sql: string) => {
+          if (!isLate || !isRenewal(sql)) return;
+          renewals += 1;
+          return hangsFirst && renewals === 1 ? never : late;
+        };
+        const worker = createPostgresConcurrencyLimiter({
+          db: observed(db, delay),
+          name: 'shared',
+          tablePrefix,
+          maxConcurrent: 1,
+          leaseTtlMs: 1_500,
+          queueEntryTtlMs: 1_000,
+        });
+        const blocker = await db.connect();
+        try {
+          const held = await worker.acquire(request());
+          isLate = true;
+          const renewed = worker
+            .renew(held, { signal: signal() })
+            .catch(() => undefined);
+          await blocker.query('BEGIN');
+          await blocker.query(
+            `SELECT fingerprint FROM "${tablePrefix}_limiters" FOR UPDATE`,
+          );
+          // Both are on their way before the release.
+          await expect.poll(() => renewals).toBe(hangsFirst ? 2 : 1);
+          const released = worker.release(held).catch(() => undefined);
+          await new Promise(resolve => setTimeout(resolve, 1_300));
+          arrive();
+          await renewed;
+          await released;
+          const lateLease = await db.query(
+            `SELECT id FROM "${tablePrefix}_entries" WHERE lease_expires_at > clock_timestamp()`,
+          );
+          expect(lateLease.rows).toHaveLength(1);
+          await blocker.query('COMMIT');
+          const start = performance.now();
+          await worker.release(await worker.acquire(request()));
+          // Much sooner than the end of the extended lease.
+          expect(performance.now() - start).toBeLessThan(500);
+        } finally {
+          arrive();
+          answer();
+          blocker.release(true);
+        }
+      },
+      30_000,
+    );
 
     it('stops asking for a row lock that nobody needs any more', async () => {
       const tablePrefix = freshPrefix();
