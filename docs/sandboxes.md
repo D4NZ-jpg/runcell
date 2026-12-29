@@ -253,29 +253,33 @@ When neither is set, the current AI SDK adapter supplies `runtime: 'node24'`,
 which preserves the previous environment.
 
 A run does not wait for its Vercel sandbox to start. runcell sends the first
-model request while the sandbox is created and your `files` are written, and
-the first tool call waits for both. This needs the default working directory of
-the sandbox, which only Vercel knows. The first run with new sandbox settings
-in a process therefore still waits, and so does every run with a `sessionId`.
-It has these effects:
+model request while the sandbox is created and your `files` are written, and the
+first tool that uses the sandbox waits for both. The `timeout` of a `bash` call
+starts after that wait; `timeoutMs` of the run includes it. This needs the
+default working directory of the sandbox, which only Vercel knows. The first run
+with new sandbox settings in a process therefore still waits, and so does every
+run with a `sessionId`. It has these effects:
 
-- If the sandbox does not start, runcell stops the turn and the run rejects
-  with a `TurnError` whose `cause` is the sandbox error. By then the first model
+- If the sandbox does not start, runcell stops the turn and the run rejects with
+  a `TurnError` whose `cause` is the sandbox error. By then the first model
   request may have been sent, and tools that do not use the sandbox may have
-  run. A run that waited rejects with the sandbox error itself, before any
-  request.
-- An answer that finished before the sandbox failed is still returned. With a
-  `thread`, the next run then continues from the messages, without the details
-  of the tool calls.
-- A run without a `thread` that ends before any tool needed the sandbox does not
-  finish writing its `files`. Nothing could read them any more.
+  run. Tools that are still running get an aborted `abortSignal`, and agents
+  that they started are cancelled. A run that waited rejects with the sandbox
+  error itself, before any request.
+- An answer that finished before the sandbox failed is still returned, and a
+  `thread` keeps the whole turn.
+- A run that ends before any tool needed the sandbox does not finish writing its
+  `files`. Nothing could read them any more.
 - After an abort or `timeoutMs`, the run does not wait for a creation that is
   still running. runcell destroys that sandbox as soon as it exists, so keep the
-  process alive until then. Text that the model sent before the sandbox was
-  ready is not kept in the `thread`.
+  process alive until then. A `thread` keeps the same as after an abort in a
+  running sandbox: the prompt and the tool calls with their results. A call that
+  still waited for the sandbox is kept as failed. The unfinished text of the
+  answer is not sent to the model again.
 - If a sandbox reports another working directory than the one before it, runcell
-  starts the run again in a new sandbox. If the run already produced text or
-  called a tool, it rejects with a `TurnError` instead.
+  starts the run again in a new sandbox. Tool calls that waited for the first
+  sandbox did not run, but `onToolCall` has reported them. If the run already
+  produced text or ran another tool, it rejects with a `TurnError` instead.
 
 ### Custom
 

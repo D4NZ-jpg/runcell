@@ -80,8 +80,11 @@ export interface StartingSandbox {
   prepare(session: Experimental_SandboxSession): void;
   /** Run the part of the setup that writes the files of the run. */
   setUp(write: (abortSignal: AbortSignal) => Promise<void>): Promise<void>;
-  /** Resolves when the setup is done, failed, or the run was aborted. */
-  settled(): Promise<void>;
+  /**
+   * Resolves when the setup is done, failed, or the run was aborted. Rejects
+   * when `abortSignal` aborts first.
+   */
+  settled(abortSignal: AbortSignal | undefined): Promise<void>;
   /**
    * Destroy the sandbox. After an abort this does not wait for a creation that
    * is still running: the sandbox is then destroyed when it is ready.
@@ -180,7 +183,8 @@ export function startSandbox({
         throw error;
       }
     },
-    settled: () => prepared,
+    settled: abortSignal =>
+      abortSignal ? unlessAborted(prepared, abortSignal) : prepared,
     async dispose() {
       runEnd.abort(new Error('The run is over.'));
       const stopWaiting = abortSignal ?? new AbortController().signal;

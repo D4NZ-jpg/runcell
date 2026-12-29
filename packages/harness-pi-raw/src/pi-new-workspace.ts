@@ -14,11 +14,21 @@ export interface PiNewWorkspace {
   }>;
   /** The Pi journal of a resumed session. */
   readonly journal?: Uint8Array;
+  /**
+   * Called before a builtin tool does anything. Resolves when the sandbox can
+   * serve it, and rejects when `abortSignal` aborts first.
+   */
+  readonly waitForSandbox: (
+    toolCallId: string,
+    abortSignal: AbortSignal | undefined,
+  ) => Promise<void>;
+  /** Takes the Pi journal, which then does not go through the sandbox. */
+  readonly saveJournal: (journal: Uint8Array) => void;
 }
 
 /** Do for a new workspace what the first mirror sync does for a live one. */
 export async function mirrorNewWorkspace(
-  { files }: PiNewWorkspace,
+  { files }: Pick<PiNewWorkspace, 'files'>,
   hostWorkDir: string,
 ): Promise<void> {
   for (const file of files) {

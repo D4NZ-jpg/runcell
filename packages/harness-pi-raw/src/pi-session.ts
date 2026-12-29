@@ -7,7 +7,7 @@ import type {
   ResourceLoader,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Type } from 'typebox';
@@ -972,6 +972,12 @@ export async function createPiSession(
 
   async function persistSessionFile(): Promise<void> {
     if (!sessionFileName) return;
+    if (newWorkspace) {
+      newWorkspace.saveJournal(
+        await readFile(path.join(hostSessionDir, sessionFileName)),
+      );
+      return;
+    }
     await persistSessionFileToSandbox({
       sandbox,
       sessionWorkDir: input.sessionWorkDir,
@@ -1068,11 +1074,14 @@ export async function createPiSession(
   ): ToolDefinition[] {
     return [
       ...PI_NATIVE_BUILTIN_NAMES.map(native =>
-        buildBuiltinToolDefinition({
-          native,
-          remoteOps,
-          pi,
-        }),
+        waitForSandboxFirst(
+          buildBuiltinToolDefinition({
+            native,
+            remoteOps,
+            pi,
+          }),
+          newWorkspace,
+        ),
       ),
       ...userTools.map(spec =>
         buildUserToolDefinition(spec, {
@@ -1882,6 +1891,21 @@ function readImageToolResult(
       { type: 'image', data: bytes.toString('base64'), mimeType },
     ],
     details: undefined,
+  };
+}
+
+/** Keeps the wait for a starting sandbox out of the tool's own time limit. */
+function waitForSandboxFirst(
+  definition: ToolDefinition,
+  newWorkspace: PiNewWorkspace | undefined,
+): ToolDefinition {
+  if (!newWorkspace) return definition;
+  return {
+    ...definition,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      await newWorkspace.waitForSandbox(toolCallId, signal);
+      return definition.execute(toolCallId, params, signal, onUpdate, ctx);
+    },
   };
 }
 

@@ -47,6 +47,11 @@ export interface RunContext {
   concurrency: RunConcurrencyContext | undefined;
   /** Set by the attempt loop while the run holds a lease; read by its children. */
   credentialLease?: RunCredentialLease;
+  /**
+   * Aborted when the sandbox of the current attempt does not start. The run
+   * itself is not cancelled then, but its children are.
+   */
+  sandboxFailure?: AbortSignal;
 }
 
 const runContextStorage = new AsyncLocalStorage<RunContext>();
@@ -105,6 +110,7 @@ export function createRunContext({
   const signals: AbortSignal[] = [];
   if (callerSignal) signals.push(callerSignal);
   if (parent?.signal) signals.push(parent.signal);
+  if (parent?.sandboxFailure) signals.push(parent.sandboxFailure);
   if (timeoutMs !== undefined) {
     const controller = new AbortController();
     timer = setLongTimeout(() => {
