@@ -276,7 +276,12 @@ describe.runIf(Boolean(pgUrl))(
       'loses no slot when more runs than connections use a slow database, pool of %i',
       async max => {
         const { default: pg } = await import('pg');
-        const small = new pg.Pool({ connectionString: pgUrl, max });
+        // This is about the wait for a connection, not for the disk.
+        const small = new pg.Pool({
+          connectionString: pgUrl,
+          max,
+          options: '-c synchronous_commit=off',
+        });
         try {
           const worker = createPostgresConcurrencyLimiter({
             db: counting(small, 20).pool,
