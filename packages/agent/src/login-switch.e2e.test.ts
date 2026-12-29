@@ -21,7 +21,7 @@ import type { AgentOptions } from './types.js';
 
 type Reply =
   | { text: string }
-  | { tool: string }
+  | { tool: string; input?: object }
   | { status: number; headers?: Record<string, string> };
 
 const ERROR_TYPES: Record<number, string> = {
@@ -67,7 +67,10 @@ function send(res: ServerResponse, reply: Reply) {
         ]
       : [
           { type: 'tool_use', id: 'call-1', name: reply.tool, input: {} },
-          { type: 'input_json_delta', partial_json: '{}' },
+          {
+            type: 'input_json_delta',
+            partial_json: JSON.stringify(reply.input ?? {}),
+          },
         ];
   event('content_block_start', { index: 0, content_block: block });
   event('content_block_delta', { index: 0, delta });
@@ -114,12 +117,15 @@ function createPool(
   {
     canReplace = true,
     isFree = () => true,
+    isFreeAgain = () => false,
     beforeReplace,
     lease: extra = {},
   }: {
     canReplace?: boolean;
     /** Whether `replace` can lend another login now. */
     isFree?: () => boolean;
+    /** Whether `replace` can lend a login again that the run left. */
+    isFreeAgain?: (key: string) => boolean;
     beforeReplace?: () => Promise<unknown>;
     lease?: Partial<CredentialLease>;
   } = {},
@@ -127,8 +133,10 @@ function createPool(
   const released: [key: string, error: string | undefined][] = [];
   const acquired: CredentialLeaseRequest[] = [];
   const asked: string[] = [];
-  const lend = (request: CredentialLeaseRequest) => {
-    const key = keys.find(candidate => !request.triedKeys.includes(candidate));
+  const lend = (
+    request: CredentialLeaseRequest,
+    key = keys.find(candidate => !request.triedKeys.includes(candidate)),
+  ) => {
     if (key === undefined) return undefined;
     acquired.push(request);
     const store: CredentialStore = {
@@ -146,7 +154,7 @@ function createPool(
               asked.push(key);
               await beforeReplace?.();
               return error.message.includes('429') && isFree()
-                ? lend(next)
+                ? lend(next, next.leftKeys?.find(isFreeAgain))
                 : undefined;
             },
           }
@@ -339,6 +347,58 @@ describe('a rate-limited login', { timeout: 30_000 }, () => {
     expect(provider.requests).toEqual(['a', 'b', 'a', 'a', 'a', 'a']);
   });
 
+  it('goes back to a login it left when that one is free first', async () => {
+    let freeAt = Infinity;
+    const isFreeAgain = () => performance.now() >= freeAt;
+    const provider = await startProvider(key => {
+      if (key === 'b') return limitedFor(60);
+      if (freeAt === Infinity) freeAt = performance.now() + 3000;
+      return isFreeAgain() ? answer : limitedFor(3);
+    });
+    const { pool, acquired, released } = createPool(['a', 'b'], {
+      isFreeAgain,
+    });
+    const startedAt = performance.now();
+
+    const result = await createPoolAgent(pool, provider.baseUrl).run({
+      prompt: 'hi',
+    });
+
+    // On one login the run would also end after the waits of 2 and 4 s.
+    expect(performance.now() - startedAt).toBeLessThan(10_000);
+    expect(result.account).toEqual({ id: 'a' });
+    expect(provider.requests).toEqual(['a', 'b', 'b', 'b', 'a']);
+    expect(acquired.map(({ triedKeys }) => triedKeys)).toEqual([
+      [],
+      ['a'],
+      ['a', 'b'],
+    ]);
+    expect(released).toEqual([
+      ['a', '429'],
+      ['b', '429'],
+      ['a', undefined],
+    ]);
+  });
+
+  it('goes back once to each login, and then waits', async () => {
+    const provider = await startProvider(() => limitedFor(60));
+    const { pool, acquired } = createPool(['a', 'b'], {
+      isFreeAgain: () => true,
+    });
+
+    await expect(
+      createPoolAgent(pool, provider.baseUrl).run({ prompt: 'hi' }),
+    ).rejects.toThrow('no login left');
+
+    expect(provider.requests).toEqual(['a', 'b', 'a', 'b', 'b', 'b', 'b']);
+    expect(acquired.map(({ leftKeys }) => leftKeys)).toEqual([
+      undefined,
+      [],
+      ['a'],
+      ['b'],
+    ]);
+  });
+
   it('keeps the login for an error that another login would get too', async () => {
     const provider = await startProvider((_key, count) =>
       count === 0 ? { status: 500 } : answer,
@@ -471,6 +531,51 @@ describe('a rate-limited login', { timeout: 30_000 }, () => {
       'from a',
       'two',
       'from b',
+    ]);
+  });
+
+  it('returns the object of a schema run from the other login', async () => {
+    const provider = await startProvider(key =>
+      key === 'a'
+        ? limitedFor(20)
+        : { tool: 'submitResult', input: { city: 'Riga' } },
+    );
+    const { pool } = createPool(['a', 'b']);
+
+    const result = await createPoolAgent(pool, provider.baseUrl).run({
+      prompt: 'hi',
+      schema: z.object({ city: z.string() }),
+    });
+
+    expect(result.data).toEqual({ city: 'Riga' });
+    expect(provider.requests.slice(0, 2)).toEqual(['a', 'b']);
+    expect(provider.requests.filter(key => key === 'a')).toHaveLength(1);
+  });
+
+  it('moves within the pool of a chain, not to the next source', async () => {
+    const provider = await startProvider(key =>
+      key === 'first' ? { status: 401 } : key === 'a' ? limitedFor(20) : answer,
+    );
+    const { pool, acquired } = createPool(['a', 'b']);
+    const fallbacks: unknown[] = [];
+
+    const result = await createPoolAgent(pool, provider.baseUrl, {
+      credentials: [
+        { type: 'apiKeys', keys: { anthropic: 'first' } },
+        { type: 'pool', pool },
+        { type: 'apiKeys', keys: { anthropic: 'last' } },
+      ],
+      events: {
+        onCredentialFallback: ({ from, to }) => fallbacks.push([from, to]),
+      },
+    }).run({ prompt: 'hi' });
+
+    expect(result.account).toEqual({ id: 'b' });
+    expect(provider.requests).toEqual(['first', 'a', 'b']);
+    expect(acquired.map(({ attempt }) => attempt)).toEqual([1, 2]);
+    expect(fallbacks).toEqual([
+      ['apiKeys', 'pool'],
+      ['pool', 'pool'],
     ]);
   });
 

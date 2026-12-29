@@ -262,7 +262,7 @@ when that account fails, so does the run.
 
 | Option                    | Default                       | Meaning                                                                         |
 | ------------------------- | ----------------------------- | ------------------------------------------------------------------------------- |
-| `maxAttempts`             | no limit                      | Accounts a run tries at most.                                                   |
+| `maxAttempts`             | no limit                      | Accounts a run tries at most. One that it comes back to counts again.           |
 | `on`                      | `['login_lost', 'exhausted']` | The failures the run moves on. A run whose account is only paused always moves. |
 | `allowStreaming`          | `true`                        | Whether a run of `agent.stream` moves.                                          |
 | `allowThreadContinuation` | `true`                        | Whether a run that continues a thread with messages moves.                      |

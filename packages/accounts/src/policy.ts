@@ -17,7 +17,10 @@ export interface SubagentPolicy {
 
 /** When a run moves to another account after its account failed. */
 export interface FailoverPolicy {
-  /** Accounts a run tries at most. Omit for no limit. */
+  /**
+   * Accounts a run tries at most. One that it comes back to counts again. Omit
+   * for no limit.
+   */
   maxAttempts?: number;
   /** Failures the run moves on. Defaults to both. */
   on?: readonly ('login_lost' | 'exhausted')[];

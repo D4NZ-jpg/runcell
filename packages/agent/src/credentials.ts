@@ -58,6 +58,13 @@ export interface CredentialLeaseRequest {
    */
   triedKeys: readonly string[];
   /**
+   * Set for `replace` only: the `triedKeys` that the run left through
+   * `replace` and did not get again yet. They are the exception to
+   * `triedKeys`: `replace` may return each of them once more. Do so only when
+   * the login is known to be free again.
+   */
+  leftKeys?: readonly string[];
+  /**
    * The lease of the parent run, when it holds a lease of this same `pool`
    * object for the same provider right now. A pool that returns the same
    * login keeps the child on its parent's account. A pool handed to the
@@ -117,8 +124,9 @@ export interface CredentialLease {
    * releases the new lease unused instead, without an error.
    *
    * Not called for a failure that is not repeated, or after the last
-   * attempt: then, and without this method, only `release` decides. When a
-   * later login fails, the run may acquire this one again, once.
+   * attempt: then, and without this method, only `release` decides. The run
+   * may get this login again, once: from `acquire` when a later login fails,
+   * or from the `replace` of a later lease, which finds it in `leftKeys`.
    */
   replace?(
     failure: { error: Error; answered: boolean },

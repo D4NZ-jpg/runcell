@@ -1,7 +1,13 @@
-import type { CredentialLease, CredentialLeaseRequest } from 'runcell';
-import { describe, expect, it } from 'vitest';
+import { createServer, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import {
+  createAgent,
+  type CredentialLease,
+  type CredentialLeaseRequest,
+} from 'runcell';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import type { AccountsOptions } from './accounts.js';
-import { poolOf, setup } from './testing.fixture.js';
+import { createProvider, poolOf, setup } from './testing.fixture.js';
 
 const slowDown = { error: new Error('429 slow down'), answered: false };
 
@@ -30,12 +36,14 @@ async function lendFirst(
     failed: CredentialLease,
     runId = 'run',
     failure = slowDown,
+    next: Partial<CredentialLeaseRequest> = {},
   ) =>
     failed.replace?.(failure, {
       provider: 'fake',
       runId,
       attempt: 2,
       triedKeys: [failed.key],
+      ...next,
     });
   return { ...test, pool, acquire, lease, replace };
 }
@@ -107,6 +115,10 @@ describe('replace', () => {
     { failover: { maxAttempts: 1 } },
     // The next account would be the last one, and the run could not come back.
     { failover: { maxAttempts: 2 } },
+    // The next account can fail in a way that the run may not move on.
+    { failover: { on: ['exhausted'] } },
+    { failover: { on: ['login_lost'] } },
+    { failover: { on: [] } },
     { failover: { allowStreaming: false }, streaming: true },
     { failover: { allowThreadContinuation: false }, continuesThread: true },
     { failover: { allowSubagents: false }, parentRunId: 'parent' },
@@ -125,6 +137,71 @@ describe('replace', () => {
       failover: { maxAttempts: 3 },
     });
     expect((await replace(lease))?.account?.name).toBe('b');
+  });
+
+  it.each([
+    ['any number of attempts', {}],
+    // Its last attempt is only for the account it left, not for `c`.
+    ['one attempt left', { failover: { maxAttempts: 3 } }],
+  ])(
+    'lends an account that the run left again once its pause is over, with %s',
+    async (_name, options) => {
+      const { acquire, lease, replace } = await lendFirst(['a', 'b'], options);
+      limitedFor(lease, 3);
+      const other = await replace(lease);
+      if (!other) throw new Error('expected account b');
+      await lease.release(slowDown);
+      limitedFor(other, 60);
+      const goBack = () =>
+        replace(other, 'run', slowDown, {
+          attempt: 3,
+          triedKeys: [lease.key, other.key],
+          leftKeys: [lease.key],
+        });
+
+      expect(await goBack()).toBeUndefined();
+      // Another run is told that the pause is shorter.
+      limitedFor(await acquire('other', [other.key]), 0);
+      expect((await goBack())?.account?.name).toBe('a');
+    },
+  );
+
+  it('keeps the last attempt for an account that the run left', async () => {
+    const { lease, replace } = await lendFirst(['a', 'b', 'c'], {
+      failover: { maxAttempts: 3 },
+    });
+    limitedFor(lease, 20);
+    const other = await replace(lease);
+    if (!other) throw new Error('expected account b or c');
+    limitedFor(other, 20);
+    const last = await replace(other, 'run', slowDown, {
+      attempt: 3,
+      triedKeys: [lease.key, other.key],
+      leftKeys: [lease.key],
+    });
+    expect(last).toBeUndefined();
+  });
+
+  it('moves the runs of two processes at once, although only one has a slot there', async () => {
+    const { another, lease, replace, add } = await lendFirst(['a'], {
+      limits: { maxConcurrent: 1 },
+    });
+    const second = await poolOf(another()).acquire({
+      provider: 'fake',
+      runId: 'second',
+      attempt: 1,
+      triedKeys: [],
+    });
+    await add('b');
+    limitedFor(lease, 20);
+    limitedFor(second, 20);
+
+    const others = await Promise.all([
+      replace(lease),
+      replace(second, 'second'),
+    ]);
+
+    expect(others.map(other => other?.account?.name)).toEqual(['b', 'b']);
   });
 
   it('fills the next account only up to its limit when 100 runs move at once', async () => {
@@ -188,3 +265,120 @@ describe('replace', () => {
     expect(await childAccount('child-2')).toBe('b');
   });
 });
+
+describe('an agent run on two limited accounts', () => {
+  /** Accounts a and b on an HTTP server that answers like Anthropic. */
+  async function runOnServer(limitedSeconds: Record<string, number>) {
+    const requests: string[] = [];
+    let startedAt: number | undefined;
+    const accountOf = ({ headers }: IncomingMessage) =>
+      /access-(\w+)-/.exec(
+        `${String(headers['x-api-key'])} ${String(headers.authorization)}`,
+      )?.[1] ?? '';
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        const account = accountOf(req);
+        requests.push(account);
+        startedAt ??= performance.now();
+        const passed = (performance.now() - startedAt) / 1000;
+        const left = (limitedSeconds[account] ?? 0) - passed;
+        if (left > 0) {
+          res.writeHead(429, { 'retry-after': String(Math.ceil(left)) });
+          res.end('{"type":"error","error":{"message":"slow down"}}');
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (const event of ANSWER) {
+          res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        }
+        res.end();
+      });
+    });
+    await new Promise<void>(resolve => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    onTestFinished(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    const { port } = server.address() as AddressInfo;
+
+    const { provider } = createProvider();
+    const { accounts, actor } = setup({
+      providers: [{ ...provider, id: 'anthropic' }],
+      strategy: 'fill-first',
+    });
+    for (const identity of ['a', 'b']) {
+      await accounts.importAccount(
+        {
+          provider: 'anthropic',
+          name: identity,
+          credential: {
+            type: 'oauth',
+            access: `access-${identity}-1`,
+            refresh: `refresh-${identity}`,
+            expires: Date.now() + 1e10,
+            accountId: identity,
+          },
+        },
+        { actor },
+      );
+    }
+    const agent = createAgent({
+      model: 'anthropic/claude-sonnet-4-6',
+      credentials: accounts.credentials(),
+      pi: {
+        extensions: [
+          pi => {
+            pi.registerProvider('anthropic', {
+              baseUrl: `http://127.0.0.1:${port}`,
+            });
+          },
+        ],
+      },
+    });
+    const { account } = await agent.run({ prompt: 'hi' });
+    const seconds = (performance.now() - (startedAt ?? 0)) / 1000;
+    return { account: account?.name, requests, seconds };
+  }
+
+  it('goes back to the first account when that one is free first', async () => {
+    const { account, requests, seconds } = await runOnServer({ a: 3, b: 60 });
+
+    expect(account).toBe('a');
+    expect(requests).toEqual(['a', 'b', 'b', 'b', 'a']);
+    // Staying on `a` would take the waits of 2 and 4 s.
+    expect(seconds).toBeLessThan(10);
+  }, 60_000);
+});
+
+const ANSWER = [
+  {
+    type: 'message_start',
+    message: {
+      id: 'm',
+      type: 'message',
+      role: 'assistant',
+      content: [],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    },
+  },
+  {
+    type: 'content_block_start',
+    index: 0,
+    content_block: { type: 'text', text: '' },
+  },
+  {
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'text_delta', text: 'done' },
+  },
+  { type: 'content_block_stop', index: 0 },
+  {
+    type: 'message_delta',
+    delta: { stop_reason: 'end_turn' },
+    usage: { output_tokens: 1 },
+  },
+  { type: 'message_stop' },
+];

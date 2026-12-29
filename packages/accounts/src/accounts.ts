@@ -692,14 +692,25 @@ export function createAccounts<W extends string = string>(
    * nor full. One at a time, so that runs of this process that hit the same
    * rate limit together see each other's leases and do not overfill the next
    * account. Runs of other processes count only once they use a slot.
+   *
+   * An account that the run left can serve it again. The last attempt is only
+   * for such an account: another one can fail too, and without an attempt to
+   * come back with, the run would lose the retries it still has on this one.
    */
   const acquireReady = (
     request: CredentialLeaseRequest,
     workload: W | undefined,
   ): Promise<CredentialLease | undefined> => {
+    const { attempt = 1, leftKeys = [] } = request;
+    const isLastAttempt = attempt >= failover.maxAttempts;
+    const triedKeys = request.triedKeys.filter(key => !leftKeys.includes(key));
     const lending = readyTail.then(async () => {
-      const ready = candidatesOf(await db.accounts(), request).filter(
-        row => row.provider === request.provider && !isFuture(row.pausedUntil),
+      const rows = await db.accounts();
+      const ready = candidatesOf(rows, { ...request, triedKeys }).filter(
+        row =>
+          row.provider === request.provider &&
+          !isFuture(row.pausedUntil) &&
+          (!isLastAttempt || leftKeys.includes(keyOf(row.id))),
       );
       const demands = await demandsOf(ready);
       const open = ready.filter(
@@ -841,10 +852,16 @@ export function createAccounts<W extends string = string>(
         if (!allowsMove(failover, request, { answered, failure })) {
           return undefined;
         }
-        // The next account can fail too. Without an attempt left to come back
-        // with, the run would lose the retries it still has on this one.
-        if ((next.attempt ?? 1) >= failover.maxAttempts) return undefined;
-        // Only the first wait of a request is short; each later one doubles.
+        // The next account can fail in a way that the run may not move on. Here
+        // it still has retries.
+        if (
+          !failover.on.includes('login_lost') ||
+          !failover.on.includes('exhausted')
+        ) {
+          return undefined;
+        }
+        // A run waits once for a short pause of an account. Pi's later waits
+        // are longer.
         if (failure.kind === 'paused' && isRejected && !hasWaitedShortly) {
           const { pausedUntil } = await find(row.id);
           const pauseMs = (pausedUntil?.getTime() ?? 0) - Date.now();

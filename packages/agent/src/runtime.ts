@@ -335,7 +335,8 @@ async function runPoolAttempts(
   const usedKeys: string[] = [];
   /**
    * The logins it left through `replace`. They did not fail for good, so the
-   * run may come back to each of them once when a later login fails.
+   * run may come back to each of them once: when a later login fails, or when
+   * the pool lends it again while the run waits on a later one.
    */
   const leftKeys = new Set<string>();
   const nextRequest = (triedKeys: readonly string[]) =>
@@ -378,7 +379,10 @@ async function runPoolAttempts(
 
     let answered = false;
     const next = createReplacement(lease, {
-      nextRequest: () => nextRequest(usedKeys),
+      nextRequest: () => ({
+        ...nextRequest(usedKeys),
+        leftKeys: [...leftKeys],
+      }),
       hasAnswered: () => answered,
       canMove: () =>
         !progress.toolExecuted &&
@@ -483,11 +487,10 @@ function createReplacement(
         request,
       );
       if (!other) return;
-      if (
-        !request.triedKeys.includes(other.key) &&
-        run.canMove() &&
-        latestWait?.stop()
-      ) {
+      const isAllowed =
+        !request.triedKeys.includes(other.key) ||
+        request.leftKeys?.includes(other.key) === true;
+      if (isAllowed && run.canMove() && latestWait?.stop()) {
         next.lease = other;
       } else {
         await releaseUnused(other);

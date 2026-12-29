@@ -373,16 +373,22 @@ a wait begins, as long as the run has not produced text or executed a tool:
 last attempt. Only `release` decides then, so let it return `retry` for rate
 limits too.
 
-A login that a run left through `replace` did not fail for good. When a later
-login fails and its `release` asks for a retry, `acquire` may lend the first
-one again, once: `triedKeys` does not name it then. `replace` always gets the
-keys of all logins that the run had.
+A login that a run left through `replace` did not fail for good, so the run may
+get it again, once:
+
+- When a later login fails and its `release` asks for a retry, `acquire` may
+  lend it: `triedKeys` does not name it then.
+- While the run waits on a later login, `replace` may lend it. There
+  `triedKeys` names all logins that the run had, and `leftKeys` those of them
+  that may be lent again. Do that only when you know that the login is free
+  again, for example because its `Retry-After` is over. A pool that ignores
+  `leftKeys` keeps the run on the later login until its waits are over.
 
 A new login has an empty prompt cache, so do not replace one that is free
 again within a second or two.
 
 A lease can name its `account` (`{ id, name? }`), which must hold no secret:
-`onCredentialSelected` fires for every acquired lease with `runId`,
+`onCredentialSelected` fires for every lease that the run uses, with `runId`,
 `parentRunId`, `provider`, `attempt` and `account`, and after a move, within
 a pool or to the next pool of a chain, also with `previous`, the account
 that served the failed attempt and the `cause` that ended it. The result's `account` and the `account` of a run error that

@@ -77,17 +77,31 @@ another account, unless it already produced text or executed a tool. See
 [Know the account of a run](#know-the-account-of-a-run) to record which
 account served a run.
 
-If the provider only asks to slow down, the run moves at once when another
-account is ready: not paused, and with fewer runs than `maxConcurrent` when
+When Pi is about to repeat a request that hit a limit of the account, the run
+moves at once if another account is ready: not paused, and with fewer runs than `maxConcurrent` when
 there are [limits](#limits-for-each-account). Only the runs of the same
 process are counted exactly, so several processes together can send more runs
 to an account than it has slots; the surplus waits for a slot there. When no
 account is ready, the run stays, waits and asks again before each new attempt.
 It also stays for the first pause of at most two seconds: a short wait costs
-less than a move, because prompt caches belong to one account. A run that moved
-can come back once if the next account fails. That takes one more attempt, so
-with [`failover.maxAttempts`](#move-to-another-account) a run does not leave
-early for the last account it may try.
+less than a move, because prompt caches belong to one account.
+
+A run that moved can come back to each account once: when the next account
+fails, or when it is limited too and the first one is free again. That takes
+one more attempt, so with [`failover.maxAttempts`](#move-to-another-account) a
+run does not leave early for the last account it may try. It does not leave
+early either when `failover.on` lacks one of its two failures, because the next
+account can fail that way. If the next account fails with an error that is not
+about the account, such as a model that its plan lacks, the run fails.
+
+The built-in Codex accounts do not need this. Pi does not repeat a request
+after a Codex usage limit or rate limit (`429`), so the run moves at once
+anyway. Pi does repeat one after a server error or an overload, but the package
+does not blame the account for those, so the run stays. This is for a provider
+of your own in [`providers`](#options) whose `classifyFailure` returns `paused`
+or `exhausted` for an error that Pi repeats. Return `exhausted` only when the
+quota is used up: the account is then out until it resets, also when it would
+have recovered within seconds.
 
 The package reads the quota, `429` status and `Retry-After` of every provider
 response of the run. For that, runs on accounts use SSE unless the agent sets
@@ -282,7 +296,7 @@ when that account fails, so does the run.
 
 | Option                    | Default                       | Meaning                                                                         |
 | ------------------------- | ----------------------------- | ------------------------------------------------------------------------------- |
-| `maxAttempts`             | no limit                      | Accounts a run tries at most.                                                   |
+| `maxAttempts`             | no limit                      | Accounts a run tries at most. One that it comes back to counts again.           |
 | `on`                      | `['login_lost', 'exhausted']` | The failures the run moves on. A run whose account is only paused always moves. |
 | `allowStreaming`          | `true`                        | Whether a run of `agent.stream` moves.                                          |
 | `allowThreadContinuation` | `true`                        | Whether a run that continues a thread with messages moves.                      |

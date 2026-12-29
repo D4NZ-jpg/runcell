@@ -1277,6 +1277,57 @@ describe('credentials', () => {
     await expect(pool.acquire(request())).resolves.toBeDefined();
   });
 
+  it.each<[string, () => Record<string, string>, number]>([
+    ['seconds', () => ({ 'Retry-After': '600' }), 600],
+    [
+      'a date',
+      () => ({ 'Retry-After': new Date(Date.now() + 6e5).toUTCString() }),
+      600,
+    ],
+    [
+      'milliseconds',
+      () => ({ 'retry-after-ms': '600000', 'Retry-After': '1' }),
+      600,
+    ],
+    ['no header', () => ({}), 30],
+    ['an unknown value', () => ({ 'Retry-After': 'soon' }), 30],
+    ['a negative value', () => ({ 'Retry-After': '-5' }), 30],
+  ])('pauses an account after a 429 with %s', async (_name, headers, pause) => {
+    const { accounts, add } = setup();
+    await add('a');
+    const lease = await poolOf(accounts).acquire(request());
+    const now = Date.now();
+    lease.onResponse?.({ status: 429, headers: headers() });
+    await lease.release({});
+
+    const [account] = (await accounts.list()).accounts;
+    expect(account?.status).toBe('paused');
+    const seconds = (Date.parse(account?.statusUntil ?? '') - now) / 1000;
+    expect(Math.abs(seconds - pause)).toBeLessThan(15);
+  });
+
+  it.each<[string, Record<string, string>]>([
+    ['zero seconds', { 'Retry-After': '0' }],
+    ['zero milliseconds', { 'retry-after-ms': '0' }],
+    ['a past date', { 'Retry-After': 'Wed, 21 Oct 2015 07:28:00 GMT' }],
+  ])(
+    'pauses an account after a 429 with %s only when the run fails',
+    async (_name, headers) => {
+      const { accounts, add, statuses } = setup();
+      await add('a');
+      const refusedOnce = async (error?: Error) => {
+        const lease = await poolOf(accounts).acquire(request());
+        lease.onResponse?.({ status: 429, headers });
+        await lease.release({ error });
+      };
+
+      await refusedOnce();
+      await expect(statuses()).resolves.toEqual({ a: 'ready' });
+      await refusedOnce(new Error('slow down'));
+      await expect(statuses()).resolves.toEqual({ a: 'paused' });
+    },
+  );
+
   it('does not lend a disabled account', async () => {
     const { accounts, actor, add, eventTypes } = setup();
     const { id } = await add('a');

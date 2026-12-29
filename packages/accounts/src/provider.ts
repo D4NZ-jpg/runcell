@@ -58,6 +58,10 @@ export type LoginPoll =
 /** Why a run failed, when its account is the cause. */
 export type AccountFailure =
   | { kind: 'login_lost' }
+  /**
+   * The quota is used up. The account gets no runs until it resets, so report
+   * a limit of seconds as `paused`.
+   */
   | { kind: 'exhausted'; resetsAt: Date | null }
   /** The provider asked to slow down, without saying the quota is used up. */
   | { kind: 'paused' };
