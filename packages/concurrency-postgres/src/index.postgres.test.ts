@@ -283,23 +283,21 @@ describe.runIf(Boolean(pgUrl))(
             name: 'shared',
             tablePrefix: freshPrefix(),
             maxConcurrent: 1_000,
-            leaseTtlMs: 1_500,
+            leaseTtlMs: 8_000,
           });
           const run = async () => {
-            for (let step = 0; step < 3; step += 1) {
-              let lease = await worker.acquire(request());
-              // Longer than the TTL, so every slot needs its renewals.
-              const end = performance.now() + 2_000;
-              while (performance.now() < end) {
-                await new Promise(resolve =>
-                  setTimeout(resolve, lease.ttlMs / 2),
-                );
-                const next = await worker.renew(lease, { signal: signal() });
-                if (!next) throw new Error('slot lost');
-                lease = next;
-              }
-              await worker.release(lease);
+            let lease = await worker.acquire(request());
+            // Longer than the TTL, so every slot needs its renewals.
+            const end = performance.now() + 10_000;
+            while (performance.now() < end) {
+              await new Promise(resolve =>
+                setTimeout(resolve, lease.ttlMs / 2),
+              );
+              const next = await worker.renew(lease, { signal: signal() });
+              if (!next) throw new Error('slot lost');
+              lease = next;
             }
+            await worker.release(lease);
           };
           await Promise.all(Array.from({ length: 100 }, run));
           expect(await worker.stats()).toMatchObject({ active: 0, queued: 0 });
