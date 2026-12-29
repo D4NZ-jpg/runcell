@@ -451,7 +451,7 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
     expect(text).not.toContain('kept');
   });
 
-  it("resumes the sandbox that the caller's sessionId names", async () => {
+  it("resumes the sandbox that the caller's sessionId names, then deletes it", async () => {
     const { agent, requests } = setup(shell);
     const thread = createThread();
     await agent.run({ prompt: 'one', thread });
@@ -466,8 +466,8 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
     });
     expect(text).toContain('from-caller');
     expect(sessionId).toBe('mine');
-    expect(api.lifecycle[0]).toBe('GET mine');
-    expect(api.lifecycle).not.toContain('POST mine');
+    expect(api.lifecycle).toEqual(['GET mine', 'DELETE mine']);
+    expect(api.live.size).toBe(0);
     expect(requests.at(-1)?.history.slice(0, 2)).toEqual(['one', 're: one']);
   });
 

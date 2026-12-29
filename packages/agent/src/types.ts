@@ -297,7 +297,11 @@ export interface RunOptionsBase<W extends string = string> {
   thread?: Thread;
   /** Per-run lifecycle callbacks, invoked in addition to the agent-level ones. */
   events?: AgentEvents;
-  /** Resume a previous session by id. */
+  /**
+   * Id for this run's session and sandbox. With a `thread` that has a stored
+   * continuation, the run resumes the sandbox with this id, which must still
+   * exist. Use one id for one run at a time.
+   */
   sessionId?: string;
   /** Abort signal to cancel the run. */
   signal?: AbortSignal;
