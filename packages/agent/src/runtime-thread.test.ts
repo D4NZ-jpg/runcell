@@ -224,6 +224,7 @@ const config: ResolvedAgentConfig = {
   thinkingLevel: undefined,
   transport: undefined,
   httpIdleTimeoutMs: undefined,
+  keepCompactedToolResults: false,
 };
 
 function makeInput(
@@ -345,6 +346,31 @@ describe('thread continuation lifecycle', () => {
     expect(gunzipBase64(third?.journalGz)).toEqual(
       Buffer.from(journalAfter(3)),
     );
+  });
+
+  it('stores the rewritten journal when only its middle changed', async () => {
+    const thread = createThread({ id: 'chat' });
+    // Larger than the start and end that the capture's hash covers.
+    const journal = new TextEncoder().encode(
+      journalLines(seededRandom(2), 4000),
+    );
+    const rewritten = journal.slice();
+    rewritten.fill(0x78, 200_000, 200_010);
+    state.scripts = [journal, rewritten].map((bytes): Script => agent => {
+      agent.sandbox.files.set(JOURNAL_PATH, bytes);
+      return okScript('done')(agent);
+    });
+
+    await defaultRuntime.run(makeInput('first', { thread }));
+    await defaultRuntime.run(makeInput('second', { thread }));
+
+    const stored = readPiContinuation(getThreadInternals(thread)?.continuation);
+    expect(
+      gunzipBase64(stored?.journalGz).equals(
+        concatBytes(rewritten, JOURNAL_BYTES),
+      ),
+    ).toBe(true);
+    expect(stored?.journalMembers).toBe(1);
   });
 
   it('re-engages incremental capture after a toJSON/threadFromJSON round trip', async () => {

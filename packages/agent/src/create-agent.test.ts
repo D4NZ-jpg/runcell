@@ -22,6 +22,7 @@ describe('resolveAgentConfig', () => {
       thinkingLevel: undefined,
       transport: undefined,
       httpIdleTimeoutMs: undefined,
+      keepCompactedToolResults: false,
     });
   });
 
@@ -215,6 +216,22 @@ describe('resolveAgentConfig', () => {
           { model: 'm', pi: { httpIdleTimeoutMs: timeout as never } },
           { nodeEnv: 'development' },
         ),
+      ).toThrow(InvalidOptionError);
+    }
+  });
+
+  it('accepts a boolean pi keepCompactedToolResults and rejects the rest', () => {
+    expect(
+      resolveAgentConfig({ model: 'm', pi: { keepCompactedToolResults: true } })
+        .keepCompactedToolResults,
+    ).toBe(true);
+
+    for (const value of ['true', 1, null]) {
+      expect(() =>
+        resolveAgentConfig({
+          model: 'm',
+          pi: { keepCompactedToolResults: value as never },
+        }),
       ).toThrow(InvalidOptionError);
     }
   });

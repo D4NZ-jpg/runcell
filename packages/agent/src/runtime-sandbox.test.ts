@@ -70,6 +70,7 @@ const config: ResolvedAgentConfig = {
   thinkingLevel: undefined,
   transport: undefined,
   httpIdleTimeoutMs: undefined,
+  keepCompactedToolResults: false,
 };
 
 const schema = z.object({ ok: z.boolean() });

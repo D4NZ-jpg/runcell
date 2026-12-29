@@ -60,6 +60,7 @@ export interface ResolvedAgentConfig {
   thinkingLevel: PiThinkingLevel | undefined;
   transport: PiTransport | undefined;
   httpIdleTimeoutMs: number | undefined;
+  keepCompactedToolResults: boolean;
 }
 
 const THINKING_LEVELS: readonly PiThinkingLevel[] = [
@@ -162,6 +163,18 @@ export function resolveAgentConfig(
     );
   }
 
+  const keepCompactedToolResults = options.pi?.keepCompactedToolResults;
+  if (
+    keepCompactedToolResults !== undefined &&
+    typeof keepCompactedToolResults !== 'boolean'
+  ) {
+    throw new InvalidOptionError(
+      `"pi.keepCompactedToolResults" must be a boolean, received: ${describeReceived(
+        keepCompactedToolResults,
+      )}`,
+    );
+  }
+
   validateConcurrencyOptions(options.concurrency);
 
   return {
@@ -175,6 +188,7 @@ export function resolveAgentConfig(
     thinkingLevel,
     transport,
     httpIdleTimeoutMs,
+    keepCompactedToolResults: keepCompactedToolResults ?? false,
   };
 }
 
