@@ -27,11 +27,10 @@ const PI_SESSIONS_DIR = '.pi-sessions';
 export async function persistSessionFileToSandbox(args: {
   readonly sandbox: Experimental_SandboxSession;
   readonly sessionWorkDir: string;
-  readonly hostSessionDir: string;
+  readonly hostSessionFile: string;
   readonly sessionFileName: string;
 }): Promise<void> {
-  const hostPath = path.join(args.hostSessionDir, args.sessionFileName);
-  const content = await readFile(hostPath);
+  const content = await readFile(args.hostSessionFile);
   const remotePath = path.posix.join(
     args.sessionWorkDir,
     PI_SESSIONS_DIR,

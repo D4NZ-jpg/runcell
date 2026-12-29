@@ -2698,6 +2698,94 @@ describe('defaultRuntime', () => {
     );
   });
 
+  it('reads shared credentials without the lock when the store can', async () => {
+    let blob: AuthBlob | undefined = {
+      anthropic: { type: 'api_key', key: 'v1' },
+    };
+    let locks = 0;
+    const readShared = vi.fn(() => Promise.resolve(blob));
+    const store: CredentialStore = {
+      readShared,
+      async withLock(_key, fn) {
+        locks += 1;
+        const { result, next } = await fn(blob);
+        blob = next ?? blob;
+        return result;
+      },
+    };
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [];
+      },
+    ]);
+    const runtime = await loadRuntime();
+    await runtime.run(
+      createRuntimeInput(z.object({ ok: z.boolean() }), {
+        config: { credentials: { mode: 'shared', key: 'tenant-a', store } },
+      }),
+    );
+    const { piCredentials } = state.piSettings[0] as {
+      piCredentials: {
+        read(providerId: string): Promise<unknown>;
+        modify(
+          providerId: string,
+          fn: (current: unknown) => Promise<unknown>,
+        ): Promise<unknown>;
+      };
+    };
+
+    await expect(piCredentials.read('anthropic')).resolves.toEqual({
+      type: 'api_key',
+      key: 'v1',
+    });
+    expect(readShared).toHaveBeenCalledWith('tenant-a');
+    expect(locks).toBe(0);
+
+    const rotated = { type: 'api_key', key: 'v2' };
+    await piCredentials.modify('anthropic', () => Promise.resolve(rotated));
+    expect(locks).toBe(1);
+    await expect(piCredentials.read('anthropic')).resolves.toEqual(rotated);
+
+    // Another process may be saving the first login right now.
+    blob = undefined;
+    await expect(piCredentials.read('anthropic')).resolves.toBeUndefined();
+    expect(locks).toBe(2);
+  });
+
+  it('does not call a `read` helper that a store has for itself', async () => {
+    const read = vi.fn(() =>
+      Promise.resolve({ anthropic: { type: 'api_key', key: 'unlocked' } }),
+    );
+    const store = {
+      read,
+      withLock: (_key, fn) =>
+        fn({ anthropic: { type: 'api_key', key: 'locked' } }).then(
+          ({ result }) => result,
+        ),
+    } satisfies CredentialStore & { read: unknown };
+    const state = installRuntimeMocks([
+      agent => {
+        agent.submit({ ok: true });
+        return [];
+      },
+    ]);
+    const runtime = await loadRuntime();
+    await runtime.run(
+      createRuntimeInput(z.object({ ok: z.boolean() }), {
+        config: { credentials: { mode: 'shared', key: 'tenant-a', store } },
+      }),
+    );
+    const { piCredentials } = state.piSettings[0] as {
+      piCredentials: { read(providerId: string): Promise<unknown> };
+    };
+    await expect(piCredentials.read('anthropic')).resolves.toEqual({
+      type: 'api_key',
+      key: 'locked',
+    });
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it('shares one locked read between concurrent shared credential reads and drops it on every write', async () => {
     let blob: AuthBlob = {
       anthropic: { type: 'api_key', key: 'v1' },
@@ -4420,12 +4508,18 @@ function installRuntimeMocks(scripts: StreamScript[] = []): TestState {
     };
   });
 
-  vi.doMock('@local/harness-pi-raw', () => ({
+  vi.doMock('@local/harness-pi-raw', async importOriginal => ({
+    ...(await vi.importActual<object>(
+      '../../harness-pi-raw/src/concurrent-calls.ts',
+    )),
+    FifoQueue: (await importOriginal<typeof import('@local/harness-pi-raw')>())
+      .FifoQueue,
     PI_SILENT_TURN_ABORT_REASON: Symbol.for('runcell.pi.silent-turn-abort'),
     createPi(settings: unknown) {
       state.piSettings.push(settings);
       return { settings };
     },
+    getUnfinishedPiTurn: () => undefined,
     getPiSessionUsageTotals(session: TestHarnessSession) {
       return state.sessionUsageTotals.get(session);
     },

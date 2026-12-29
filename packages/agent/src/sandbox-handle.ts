@@ -1,10 +1,12 @@
 import type { HarnessV1NetworkSandboxSession } from '@ai-sdk/harness';
-import { HARNESS_ID } from '@local/harness-pi-raw';
+import { forEachConcurrent, HARNESS_ID } from '@local/harness-pi-raw';
 import { InvalidOptionError } from './errors.js';
 import {
   createSandboxProvider,
   createVirtualSandboxProvider,
+  fileCallLimitsFor,
   resolveSandboxConfig,
+  type FileCallLimits,
   type SandboxConfig,
   type SandboxOption,
   type SandboxProvider,
@@ -16,6 +18,9 @@ import path from 'node:path';
 
 /** Directory holding the internal agent session journal; hidden from snapshots. */
 const AGENT_STATE_DIR = '.pi-sessions';
+
+/** Files above 1 MiB, in the 512-byte blocks that `find -size` counts. */
+const SNAPSHOT_LARGE_FILE_BLOCKS = 2048;
 
 /**
  * A live, mutable sandbox resource. Usable directly with no agent: run
@@ -148,7 +153,8 @@ export async function createSandbox(
   const config = resolveSandboxConfig(option);
   return createHandleFromProvider(
     createSandboxProvider(config),
-    capabilitiesFor(config),
+    config,
+    config.type === 'virtual',
   );
 }
 
@@ -159,6 +165,9 @@ export async function createSandbox(
 interface SandboxInternals {
   reusedSession: HarnessV1NetworkSandboxSession;
   sessionToken: string;
+  fileCallLimits: FileCallLimits;
+  /** `grep` in this sandbox is just-bash's own; see `PiSessionSettings`. */
+  stopGrepEarly: boolean;
 }
 
 const internalsRegistry = new WeakMap<Sandbox, SandboxInternals>();
@@ -188,14 +197,18 @@ export async function createVirtualSandbox(
   );
   return createHandleFromProvider(
     provider,
-    capabilitiesFor({ type: 'virtual' }),
+    { type: 'virtual' },
+    // A caller's PATH may put another grep first.
+    options.env?.['PATH'] === undefined,
   );
 }
 
 async function createHandleFromProvider(
   provider: SandboxProvider,
-  capabilities: SandboxCapabilities,
+  config: SandboxConfig,
+  stopGrepEarly: boolean,
 ): Promise<Sandbox> {
+  const fileCallLimits = fileCallLimitsFor(config);
   const sessionToken = randomUUID();
   const session = await provider.createSession({ sessionId: sessionToken });
   try {
@@ -212,10 +225,17 @@ async function createHandleFromProvider(
       throw commandError('Failed to create sandbox workspace', setup);
     }
 
-    const sandbox = new SessionSandbox(session, capabilities, workDir);
+    const sandbox = new SessionSandbox(
+      session,
+      capabilitiesFor(config),
+      workDir,
+      fileCallLimits.reads,
+    );
     internalsRegistry.set(sandbox, {
       reusedSession: guardSession(session),
       sessionToken,
+      fileCallLimits,
+      stopGrepEarly,
     });
     return sandbox;
   } catch (error) {
@@ -352,6 +372,7 @@ class SessionSandbox implements Sandbox {
 
   private readonly session: HarnessV1NetworkSandboxSession;
   private readonly workDir: string;
+  private readonly maxConcurrentReads: number;
   private readonly locks = new Map<string, Promise<unknown>>();
   private destroyed = false;
   private destroyPromise: Promise<void> | undefined;
@@ -360,11 +381,13 @@ class SessionSandbox implements Sandbox {
     session: HarnessV1NetworkSandboxSession,
     capabilities: SandboxCapabilities,
     workDir: string,
+    maxConcurrentReads: number,
   ) {
     this.session = session;
     this.id = session.id;
     this.capabilities = capabilities;
     this.workDir = workDir;
+    this.maxConcurrentReads = maxConcurrentReads;
     if (capabilities.ports) {
       this.exposeUrl = async (port: number) => {
         this.assertActive();
@@ -425,31 +448,56 @@ class SessionSandbox implements Sandbox {
 
   async snapshot(): Promise<SandboxSnapshot> {
     this.assertActive();
-    // NUL-separated so names with whitespace or newlines survive intact.
+    // NUL-separated so names with whitespace or newlines survive intact. Large
+    // files are listed again after an empty record: they are read one at a
+    // time, so that concurrent reads do not hold many of them in memory.
+    const listFiles = 'find . -type f -print0';
+    const listLargeFiles = `find . -type f -size +${SNAPSHOT_LARGE_FILE_BLOCKS} -print0 2>/dev/null`;
     const listing = await this.session.run({
-      command: 'find . -type f -print0',
+      command:
+        this.maxConcurrentReads > 1
+          ? `${listFiles} && { printf '\\0'; ${listLargeFiles}; true; }`
+          : listFiles,
       workingDirectory: this.workDir,
     });
     if (listing.exitCode !== 0) {
       throw commandError('Failed to list sandbox workspace files', listing);
     }
-    const paths = listing.stdout
-      .split('\0')
-      .map(entry => (entry.startsWith('./') ? entry.slice(2) : entry))
-      .filter(entry => entry.length > 0 && !isAgentStatePath(entry))
+    const records = listing.stdout.split('\0');
+    const emptyRecord = records.indexOf('');
+    const separator = emptyRecord === -1 ? records.length : emptyRecord;
+    const largePaths = new Set(
+      records.slice(separator + 1).map(workspaceRelativePath),
+    );
+    const paths = records
+      .slice(0, separator)
+      .map(workspaceRelativePath)
+      .filter(entry => !isAgentStatePath(entry))
       .sort();
+
+    const contents = new Map<string, string>();
+    const readFiles = (batch: string[], maxConcurrentReads: number) =>
+      forEachConcurrent(batch, maxConcurrentReads, async relativePath => {
+        const bytes = await this.session.readBinaryFile({
+          path: path.posix.join(this.workDir, relativePath),
+        });
+        if (bytes != null) {
+          contents.set(relativePath, Buffer.from(bytes).toString('base64'));
+        }
+      });
+    await readFiles(
+      paths.filter(entry => !largePaths.has(entry)),
+      this.maxConcurrentReads,
+    );
+    await readFiles(
+      paths.filter(entry => largePaths.has(entry)),
+      1,
+    );
 
     const files: SnapshotFile[] = [];
     for (const relativePath of paths) {
-      const bytes = await this.session.readBinaryFile({
-        path: path.posix.join(this.workDir, relativePath),
-      });
-      if (bytes != null) {
-        files.push({
-          path: relativePath,
-          data: Buffer.from(bytes).toString('base64'),
-        });
-      }
+      const data = contents.get(relativePath);
+      if (data !== undefined) files.push({ path: relativePath, data });
     }
     return { version: 1, files };
   }
@@ -500,6 +548,10 @@ function commandError(
   return new Error(
     `${message} (exit code ${result.exitCode})${stderr ? `: ${stderr}` : '.'}`,
   );
+}
+
+function workspaceRelativePath(foundPath: string): string {
+  return foundPath.startsWith('./') ? foundPath.slice(2) : foundPath;
 }
 
 function isAgentStatePath(relativePath: string): boolean {

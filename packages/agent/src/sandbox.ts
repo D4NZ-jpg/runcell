@@ -259,6 +259,13 @@ export interface VercelSandboxOption {
 export interface CustomSandboxOption {
   type: 'custom';
   provider: SandboxProvider;
+  /**
+   * Most file reads or writes runcell starts at once on a session when it seeds
+   * files, syncs skills, reads changed files back, or takes a snapshot. Raise it
+   * only for a provider that accepts that many calls at once. Tool calls of the
+   * model are not limited. Default: `1`.
+   */
+  maxConcurrentFileCalls?: number;
 }
 
 export type SandboxConfig =
@@ -331,11 +338,52 @@ export function resolveSandboxConfig(sandbox: unknown): SandboxConfig {
           'Custom sandbox mode requires a valid sandbox provider.',
         );
       }
-      return { type: 'custom', provider };
+      const maxConcurrentFileCalls = sandbox['maxConcurrentFileCalls'];
+      if (
+        maxConcurrentFileCalls !== undefined &&
+        !isPositiveInteger(maxConcurrentFileCalls)
+      ) {
+        throw new InvalidOptionError(
+          'Custom sandbox "maxConcurrentFileCalls" must be a positive integer.',
+        );
+      }
+      return {
+        type: 'custom',
+        provider,
+        ...(maxConcurrentFileCalls !== undefined
+          ? { maxConcurrentFileCalls }
+          : {}),
+      };
     }
 
     default:
       throw new InvalidOptionError('"sandbox" must be a valid sandbox option.');
+  }
+}
+
+/** Most file calls runcell starts at once on one sandbox session. */
+export interface FileCallLimits {
+  reads: number;
+  writes: number;
+}
+
+export function fileCallLimitsFor(config: SandboxConfig): FileCallLimits {
+  switch (config.type) {
+    // In-process calls have no round trip to wait for.
+    case 'virtual':
+    case 'host':
+      return { reads: 1, writes: 1 };
+
+    // `@ai-sdk/sandbox-vercel` sends two requests per write, and the first of
+    // them is not retried when the service answers 429. Reads are retried.
+    case 'vercel':
+      return { reads: 16, writes: 4 };
+
+    // The session contract does not promise that concurrent calls work.
+    case 'custom': {
+      const limit = config.maxConcurrentFileCalls ?? 1;
+      return { reads: limit, writes: limit };
+    }
   }
 }
 
@@ -353,6 +401,10 @@ export function createSandboxProvider(config: SandboxConfig): SandboxProvider {
     case 'custom':
       return config.provider;
   }
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) > 0;
 }
 
 function normalizeVercelSandboxConfig(
@@ -402,8 +454,17 @@ interface VercelSandboxModule {
 // sandboxes created by earlier runcell versions stay resumable.
 const VERCEL_SESSION_NAME_PREFIX = 'ai-sdk-harness-session';
 
-// Settings `Sandbox.get` needs to find an existing sandbox on resume.
-const VERCEL_LOOKUP_KEYS = ['fetch', 'projectId', 'teamId', 'token'] as const;
+// Settings `Sandbox.get` needs to find an existing sandbox on resume. They must
+// name the same endpoint and account as `createSession`, because a 404 from the
+// lookup makes runcell create the sandbox.
+const VERCEL_LOOKUP_KEYS = [
+  'baseUrl',
+  'fetch',
+  'getAuthHeaders',
+  'projectId',
+  'teamId',
+  'token',
+] as const;
 
 class LazyVercelSandboxProvider implements SandboxProvider {
   readonly specificationVersion = 'harness-sandbox-v1';
@@ -444,11 +505,20 @@ class LazyVercelSandboxProvider implements SandboxProvider {
         lookup[key] = this.settings[key];
       }
     }
-    return vercel.resumeVercelNetworkSandboxSession({
-      ...lookup,
-      sandboxId: vercelSandboxName(options.sessionId),
-      ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
-    });
+    try {
+      return await vercel.resumeVercelNetworkSandboxSession({
+        ...lookup,
+        sandboxId: vercelSandboxName(options.sessionId),
+        ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+      });
+    } catch (error) {
+      if (!isVercelNotFoundError(error)) throw error;
+    }
+    // runcell deletes the sandbox after each run, so the next run with the same
+    // id finds none. The journal in the thread restores the conversation.
+    const session = await this.createSession(options);
+    warnSandboxRecreatedOnce();
+    return session;
   };
 
   private module(): Promise<VercelSandboxModule> {
@@ -459,6 +529,32 @@ class LazyVercelSandboxProvider implements SandboxProvider {
 
 function vercelSandboxName(sessionId: string): string {
   return `${VERCEL_SESSION_NAME_PREFIX}-${sessionId}`;
+}
+
+/** The same test as in `Sandbox.getOrCreate` of `@vercel/sandbox`. */
+function isVercelNotFoundError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as { response?: { status?: unknown } }).response?.status === 404
+  );
+}
+
+let warnedSandboxRecreated = false;
+
+/**
+ * One warning per process: with a fixed `sessionId`, every turn gets here. The
+ * text leaves out the id, which can name a user or a conversation.
+ */
+function warnSandboxRecreatedOnce(): void {
+  if (warnedSandboxRecreated) return;
+  warnedSandboxRecreated = true;
+  process.emitWarning(
+    'The Vercel sandbox for the sessionId of a run does not exist, so runcell ' +
+      'created an empty one. Files from earlier runs are gone. To keep files ' +
+      'between runs, pass a handle from createSandbox(). This warning is ' +
+      'shown once per process, not for every such run.',
+    { code: 'RUNCELL_SANDBOX_RECREATED' },
+  );
 }
 
 async function loadVercelSandboxModule(): Promise<VercelSandboxModule> {
