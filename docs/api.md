@@ -99,7 +99,7 @@ run(options: RunOptionsBase): Promise<RunResult<undefined>>;
 | `thread`             | `Thread`                              | Conversation to continue. A successful or aborted run mutates it in place; see [Threads](./threads.md#failed-and-aborted-runs).                                                               |
 | `events`             | `AgentEvents`                         | Per-run lifecycle callbacks, invoked in addition to the agent-level ones.                                                                                                                     |
 | `pi`                 | `{ thinkingLevel?: PiThinkingLevel }` | Per-run thinking-level override. The only accepted key is `thinkingLevel`. It wins for this run only.                                                                                         |
-| `sessionId`          | `string`                              | Resume a previous session by id.                                                                                                                                                              |
+| `sessionId`          | `string`                              | Id of the session and sandbox. With a `thread` that has a stored continuation, runcell resumes the sandbox. If it is gone, Vercel runs get an empty one. Use one id for one run at a time.    |
 | `signal`             | `AbortSignal`                         | Cancels the run.                                                                                                                                                                              |
 | `timeoutMs`          | `number`                              | Total run budget in milliseconds. The run aborts at the end of the budget. Time spent waiting for a concurrency slot counts against it. Children stay within their parent's remaining budget. |
 | `concurrency`        | `RunConcurrencyOptions`               | Per-run `{ workload?, metadata? }`. The agent's limiter sets the type of `workload`. Needs a limiter on the agent or the parent run. See [Concurrency limits](./concurrency.md).              |
@@ -113,7 +113,11 @@ run starts.
 For client-held history, pass a stable `conversationId` with `messages`:
 
 ```ts
-agent.stream({ messages, conversationId: `${tenantId}:${chatId}` });
+agent.stream({
+  messages,
+  conversationId: `${tenantId}:${chatId}`,
+  signal: req.signal,
+});
 ```
 
 Use a distinct identity for each tenant and conversation. Runcell hashes it
@@ -138,7 +142,26 @@ per session. A caller-owned sandbox already keeps its workspace path across runs
 With a schema, the first schema-valid `submitResult` call is terminal: runcell
 cancels the active model turn and returns that submission. A trailing stream
 timeout or transport error does not discard an already accepted result. Runcell
-keeps the text and file changes that it observed before the submission.
+keeps the text that it observed before the submission.
+
+Tool calls in the same message as the submission:
+
+- **Already started:** `edit` and `write` calls finish before the run resolves,
+  also the ones that wait for another edit of the same file, and `files` contains
+  their changes.
+- **Not started yet:** they are cancelled and change nothing. This happens when
+  many calls follow `submitResult` in the message, or when a `tool_call` hook of a
+  Pi extension is slow. With a slow hook it also affects calls listed before
+  `submitResult`.
+- **After `signal` or `timeoutMs`:** the run waits up to 10 more seconds for the
+  started calls. Then it returns the accepted result without them. Edits that
+  still wait never start, but a sandbox write in progress can land later. Without
+  `signal` and `timeoutMs` there is no limit.
+
+The run succeeds in all these cases. A call that `onToolCall` reported and
+`onToolResult` did not may be missing from the workspace and from `files`. `files`
+can also lack a change, or hold an older version of the file, when Runcell could
+not read the file back. Read the file from a caller-owned sandbox to be sure.
 
 ### `RunResult<TData>`
 
@@ -282,7 +305,11 @@ type SandboxOption =
       timeout?: number;
       [key: string]: unknown;
     }
-  | { type: 'custom'; provider: SandboxProvider };
+  | {
+      type: 'custom';
+      provider: SandboxProvider;
+      maxConcurrentFileCalls?: number;
+    };
 ```
 
 See [Sandboxes](./sandboxes.md) for semantics. `vercel` requires the optional
@@ -296,6 +323,29 @@ The provider interface accepted by `{ type: 'custom' }`: an object with
 `resumeSession({ sessionId, abortSignal })` method. Both methods return a
 network sandbox session. runcell owns that session: it disposes the session
 after the run, unless the sandbox is a handle from `createSandbox()`.
+
+Return the same session `id` each time you attach to the same sandbox. Runcell
+uses it to order the edits of concurrent runs with one `sessionId`; with a new
+`id` each time, they can overwrite each other's edits of a file.
+
+`maxConcurrentFileCalls` (default `1`) is the most file reads or writes that
+runcell itself starts at once on a session. See
+[Custom sandboxes](./sandboxes.md#custom) for when to raise it.
+
+runcell calls `resumeSession` only when you pass a `sessionId` and a thread that
+has a stored continuation. runcell deletes the sandbox after the run. Use one
+`sessionId` for one run at a time: when two runs share a sandbox, the first one
+to finish deletes it. Overlapping runs with one `sessionId` can also delete the
+sandbox of a later run. Every other run calls `createSession`.
+
+When the sandbox no longer exists, your `resumeSession` decides what happens: if
+it throws, the run fails. The built-in Vercel provider creates an empty sandbox
+with the same id instead. The files of the old one are gone.
+
+If your provider keeps a sandbox and its `resumeSession` returns that sandbox
+for any id, pass a stable `sessionId` on every turn or use a handle from
+`createSandbox()`. Without either, each turn calls `createSession` and does not
+get the kept files.
 
 The `@ai-sdk/sandbox-*` packages deprecate their provider objects in favor of
 session factories. Wrap a factory to build a provider:

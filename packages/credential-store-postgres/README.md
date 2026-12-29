@@ -41,6 +41,29 @@ process connect in parallel, then run one at a time in that process, whether
 they reached the database or not; a positive `lockTimeoutMs` bounds that wait
 too.
 
+`readShared` returns the blob in one `SELECT ... FOR KEY SHARE`. It waits for a
+`withLock` call in any process, because a provider may refuse the old token as
+soon as a refresh starts, but readers do not wait for each other. Concurrent
+reads of a key in one process share a query, so a login holds at most one
+connection of the pool while it waits. `runcell` uses `readShared` for every
+model request that needs no refresh, unless the run has a concurrency limiter.
+
+For `readShared`, `lockTimeoutMs` limits the wait for a refresh, but not for a
+lock on the whole table, such as `ALTER TABLE` in a migration. The read that is
+running then waits until the table is free, on one connection per login; later
+calls in the process still reject after `lockTimeoutMs`. To limit that wait
+too, set `lock_timeout` on the role or the connection.
+
+Return every client to the pool without an open transaction. `readShared` does
+not send `BEGIN` or `COMMIT`, so on a client with an open transaction it keeps
+its row lock, and a refresh in another process waits, until something ends that
+transaction. After an error it sends `ROLLBACK`, so a client with an aborted
+transaction fails one read and then works again.
+
+If the default isolation level is `REPEATABLE READ` or `SERIALIZABLE`, a read
+that waited for a refresh elsewhere can fail with `40001`. `readShared` then
+reads once more, with a new `lockTimeoutMs`. `withLock` does not repeat.
+
 When the database is unreachable, the store serves the last blob this process
 successfully read or wrote (per key), so agents keep running through an
 outage. Disable with `cacheFallback: false`.

@@ -15,6 +15,7 @@ import {
   type ConcurrencyStats,
   type ConcurrencyWorkload,
 } from 'runcell/concurrency';
+import type { SlotCount } from './database.js';
 import type { AccountOwnLimits } from './protocol.js';
 
 export interface AccountWorkload extends ConcurrencyWorkload {
@@ -127,6 +128,25 @@ function slotLimitsOf<W extends string>({
     ...limits,
     workloads: Object.fromEntries(slots) as Record<W, ConcurrencyWorkload>,
   };
+}
+
+/** What the limiter's `stats()` reports for these counts. */
+export function slotStatsOf(
+  workloads: readonly string[],
+  counts: readonly SlotCount[],
+): ConcurrencyStats {
+  const stats: ConcurrencyStats = { active: 0, queued: 0, workloads: {} };
+  for (const name of workloads) {
+    stats.workloads[name] = { active: 0, queued: 0 };
+  }
+  for (const { workload, isGranted, n } of counts) {
+    // Another deployment may use a workload that this one does not have.
+    const own = (stats.workloads[workload] ??= { active: 0, queued: 0 });
+    const kind = isGranted ? 'active' : 'queued';
+    own[kind] += n;
+    stats[kind] += n;
+  }
+  return stats;
 }
 
 /** The slots and the request rate of one account, with fixed limits. */

@@ -8,7 +8,11 @@ import {
   uiChatMessageText,
   uiMessageChunksToResponse,
 } from './ui-message-stream.js';
-import type { UIChatMessage, UIMessageChunk } from './types.js';
+import type {
+  UIChatMessage,
+  UIMessageChunk,
+  UIMessageStreamOptions,
+} from './types.js';
 import { uiChatMessageAttachments } from './index.js';
 
 const usage: RunUsage = {
@@ -400,6 +404,47 @@ describe('createUIMessageChunkConverter', () => {
         input: null,
       },
       { type: 'tool-output-available', toolCallId: 'c1', output: null },
+    ]);
+  });
+
+  it('leaves out only the page images of readPdfPages, unless it is listed as true', () => {
+    const image = { type: 'image', data: 'AAAA', mediaType: 'image/png' };
+    const output = Object.freeze([{ type: 'text', text: 'page 1' }, image]);
+    const outputs = (options?: UIMessageStreamOptions) => {
+      const converter = createUIMessageChunkConverter(options);
+      return ['readPdfPages', 'screenshot'].map(toolName =>
+        converter
+          .handlePart({
+            type: 'tool-result',
+            toolCallId: toolName,
+            toolName,
+            output,
+          })
+          .flatMap(chunk =>
+            chunk.type === 'tool-output-available' ? [chunk.output] : [],
+          ),
+      );
+    };
+    const withoutImage = [
+      { type: 'text', text: 'page 1' },
+      { type: 'text', text: 'Page image not sent [image/png] (3 bytes)' },
+    ];
+
+    for (const options of [
+      undefined,
+      { sendTools: true },
+      { sendTools: { screenshot: true } },
+    ]) {
+      expect(outputs(options)).toEqual([[withoutImage], [output]]);
+    }
+    expect(outputs({ sendTools: { readPdfPages: true } })).toEqual([
+      [output],
+      [output],
+    ]);
+    expect(outputs({ sendTools: 'names-only' })).toEqual([[null], [null]]);
+    expect(outputs({ sendTools: { readPdfPages: false } })).toEqual([
+      [],
+      [output],
     ]);
   });
 
