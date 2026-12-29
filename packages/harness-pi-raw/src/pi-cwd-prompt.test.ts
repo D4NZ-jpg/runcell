@@ -115,6 +115,12 @@ describe('moveCwdToUserMessages', () => {
     expect(moveCwdToUserMessages(moved)).toEqual(moved);
   });
 
+  it('sends the prompt as it is when no user message can state the path', () => {
+    // For example after an extension removed the prompt from the context.
+    const pruned: Messages = [...secondTurn.slice(0, -1)];
+    expect(moveCwdToUserMessages(pruned)).toEqual(pruned);
+  });
+
   it('does not change the messages it is given', () => {
     const before = structuredClone(secondTurn);
     moveCwdToUserMessages(secondTurn);

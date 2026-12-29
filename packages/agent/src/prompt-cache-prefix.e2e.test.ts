@@ -45,7 +45,10 @@ interface Sent {
   messages: Turn[];
 }
 
-type Reply = { text: string } | { tool: string; input: object };
+type Reply = ({ text: string } | { tool: string; input: object }) & {
+  /** Fills the context window, so Pi compacts the thread. */
+  inputTokens?: number;
+};
 type Script = (sent: Sent) => Reply | Promise<Reply>;
 
 const sent: Sent[] = [];
@@ -90,7 +93,7 @@ function sse(events: { type: string; [field: string]: unknown }[]): Response {
 
 function anthropicResponse(reply: Reply, id: number): Response {
   const isText = 'text' in reply;
-  const usage = { input_tokens: 1, output_tokens: 1 };
+  const usage = { input_tokens: reply.inputTokens ?? 1, output_tokens: 1 };
   return sse([
     {
       type: 'message_start',
@@ -536,6 +539,76 @@ describe('extensions', { timeout: 60_000 }, () => {
     expect(seen).toEqual([
       { cwd: statedCwd(sent[0]), prompt: 'one', rules: 'Project rules.' },
     ]);
+  });
+});
+
+describe('changed histories', { timeout: 60_000 }, () => {
+  function customAgent(extensions: ExtensionFactory[]) {
+    return createAgent({
+      model: MODELS[0] ?? '',
+      sandbox: { type: 'custom', provider: sharedFilesystemProvider() },
+      credentials: { type: 'apiKeys', keys: { anthropic: 'test-key' } },
+      pi: { extensions },
+    });
+  }
+
+  it('states the directory when an extension prunes the prompt', async () => {
+    const pruner: ExtensionFactory = pi => {
+      pi.on('context', event =>
+        event.messages.some(message => message.role === 'toolResult')
+          ? { messages: event.messages.filter(({ role }) => role !== 'user') }
+          : undefined,
+      );
+    };
+    script = ({ messages }) =>
+      sent.length === 1
+        ? { tool: 'bash', input: { command: 'pwd' } }
+        : { text: lastText({ tools: '', system: '', messages }) };
+    const { text: pwd } = await customAgent([pruner]).run({ prompt: 'one' });
+    expect(sent).toHaveLength(2);
+    expect(statedCwd(sent[1])).toBe(pwd);
+  });
+
+  it('states the directory after a compaction', async () => {
+    const long = 'word '.repeat(20_000);
+    const agent = customAgent([]);
+    const thread = createThread();
+    script = ({ system, messages }) => {
+      if (/summar/i.test(system)) return { text: 'SUMMARY' };
+      const full = text(messages.at(-1)).startsWith('three');
+      return { text: 'done', ...(full ? { inputTokens: 990_000 } : {}) };
+    };
+    for (const prompt of ['one', 'two', 'three']) {
+      await agent.run({ prompt: `${prompt} ${long}`, thread });
+    }
+    await agent.run({ prompt: 'four', thread });
+    await agent.run({ prompt: 'five', thread });
+    const [four, five] = sent.slice(-2);
+    expect(text(four?.messages[0])).toContain('SUMMARY');
+    expect(text(four?.messages.at(-1))).toMatch(/^four\n\n<cwd>\n\//);
+    expect(four?.system).toBe(sent[0]?.system);
+    expectExtends(five, four);
+  });
+
+  it('keeps the texts of the caller and of extensions as they were', async () => {
+    const seen: unknown[] = [];
+    const thread = createThread();
+    const agent = customAgent([
+      pi => {
+        pi.on('context', event => {
+          seen.push(structuredClone(event.messages));
+        });
+      },
+    ]);
+    await agent.run({ prompt: 'one', thread });
+    await agent.run({ prompt: 'two', thread });
+    const users = (messages: unknown) =>
+      (messages as Turn[])
+        .filter(({ role }) => role === 'user')
+        .map(message => text(message));
+    expect(users(thread.messages)).toEqual(['one', 'two']);
+    expect(users(seen.at(-1))).toEqual(['one', 'two']);
+    expect(text(sent[1]?.messages.at(-1))).toMatch(/^two\n\n<cwd>/);
   });
 });
 

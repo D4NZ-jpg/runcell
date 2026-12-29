@@ -23,7 +23,7 @@ const PI_CWD_SECTION = /^<cwd>\n(\/[^\n]*)\n<\/cwd>$/;
  * only on the messages up to there: a later turn sends the same text again.
  *
  * Paths inside the directory (skills, project files) become relative. Only
- * the request changes; the journal and what extensions see stay the same. A
+ * the request changes; the journal and the session's messages stay the same. A
  * prompt an extension replaced has no sections and is sent as it is.
  */
 export function moveCwdToUserMessages(messages: PiMessage[]): PiMessage[] {
@@ -50,7 +50,8 @@ export function moveCwdToUserMessages(messages: PiMessage[]): PiMessage[] {
     const stable = withStableSections(message, cwd, sent);
     if (stable) out.push(stable);
   }
-  return out;
+  // An extension can remove the prompt that would state the directory.
+  return unstated === undefined ? out : messages;
 }
 
 /** The message without `cwd`, or nothing if it then repeats what was sent. */
