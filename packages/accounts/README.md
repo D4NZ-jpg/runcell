@@ -535,7 +535,7 @@ with a class, set `color-scheme` there too. Copied files do not change when you 
 
 | Option                   | Default               | Description                                                      |
 | ------------------------ | --------------------- | ---------------------------------------------------------------- |
-| `pool`                   | required              | A `pg.Pool` or compatible pool. One connection is enough.        |
+| `pool`                   | required              | A `pg.Pool` or compatible pool, with at least two connections.   |
 | `encryptionKey`          | required              | Encrypts the stored logins.                                      |
 | `onEvent`                |                       | Receives every [event](#events).                                 |
 | `providers`              | `[codexAccounts()]`   | Implement `AccountProvider` to add another provider.             |
@@ -549,6 +549,17 @@ with a class, set `color-scheme` there too. Copied files do not change when you 
 | `credentialsTable`       | `runcell_credentials` | Table of the encrypted logins.                                   |
 | `ensureSchema`           | `true`                | Create the tables on first use. Or run `accountsSql()` yourself. |
 | `lockTimeoutMs`          | `30000`               | Longest wait for another process that refreshes the same login.  |
+
+A login refresh holds one connection of the `pool` until the provider answers,
+for up to 30 seconds. `check()` refreshes one login at a time. With a single
+connection, everything else waits for it meanwhile, and runs fail when the pool
+has a `connectionTimeoutMillis` or `limits` are set.
+
+`check()` reads the quotas of up to four accounts of a provider at once, and
+goes on with one at a time when the provider answers 429 or 503. A custom
+`AccountProvider` reports that as `status`, `statusCode` or `response.status` of
+the error that it throws, or of its `cause`. `onEvent` runs for one event of a
+check at a time.
 
 ## Upgrade from an earlier version
 

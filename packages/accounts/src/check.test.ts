@@ -30,11 +30,21 @@ function watch(
   return { seen, activeAtStart };
 }
 
+/** Lets calls go on in groups of four: with fewer at once, the test hangs. */
+function inFours() {
+  const waiting: (() => void)[] = [];
+  return () =>
+    new Promise<void>(resolve => {
+      waiting.push(resolve);
+      if (waiting.length === 4) for (const go of waiting.splice(0)) go();
+    });
+}
+
 describe('check', () => {
   it('checks four accounts of a provider at once', async () => {
     const { accounts, fake, seed } = setup();
     await seed(12);
-    const { seen } = watch(fake.provider, () => wait(20));
+    const { seen } = watch(fake.provider, inFours());
     const { failures } = await accounts.check();
     expect(failures).toEqual([]);
     expect(seen.most).toBe(4);
@@ -62,7 +72,7 @@ describe('check', () => {
       providers: [fake.provider, other.provider],
     });
     for (const source of [fake, other]) {
-      for (let n = 0; n < 6; n += 1) {
+      for (let n = 0; n < 8; n += 1) {
         await accounts.importAccount(
           {
             name: `${source.provider.id}-${n}`,
@@ -78,9 +88,10 @@ describe('check', () => {
     let finish!: () => void;
     const otherDone = new Promise<void>(resolve => (finish = resolve));
     const slow = watch(fake.provider, () => otherDone);
+    const group = inFours();
     const quick = watch(other.provider, async () => {
-      await wait(5);
-      if ((answered += 1) === 6) finish();
+      await group();
+      if ((answered += 1) === 8) finish();
     });
     await expect(accounts.check()).resolves.toMatchObject({ failures: [] });
     expect(slow.seen.most).toBe(4);
@@ -88,21 +99,32 @@ describe('check', () => {
   });
 
   it.each([
-    ['status', Object.assign(new Error('slow down'), { status: 429 })],
+    ['status 429', Object.assign(new Error('slow down'), { status: 429 })],
     [
-      'statusCode of the cause',
+      'statusCode 429 of the cause',
       new Error('failed', {
         cause: Object.assign(new Error('slow down'), { statusCode: 429 }),
       }),
     ],
+    [
+      'response.status 429',
+      Object.assign(new Error('slow down'), { response: { status: 429 } }),
+    ],
+    ['status 503', Object.assign(new Error('overloaded'), { status: 503 })],
   ])(
-    'checks the rest one at a time after a 429 in the %s',
+    'checks the rest one at a time after an error with %s',
     async (_, error) => {
       const { accounts, fake, seed } = setup();
       await seed(14);
-      const { seen, activeAtStart } = watch(fake.provider, async identity => {
-        await wait(identity === seen.started[1] ? 5 : 20);
-        if (identity === seen.started[1]) throw error;
+      let refuse!: () => void;
+      const refused = new Promise<void>(resolve => (refuse = resolve));
+      const { seen, activeAtStart } = watch(fake.provider, async () => {
+        if (seen.started.length === 4) {
+          refuse();
+          throw error;
+        }
+        await refused;
+        await wait(5);
       });
       const { failures } = await accounts.check();
       expect(failures.map(failure => failure.error)).toEqual([error]);
@@ -112,16 +134,30 @@ describe('check', () => {
     },
   );
 
+  it('keeps going at full speed after a 429 of onEvent', async () => {
+    const error = Object.assign(new Error('slow down'), { status: 429 });
+    const { accounts, fake, seed } = setup({
+      onEvent: () => Promise.reject(error),
+    });
+    await seed(12);
+    fake.quota.set('seed-2', { usedPercent: 95, resetsAt: null });
+    const { seen } = watch(fake.provider, inFours());
+    const { failures } = await accounts.check();
+    expect(failures.map(failure => failure.error)).toEqual([error]);
+    expect(seen.started).toHaveLength(12);
+  });
+
   it('keeps going at full speed after another error', async () => {
     const { accounts, fake, seed } = setup();
     await seed(12);
-    const { activeAtStart } = watch(fake.provider, async identity => {
-      await wait(10);
+    const group = inFours();
+    const { seen } = watch(fake.provider, async identity => {
+      await group();
       if (identity === 'seed-2') throw new Error('Internal error (500).');
     });
     const { failures } = await accounts.check();
     expect(failures).toHaveLength(1);
-    expect(activeAtStart.slice(4, 9)).toEqual([4, 4, 4, 4, 4]);
+    expect(seen.started).toHaveLength(12);
   });
 
   it('reports failures in the order of the list', async () => {

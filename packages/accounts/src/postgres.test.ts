@@ -634,4 +634,134 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
       await Promise.all(pools.map(pool => pool.end()));
     }
   }, 60_000);
+
+  it.each([1, 2])(
+    'checks every account when logins take longer to refresh than a pool of %i waits',
+    async max => {
+      const { default: pg } = await import('pg');
+      const pool = new pg.Pool({
+        connectionString,
+        max,
+        connectionTimeoutMillis: 1000,
+      });
+      const table = `accounts_small_${Date.now()}`;
+      const fake = createProvider();
+      const refresh = fake.provider.refresh.bind(fake.provider);
+      fake.provider.refresh = async (credential, signal) => {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        return refresh(credential, signal);
+      };
+      const accounts = createAccounts({
+        pool,
+        encryptionKey: 'secret',
+        providers: [fake.provider],
+        table,
+        credentialsTable: `${table}_c`,
+      });
+      try {
+        for (let n = 1; n <= 6; n += 1) {
+          // Two logins are due, so refreshes and writes compete too.
+          const lifetimeMs = n <= 2 ? 0 : undefined;
+          await accounts.importAccount(
+            { name: `a${n}`, credential: fake.issue(`a${n}`, lifetimeMs) },
+            { actor: 'dan' },
+          );
+        }
+        const { failures, accounts: checked } = await accounts.check();
+        expect(failures).toEqual([]);
+        expect(checked.map(account => account.lastCheckFailure)).toEqual(
+          Array(6).fill(null),
+        );
+        expect(fake.calls.refresh).toBe(2);
+      } finally {
+        await pool.query(
+          `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state"`,
+        );
+        await pool.end();
+      }
+    },
+    30_000,
+  );
+
+  it.each([
+    ['one process', 1, 1],
+    ['two overlapping checks of one process', 1, 2],
+    ['two processes', 2, 1],
+  ])(
+    'uses each refresh token once and saves each new login with %s',
+    async (_, processCount, checksEach) => {
+      const { default: pg } = await import('pg');
+      // Separate pools stand for separate processes.
+      const pools = Array.from(
+        { length: processCount + 1 },
+        () => new pg.Pool({ connectionString, max: 10 }),
+      );
+      const table = `accounts_due_${Date.now()}`;
+      const sources = ['first', 'second'].map(id => {
+        const source = createProvider();
+        source.provider.id = id;
+        return source;
+      });
+      const used: string[] = [];
+      let active = 0;
+      let most = 0;
+      for (const { provider } of sources) {
+        const refresh = provider.refresh.bind(provider);
+        provider.refresh = async (credential, signal) => {
+          used.push(credential.refresh);
+          active += 1;
+          most = Math.max(most, active);
+          try {
+            const next = await refresh(credential, signal);
+            await new Promise(resolve => setTimeout(resolve, 40));
+            return next;
+          } finally {
+            active -= 1;
+          }
+        };
+      }
+      const [last, ...processes] = pools.map(pool =>
+        createAccounts({
+          pool,
+          encryptionKey: 'secret',
+          providers: sources.map(({ provider }) => provider),
+          table,
+          credentialsTable: `${table}_c`,
+        }),
+      );
+      try {
+        for (const { provider, issue } of sources) {
+          for (let n = 1; n <= 6; n += 1) {
+            await last?.importAccount(
+              {
+                name: `${provider.id}-${n}`,
+                provider: provider.id,
+                credential: issue(`${provider.id}-${n}`, 0),
+              },
+              { actor: 'dan' },
+            );
+          }
+        }
+        const results = await Promise.all(
+          processes.flatMap(process =>
+            Array.from({ length: checksEach }, () => process.check()),
+          ),
+        );
+        expect(results.flatMap(({ failures }) => failures)).toEqual([]);
+        expect(used).toHaveLength(12);
+        expect(new Set(used).size).toBe(12);
+        expect(most).toBeLessThanOrEqual(processCount);
+        // The provider takes only the newest login of each account, and this
+        // process has read none of them since.
+        await expect(last?.check()).resolves.toMatchObject({ failures: [] });
+        expect(used).toHaveLength(12);
+      } finally {
+        await pools[0]?.query(
+          `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state"`,
+        );
+        await Promise.all(pools.map(pool => pool.end()));
+      }
+    },
+    30_000,
+  );
 });

@@ -63,9 +63,14 @@ export type AccountFailure =
   | { kind: 'paused' };
 
 /**
- * Everything the package needs to know about one provider. When `refresh` or
- * `readQuota` fails with a `status` or `statusCode` of 429 on the error or its
- * cause, `check()` handles the provider's other accounts one at a time.
+ * Everything the package needs to know about one provider. Its methods can run
+ * for several accounts at the same time: `check()` reads the quotas of four at
+ * once, and runs refresh logins on their own.
+ *
+ * `check()` goes on with one account at a time when `refresh` or `readQuota`
+ * throws an `Error` that asks to slow down: it, or an `Error` in its `cause`
+ * chain, has the number 429 or 503 as `status`, `statusCode` or
+ * `response.status`. Nothing else counts, such as a 403 or a message.
  */
 export interface AccountProvider {
   /** Provider id: the model prefix and the key in the credential blob. */
