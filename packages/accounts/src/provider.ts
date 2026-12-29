@@ -62,7 +62,11 @@ export type AccountFailure =
   /** The provider asked to slow down, without saying the quota is used up. */
   | { kind: 'paused' };
 
-/** Everything the package needs to know about one provider. */
+/**
+ * Everything the package needs to know about one provider. When `refresh` or
+ * `readQuota` fails with a `status` or `statusCode` of 429 on the error or its
+ * cause, `check()` handles the provider's other accounts one at a time.
+ */
 export interface AccountProvider {
   /** Provider id: the model prefix and the key in the credential blob. */
   id: string;

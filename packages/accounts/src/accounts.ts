@@ -91,6 +91,12 @@ const URGENT_REFRESH_MS = 10 * 60_000;
 const REFRESH_INTERVAL_MS = 12 * 60 * 60_000;
 const REFRESH_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * Accounts of one provider that `check()` handles at the same time. Each one
+ * needs up to two requests, often from one address, and can hold a connection
+ * of the pool while it refreshes a login.
+ */
+const CHECKS_AT_ONCE = 4;
 /** Longer than one poll, so two requests never poll the same login. */
 const POLL_CLAIM_MS = 60_000;
 
@@ -187,6 +193,8 @@ export interface Accounts<W extends string = string> {
   /**
    * Refresh logins that expire soon, read quotas, and send events. Run it on
    * a schedule, for example every 15 minutes, and only from the deployment.
+   * Handles up to four accounts of a provider at once, so `onEvent` can run
+   * for several accounts at the same time.
    */
   check(): Promise<CheckResult>;
   disable(
@@ -943,21 +951,49 @@ export function createAccounts<W extends string = string>(
     );
   };
 
+  /**
+   * Check the accounts of one provider, a few at once. After a `429` the rest
+   * goes one at a time: skipping them could let their logins expire.
+   */
+  const checkPool = async (
+    pool: readonly AccountRow[],
+    errors: Map<string, unknown>,
+  ): Promise<void> => {
+    const waiting = [...pool];
+    let running = 0;
+    let isRateLimited = false;
+    const work = async () => {
+      while (!isRateLimited || running === 0) {
+        const row = waiting.shift();
+        if (!row) return;
+        running += 1;
+        try {
+          if (row.loginLostAt) await announce(row.id, { withPool: false });
+          else await checkAccount(row, { withPool: false });
+        } catch (error) {
+          errors.set(row.id, error);
+          isRateLimited ||= isRateLimitError(error);
+        }
+        running -= 1;
+      }
+    };
+    await Promise.all(Array.from({ length: CHECKS_AT_ONCE }, work));
+  };
+
   const check = async (): Promise<CheckResult> => {
-    const failures: CheckResult['failures'] = [];
     const rows = await db.accounts();
-    /** The last enabled account of each provider. */
-    const lastOfPool = new Map<string, string>();
+    /** The enabled accounts of each provider. */
+    const pools = new Map<string, AccountRow[]>();
     for (const row of rows) {
       if (row.disabledAt) continue;
-      lastOfPool.set(row.provider, row.id);
-      try {
-        if (row.loginLostAt) await announce(row.id, { withPool: false });
-        else await checkAccount(row, { withPool: false });
-      } catch (error) {
-        failures.push({ accountId: row.id, error });
-      }
+      pools.set(row.provider, [...(pools.get(row.provider) ?? []), row]);
     }
+    const errors = new Map<string, unknown>();
+    await Promise.all([...pools.values()].map(pool => checkPool(pool, errors)));
+    // In the order of the list, not in the order of the answers.
+    const failures: CheckResult['failures'] = rows
+      .filter(row => errors.has(row.id))
+      .map(row => ({ accountId: row.id, error: errors.get(row.id) }));
     // Each pool once, after its accounts: `announcePool` reads all accounts,
     // so announcing it for every account would read N² rows. Pools whose
     // accounts are all disabled or removed are announced too.
@@ -969,7 +1005,7 @@ export function createAccounts<W extends string = string>(
       try {
         await announcePool(provider);
       } catch (error) {
-        const accountId = lastOfPool.get(provider);
+        const accountId = pools.get(provider)?.at(-1)?.id;
         if (accountId) failures.push({ accountId, error });
       }
     }
@@ -1563,6 +1599,14 @@ function toAccount(row: AccountRow): Account {
       ? row.adminPausedUntil.toISOString()
       : null,
   };
+}
+
+function isRateLimitError(error: unknown): boolean {
+  return causesOf(error).some(
+    cause =>
+      ('status' in cause && cause.status === 429) ||
+      ('statusCode' in cause && cause.statusCode === 429),
+  );
 }
 
 /** `fetch` throws a `TypeError`; `AbortSignal.timeout()` a `TimeoutError`. */
