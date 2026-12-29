@@ -802,7 +802,10 @@ describe.runIf(Boolean(pgUrl))(
           // Both are on their way before the release.
           await expect.poll(() => renewals).toBe(hangsFirst ? 2 : 1);
           const released = worker.release(held).catch(() => undefined);
-          await new Promise(resolve => setTimeout(resolve, 1_300));
+          // Shortly before the end of the lease.
+          await new Promise(resolve =>
+            setTimeout(resolve, hangsFirst ? 900 : 1_300),
+          );
           arrive();
           await renewed;
           await released;
