@@ -193,6 +193,20 @@ export function accountsSql(options: TableOptions = {}): string {
     .join('\n');
 }
 
+/** Requests of one workload that hold a slot, or that wait for one. */
+export interface SlotCount {
+  workload: string;
+  isGranted: boolean;
+  n: number;
+}
+
+/** An entry that counts. Same predicate as the limiter's `stats()`. */
+const LIVE_ENTRY_SQL = `(
+  (state = 'granted' AND lease_expires_at > now()) OR
+  (state = 'waiting' AND heartbeat_expires_at > now()
+    AND (wait_deadline IS NULL OR wait_deadline > now()))
+)`;
+
 export function openDatabase({
   pool,
   ensureSchema,
@@ -453,24 +467,43 @@ export function openDatabase({
          OR requests_per_minute IS DISTINCT FROM $3::float8`,
       ),
 
-    /**
-     * Runs that hold or wait for a slot of each limiter, in one query for
-     * all of them. Same predicate as the limiter's `stats()`.
-     */
+    /** Runs that hold or wait for a slot of each limiter, in one query. */
     async demands(limiters: readonly string[]): Promise<Map<string, number>> {
       const rows = await query(
         `SELECT limiter, count(*)::int AS n
          FROM ${quote(`${concurrencyTablePrefix}_entries`)}
          WHERE limiter IN (SELECT jsonb_array_elements_text($1::jsonb))
-           AND (
-             (state = 'granted' AND lease_expires_at > now()) OR
-             (state = 'waiting' AND heartbeat_expires_at > now()
-               AND (wait_deadline IS NULL OR wait_deadline > now()))
-           )
+           AND ${LIVE_ENTRY_SQL}
          GROUP BY limiter`,
         [JSON.stringify(limiters)],
       );
       return new Map(rows.map(row => [String(row.limiter), Number(row.n)]));
+    },
+
+    /** The same runs for each workload and state, in one query. */
+    async slotCounts(
+      limiters: readonly string[],
+    ): Promise<Map<string, SlotCount[]>> {
+      const rows = await query(
+        `SELECT limiter, workload, state, count(*)::int AS n
+         FROM ${quote(`${concurrencyTablePrefix}_entries`)}
+         WHERE limiter IN (SELECT jsonb_array_elements_text($1::jsonb))
+           AND ${LIVE_ENTRY_SQL}
+         GROUP BY limiter, workload, state`,
+        [JSON.stringify(limiters)],
+      );
+      const counts = new Map<string, SlotCount[]>();
+      for (const row of rows) {
+        const limiter = String(row.limiter);
+        const ofLimiter = counts.get(limiter) ?? [];
+        counts.set(limiter, ofLimiter);
+        ofLimiter.push({
+          workload: String(row.workload),
+          isGranted: row.state === 'granted',
+          n: Number(row.n),
+        });
+      }
+      return counts;
     },
 
     /** Pause until `until`. `null` resumes, ending a provider's pause too. */

@@ -32,6 +32,7 @@ import {
 import {
   createAccountLimiter,
   limitsOf,
+  slotStatsOf,
   validateLimits,
   type AccountLimits,
 } from './limits.js';
@@ -182,7 +183,7 @@ export interface Accounts<W extends string = string> {
    */
   credentials(options?: { workload?: W }): CredentialSource;
   list(): Promise<AccountsSnapshot>;
-  /** The requests of each account now. Cheap: one short query per account. */
+  /** The requests of each account now. Cheap: two queries for all accounts. */
   stats(): Promise<AccountStats[]>;
   /**
    * Refresh logins that expire soon, read quotas, and send events. Run it on
@@ -577,8 +578,7 @@ export function createAccounts<W extends string = string>(
   };
 
   /**
-   * Runs on each account now: known in this process, or in all of them. One
-   * query for all accounts, instead of one `stats()` transaction per account.
+   * Runs on each account now: known in this process, or in all of them.
    */
   const demandsOf = async (
     rows: readonly AccountRow[],
@@ -919,28 +919,33 @@ export function createAccounts<W extends string = string>(
 
   const stats = async (): Promise<AccountStats[]> => {
     const rows = await db.accounts();
-    return Promise.all(
-      rows.map(async row => {
-        const slots = await limiterOf(row)?.stats();
-        const inForce = limits && limitsInForce(limits, row);
-        return {
-          id: row.id,
-          name: row.name,
-          active: slots?.active ?? null,
-          queued: slots?.queued ?? null,
-          workloads: slots?.workloads ?? null,
-          maxConcurrent: inForce?.maxConcurrent ?? null,
-          requestsPerMinute: inForce?.requestsPerMinute ?? null,
-          startedLastMinute: limits
-            ? recentCount(row.starts, STARTS_WINDOW_SECONDS)
-            : null,
-          rejectedLast5Minutes: recentCount(
-            row.rejections,
-            REJECTIONS_WINDOW_SECONDS,
-          ),
-        };
-      }),
-    );
+    const counts =
+      limits && rows.length > 0
+        ? await db.slotCounts(rows.map(row => keyOf(row.id)))
+        : undefined;
+    return rows.map(row => {
+      const limiter = limiterOf(row);
+      const slots =
+        limiter &&
+        slotStatsOf(limiter.workloads ?? [], counts?.get(keyOf(row.id)) ?? []);
+      const inForce = limits && limitsInForce(limits, row);
+      return {
+        id: row.id,
+        name: row.name,
+        active: slots?.active ?? null,
+        queued: slots?.queued ?? null,
+        workloads: slots?.workloads ?? null,
+        maxConcurrent: inForce?.maxConcurrent ?? null,
+        requestsPerMinute: inForce?.requestsPerMinute ?? null,
+        startedLastMinute: limits
+          ? recentCount(row.starts, STARTS_WINDOW_SECONDS)
+          : null,
+        rejectedLast5Minutes: recentCount(
+          row.rejections,
+          REJECTIONS_WINDOW_SECONDS,
+        ),
+      };
+    });
   };
 
   const check = async (): Promise<CheckResult> => {

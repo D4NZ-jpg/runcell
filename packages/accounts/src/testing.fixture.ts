@@ -243,6 +243,7 @@ export function setup(options: Partial<AccountsOptions> = {}) {
     counts,
     events,
     fake,
+    pool: database.pool,
     sql,
     tables: database,
     /** Another process on the same database. */
