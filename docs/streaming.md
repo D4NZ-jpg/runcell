@@ -126,6 +126,9 @@ return agent
   });
 ```
 
+`sendTools: true` alone does not send the page images. Only the
+`readPdfPages: true` entry does.
+
 Images from your own tools are always sent. To keep them off the wire, use
 `'names-only'` for that tool.
 
@@ -142,7 +145,7 @@ return agent.stream({ messages }).toUIMessageStreamResponse({
   sendTools: {
     queryBilling: false, // hidden entirely
     weather: 'names-only', // tool shown, input/output sent as null
-    // unlisted tools stream in full
+    // unlisted tools stream in full, except `readPdfPages` images
   },
   onError: error => 'Something went wrong.', // optional; masked by default
 });
@@ -151,7 +154,7 @@ return agent.stream({ messages }).toUIMessageStreamResponse({
 | Option          | Default                         | Description                                                                                           |
 | --------------- | ------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | `sendReasoning` | `true`                          | Stream reasoning deltas to the client.                                                                |
-| `sendTools`     | `true`                          | `true`, `false`, `'names-only'`, or a per-tool record of those values.                                |
+| `sendTools`     | `true`                          | `true`, `false`, `'names-only'`, or a per-tool record. `true` leaves out `readPdfPages` images.       |
 | `onError`       | masked (`"An error occurred."`) | Maps failed runs and visible tool failures to error text. Server error details never leak by default. |
 
 Failed tools emit `tool-output-error` with their call ID, so the UI can finish
