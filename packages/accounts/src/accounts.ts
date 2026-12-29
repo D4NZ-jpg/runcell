@@ -909,6 +909,35 @@ export function createAccounts<W extends string = string>(
     else await announce(row.id, announcing);
   };
 
+  /**
+   * Check the accounts of one provider, a few at once. After a `429` the rest
+   * goes one at a time: skipping them could let their logins expire.
+   */
+  const checkPool = async (
+    pool: readonly AccountRow[],
+    errors: Map<string, unknown>,
+  ): Promise<void> => {
+    const waiting = [...pool];
+    let running = 0;
+    let isRateLimited = false;
+    const work = async () => {
+      while (!isRateLimited || running === 0) {
+        const row = waiting.shift();
+        if (!row) return;
+        running += 1;
+        try {
+          if (row.loginLostAt) await announce(row.id, { withPool: false });
+          else await checkAccount(row, { withPool: false });
+        } catch (error) {
+          errors.set(row.id, error);
+          isRateLimited ||= isRateLimitError(error);
+        }
+        running -= 1;
+      }
+    };
+    await Promise.all(Array.from({ length: CHECKS_AT_ONCE }, work));
+  };
+
   const list = async (): Promise<AccountsSnapshot> => {
     const [rows, lastCheckedAt] = await Promise.all([
       db.accounts(),
@@ -949,35 +978,6 @@ export function createAccounts<W extends string = string>(
         };
       }),
     );
-  };
-
-  /**
-   * Check the accounts of one provider, a few at once. After a `429` the rest
-   * goes one at a time: skipping them could let their logins expire.
-   */
-  const checkPool = async (
-    pool: readonly AccountRow[],
-    errors: Map<string, unknown>,
-  ): Promise<void> => {
-    const waiting = [...pool];
-    let running = 0;
-    let isRateLimited = false;
-    const work = async () => {
-      while (!isRateLimited || running === 0) {
-        const row = waiting.shift();
-        if (!row) return;
-        running += 1;
-        try {
-          if (row.loginLostAt) await announce(row.id, { withPool: false });
-          else await checkAccount(row, { withPool: false });
-        } catch (error) {
-          errors.set(row.id, error);
-          isRateLimited ||= isRateLimitError(error);
-        }
-        running -= 1;
-      }
-    };
-    await Promise.all(Array.from({ length: CHECKS_AT_ONCE }, work));
   };
 
   const check = async (): Promise<CheckResult> => {
