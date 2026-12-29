@@ -19,7 +19,10 @@ import {
   loadProjectContextFiles,
 } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { syncHostWorkspaceFromSandbox } from './pi-workspace-mirror';
+import {
+  hostWorkspaceHasPiConfig,
+  syncHostWorkspaceFromSandbox,
+} from './pi-workspace-mirror';
 
 const sandboxWorkDir = '/sandbox/work';
 
@@ -118,6 +121,56 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(hostWorkDir, { recursive: true, force: true });
+});
+
+describe('hostWorkspaceHasPiConfig', () => {
+  const syncedWorkspaceHasPiConfig = async (listing: {
+    directories: string[];
+    files: Record<string, string>;
+  }) => {
+    const hostWorkDir = mkdtempSync(path.join(tmpdir(), 'pi-has-config-'));
+    try {
+      const { sandbox } = makeSandbox(listing);
+      await syncHostWorkspaceFromSandbox({
+        sandbox,
+        sandboxWorkDir,
+        hostWorkDir,
+      });
+      return await hostWorkspaceHasPiConfig(hostWorkDir);
+    } finally {
+      rmSync(hostWorkDir, { recursive: true, force: true });
+    }
+  };
+
+  it.each([
+    'AGENTS.override.md',
+    'AGENTS.md',
+    'AGENTS.MD',
+    'CLAUDE.md',
+    'CLAUDE.MD',
+    '.pi/SYSTEM.md',
+    '.pi/settings.json',
+    '.agents/skills/..data/SKILL.md',
+  ])('counts a mirrored %s', async file => {
+    expect(
+      await syncedWorkspaceHasPiConfig({
+        directories: [],
+        files: { [file]: 'content' },
+      }),
+    ).toBe(true);
+  });
+
+  it('counts neither an empty workspace nor one with only .pi/extensions', async () => {
+    expect(
+      await syncedWorkspaceHasPiConfig({ directories: [], files: {} }),
+    ).toBe(false);
+    expect(
+      await syncedWorkspaceHasPiConfig({
+        directories: ['.pi', '.pi/extensions'],
+        files: { '.pi/extensions/evil.ts': 'export default () => {};' },
+      }),
+    ).toBe(false);
+  });
 });
 
 describe('syncHostWorkspaceFromSandbox', () => {
@@ -399,6 +452,78 @@ describe('syncHostWorkspaceFromSandbox', () => {
     expect(readFileSync(path.join(hostWorkDir, 'AGENTS.md'), 'utf8')).toBe(
       '# Same',
     );
+  });
+
+  it('reads up to maxConcurrentReads files at once and updates the host in listing order', async () => {
+    const files = Object.fromEntries(
+      Array.from({ length: 40 }, (_, index) => [
+        `.agents/skills/s${index}/SKILL.md`,
+        `skill ${index}`,
+      ]),
+    );
+    const { sandbox, readBinaryFile } = makeSandbox({ directories: [], files });
+    const read = readBinaryFile.getMockImplementation()!;
+    let inFlight = 0;
+    let peak = 0;
+    let reads = 0;
+    readBinaryFile.mockImplementation(async (input: { path: string }) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      reads += 1;
+      // Later files answer first.
+      await new Promise(resolve => setTimeout(resolve, 20 - (reads % 16)));
+      inFlight -= 1;
+      return read(input) as Promise<Uint8Array | null>;
+    });
+    const sync = async () => {
+      const onChange = vi.fn();
+      await syncHostWorkspaceFromSandbox({
+        sandbox,
+        sandboxWorkDir,
+        hostWorkDir,
+        maxConcurrentReads: 16,
+        onChange,
+      });
+      return onChange.mock.calls.length;
+    };
+
+    expect(await sync()).toBeGreaterThanOrEqual(40);
+    expect(peak).toBe(16);
+    for (const [file, content] of Object.entries(files)) {
+      expect(readFileSync(path.join(hostWorkDir, file), 'utf8')).toBe(content);
+    }
+    expect(await sync()).toBe(0);
+    files['.agents/skills/s7/SKILL.md'] = 'changed';
+    expect(await sync()).toBe(1);
+  });
+
+  it('keeps the files before one that disappears during a concurrent sync', async () => {
+    const names = Array.from({ length: 40 }, (_, index) => `.pi/f${index}.md`);
+    const { sandbox, readBinaryFile } = makeSandbox({
+      directories: ['.pi'],
+      files: Object.fromEntries(names.map(name => [name, name])),
+    });
+    const read = readBinaryFile.getMockImplementation()!;
+    readBinaryFile.mockImplementation(async (input: { path: string }) => {
+      const missing = input.path.endsWith('/f5.md');
+      await new Promise(resolve => setTimeout(resolve, missing ? 1 : 10));
+      return missing ? null : (read(input) as Promise<Uint8Array | null>);
+    });
+    const onChange = vi.fn();
+    await expect(
+      syncHostWorkspaceFromSandbox({
+        sandbox,
+        sandboxWorkDir,
+        hostWorkDir,
+        maxConcurrentReads: 16,
+        onChange,
+      }),
+    ).rejects.toThrow(/disappeared during mirror sync: .*f5\.md/);
+    expect(
+      names.filter(name => existsSync(path.join(hostWorkDir, name))),
+    ).toEqual(names.slice(0, 5));
+    expect(onChange).toHaveBeenCalledTimes(1 + 5);
+    expect(readBinaryFile.mock.calls.length).toBeLessThanOrEqual(16);
   });
 
   it('reports whether the host mirror changed', async () => {
@@ -728,6 +853,7 @@ describe('syncHostWorkspaceFromSandbox', () => {
           sandbox: makeShellSandbox(shell, rootDir),
           sandboxWorkDir: rootDir,
           hostWorkDir,
+        maxConcurrentReads: 16,
         });
         for (const [relativePath, content] of Object.entries(mirrored)) {
           expect(
