@@ -102,8 +102,7 @@ the built-in virtual sandbox, on `host`, and on a `vercel` sandbox that
 [starts empty](./sandboxes.md#workspace-directory-names), in each case without a
 `sessionId`, and when it is fixed, as with a
 [caller-owned sandbox](./api.md#conversation-cache-identity). Other `vercel`
-sandboxes and `custom` ones use a new path for each run, so there the format
-changes but the history is still paid for in full on every turn.
+sandboxes and `custom` ones use a new path for each run and get the transcript.
 
 Claude still receives the transcript when:
 
@@ -125,6 +124,8 @@ Claude still receives the transcript when:
 - a message consists only of characters that Claude would not receive as text,
   such as half of a split emoji
 - the run has a `schema`
+- the sandbox gets a new directory for each run, as `custom` and other `vercel`
+  sandboxes do: the path is then part of the first user message
 - the conversation is estimated to fill more than half of the context window that
   is left after Pi's compaction reserve (16,384 tokens by default)
 

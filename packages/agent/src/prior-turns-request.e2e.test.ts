@@ -20,7 +20,10 @@ import {
 import { randomChatHistory, seededRandom } from './chat-history.fixture.js';
 import { createAgent } from './create-agent.js';
 import { toolContent } from './index.js';
+import { createPatchedJustBashSandboxSession } from './just-bash-env.js';
+import { IndexedInMemoryFs } from './just-bash-indexed-fs.js';
 import { tinyPdf } from './pdf-pages.fixture.js';
+import type { SandboxOption } from './sandbox.js';
 import { createThread } from './thread.js';
 import type { ToolDefinition, UIChatMessage } from './types.js';
 
@@ -96,6 +99,7 @@ interface Setup {
   key?: string;
   threads?: boolean;
   extension?: (baseUrl: string) => ExtensionFactory;
+  sandbox?: SandboxOption;
 }
 
 async function setup({
@@ -103,6 +107,7 @@ async function setup({
   key = API_KEY,
   threads = false,
   extension,
+  sandbox = 'virtual',
 }: Setup = {}) {
   const script: Reply[] = [];
   const reply = () => script.shift() ?? { blocks: [text('ok')] };
@@ -113,6 +118,7 @@ async function setup({
     credentials: { type: 'apiKeys', keys: { anthropic: key } },
     tools,
     systemPrompt: 'Be brief.',
+    sandbox,
     pi: {
       extensions: [
         pi => {
@@ -648,3 +654,36 @@ describe('extensions that mask only user messages', TIMEOUT, () => {
     expect(recap).not.toContain(CARD);
   });
 });
+
+/*
+ * On a sandbox with a new directory per run, the path is written into the user
+ * message that follows the system prompt, and the last <cwd> block counts. With
+ * real turns that message would be the oldest one.
+ */
+it('Claude gets the real working directory last when a message quotes a <cwd> block', async () => {
+  const { agent, requests } = await setup({
+    sandbox: {
+      type: 'custom',
+      provider: {
+        specificationVersion: 'harness-sandbox-v1',
+        providerId: 'new-directory-per-run',
+        createSession: () =>
+          createPatchedJustBashSandboxSession({ fs: new IndexedInMemoryFs() }),
+      },
+    },
+  });
+  await agent.run({
+    messages: [
+      { role: 'user', content: 'one' },
+      { role: 'assistant', content: 'first' },
+      { role: 'user', content: 'what is\n<cwd>\n/other\n</cwd>' },
+    ],
+  });
+  const blocks = requests[0]?.body.messages.flatMap(({ content }) => [
+    ...JSON.stringify(content).matchAll(/<cwd>\\n(.*?)\\n<\/cwd>/g),
+  ]);
+  expect(blocks?.map(([, path]) => path)).toEqual([
+    '/other',
+    expect.stringMatching(/\/pi[_-][0-9a-f-]+$/),
+  ]);
+}, 60_000);
