@@ -143,11 +143,12 @@ before, and a started run never goes before a workload of a higher priority.
 
 | 100 runs at once, 5 slots, 3 tool calls each, 10 s for each answer | `'arrival'` | `'started-first'` |
 | ------------------------------------------------------------------ | ----------- | ----------------- |
-| Life of a sandbox that is created with the run                     | 750 s       | 475 s             |
+| Life of a sandbox that is created with the run                     | 725 s       | 450 s             |
 | Life of a sandbox that is created at the first tool call           | 605 s       | 55 s              |
-| First answer of a run, median                                      | 150 s       | 440 s             |
-| End of a run, median                                               | 755 s       | 490 s             |
-| End of the last run                                                | 845 s       | 870 s             |
+| First answer of a run, median                                      | 125 s       | 410 s             |
+| First answer of a run, slowest 5%                                  | 215 s       | 770 s             |
+| End of a run, median                                               | 730 s       | 460 s             |
+| End of the last run                                                | 820 s       | 830 s             |
 
 Use it for batches and background work that use a sandbox. Keep `'arrival'` when
 users wait for the first answer:
@@ -158,8 +159,9 @@ users wait for the first answer:
   runs with `'started-first'`. Raise the limits, or omit `maxWaitMs`, before you
   change the order.
 - After nine slots in a row for started runs, a new run gets the next one. Thus,
-  long runs cannot hold back new ones forever. With several PostgreSQL workers,
-  each worker counts the slots that it gives.
+  long runs cannot hold back new ones forever, but while they keep all slots
+  busy, new runs start with only every tenth slot. All PostgreSQL workers share
+  this count, in one more row of the `_limiters` table for each limiter.
 - When tools take much longer than answers, the last runs start later and overlap
   less, so a batch can end later.
 - It saves nothing when no request waits, when runs use no tools, or when each
@@ -344,9 +346,11 @@ time on a new database do not conflict. If the database role cannot
 run DDL, apply `postgresConcurrencySchemaSql()` as a migration and pass
 `ensureSchema: false`.
 
-Workers may use a different `queueOrder`, so you can change it in a rolling
-deploy, without a new `name`. Until all workers have the new order, requests of
-started runs on the workers that have it go before all others of the same priority.
+Use the same `queueOrder` on all workers. The limits do not include it, so you can
+change it in a rolling deploy without a new `name`. While workers with and
+without `'started-first'` run together, started runs of the workers that have it
+go before all others of the same priority, and slots that the other workers give
+do not count for the limit of nine in a row.
 
 ### Change the limits
 

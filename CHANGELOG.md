@@ -4,18 +4,6 @@ All notable changes to `runcell` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
-
-### Added
-
-- `queueOrder: 'started-first'` on concurrency limiters gives free slots to runs
-  that have started before it starts new ones. When the queue is long, sandboxes
-  no longer wait through it between tool calls. New runs wait longer for their
-  first answer and can reach `maxWaitMs`, so the default stays `'arrival'`. See "Order of the queue" in the
-  concurrency docs. `limits` of `@runcell/accounts` takes the option too.
-- Requests to a custom limiter have `rootRunStarted`, and the conformance suite
-  can check the order of the queue. Existing limiters work without a change.
-
 ## 1.19.1 - 2026-12-30
 
 ### Fixed
