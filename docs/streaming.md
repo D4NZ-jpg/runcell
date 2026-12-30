@@ -97,12 +97,13 @@ the prompt, for the model that the session has then, also after a
 [credential fallback](./credentials.md#fallback-chain).
 
 The provider can reuse the history only if everything before it stays the same,
-including the workspace path in the system prompt. Today, only the built-in
-virtual sandbox keeps that path across runs, and only without a `sessionId`.
-Host, Vercel, and custom sandboxes use a new path for each session, so there the
-format changes but the history is still paid for in full on every turn, unless
-the path is fixed, as with a
-[caller-owned sandbox](./api.md#conversation-cache-identity).
+including the workspace path in the system prompt. The path stays the same on
+the built-in virtual sandbox, on `host`, and on a `vercel` sandbox that
+[starts empty](./sandboxes.md#workspace-directory-names), in each case without a
+`sessionId`, and when it is fixed, as with a
+[caller-owned sandbox](./api.md#conversation-cache-identity). Other `vercel`
+sandboxes and `custom` ones use a new path for each run, so there the format
+changes but the history is still paid for in full on every turn.
 
 Claude still receives the transcript when:
 
