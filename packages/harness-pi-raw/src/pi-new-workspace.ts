@@ -15,8 +15,9 @@ export interface PiNewWorkspace {
   /** The Pi journal of a resumed session. */
   readonly journal?: Uint8Array;
   /**
-   * Called before a builtin tool does anything. Resolves when the sandbox can
-   * serve it, and rejects when `abortSignal` aborts first.
+   * Called before a builtin tool does anything; the first call may start the
+   * sandbox. Resolves when the sandbox can serve the tool, and rejects when
+   * `abortSignal` aborts first.
    */
   readonly waitForSandbox: (
     toolCallId: string,

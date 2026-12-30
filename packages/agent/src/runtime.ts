@@ -830,6 +830,7 @@ async function runAttemptInWorkDir({
     fileCallLimits,
     stopGrepEarly,
     workingDirectoryKey: directoryKey,
+    eagerStart = false,
   } = resolveRunSandbox({ config, runOptions, workDirName });
   const expectedDirectory =
     directoryKey === undefined
@@ -919,7 +920,7 @@ async function runAttemptInWorkDir({
     harness: {
       ...pi,
       doStart: options => {
-        startingSandbox?.prepare(options.sandboxSession);
+        startingSandbox?.attach(options.sandboxSession);
         return pi.doStart(options);
       },
     },
@@ -985,6 +986,7 @@ async function runAttemptInWorkDir({
       provider: sandboxProvider,
       sessionId,
       workingDirectory: expectedDirectory,
+      eager: eagerStart,
       abortSignal: runOptions.signal,
       onWorkingDirectory: directory => {
         rememberWorkingDirectory(directoryKey, directory);
@@ -2008,6 +2010,8 @@ export function resolveRunSandbox({
    * this run, so that its workspace starts empty even with a snapshot.
    */
   workingDirectoryKey?: string | undefined;
+  /** Whether such a sandbox is created before anything needs it. */
+  eagerStart?: boolean;
 } {
   const reused = getSandboxInternals(runOptions.sandbox);
   if (reused) {
@@ -2031,7 +2035,10 @@ export function resolveRunSandbox({
     fileCallLimits: fileCallLimitsFor(sandboxConfig),
     stopGrepEarly: sandboxConfig.type === 'virtual',
     ...(sandboxConfig.type === 'vercel' && runOptions.sessionId === undefined
-      ? { workingDirectoryKey: workingDirectoryKey(sandboxConfig) }
+      ? {
+          workingDirectoryKey: workingDirectoryKey(sandboxConfig),
+          eagerStart: sandboxConfig.eagerStart === true,
+        }
       : {}),
   };
 }

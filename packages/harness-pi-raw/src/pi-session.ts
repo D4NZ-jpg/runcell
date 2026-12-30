@@ -987,6 +987,12 @@ export async function createPiSession(
    */
   let mirrorFresh = true;
   /*
+   * Whether anything can have changed the workspace in the sandbox. Until a
+   * builtin tool runs, a new one holds what the mirror got from the host, and a
+   * sync would only make the sandbox start for nothing.
+   */
+  let sandboxUsed = newWorkspace === undefined;
+  /*
    * Set by `doSuspendTurn` before it aborts the in-flight host turn at a slice
    * boundary. The turn's catch settles silently when this is set, so the stream
    * closes cleanly (no spurious `error` chunk) — the next slice rerun-continues
@@ -1195,6 +1201,9 @@ export async function createPiSession(
             pi,
           }),
           newWorkspace,
+          () => {
+            sandboxUsed = true;
+          },
         ),
       ),
       ...userTools.map(spec =>
@@ -1430,7 +1439,7 @@ export async function createPiSession(
 
     if (mirrorFresh) {
       mirrorFresh = false;
-    } else {
+    } else if (sandboxUsed) {
       await syncHostWorkspace();
     }
     const { mirrorVersion } = hostRootState;
@@ -2146,11 +2155,13 @@ function readImageToolResult(
 function waitForSandboxFirst(
   definition: ToolDefinition,
   newWorkspace: PiNewWorkspace | undefined,
+  onUse: () => void,
 ): ToolDefinition {
   if (!newWorkspace) return definition;
   return {
     ...definition,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
+      onUse();
       await newWorkspace.waitForSandbox(toolCallId, signal);
       return definition.execute(toolCallId, params, signal, onUpdate, ctx);
     },

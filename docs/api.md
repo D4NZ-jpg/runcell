@@ -310,6 +310,7 @@ type SandboxOption =
       runtime?: string;
       ports?: readonly number[];
       timeout?: number;
+      eagerStart?: boolean;
       [key: string]: unknown;
     }
   | {

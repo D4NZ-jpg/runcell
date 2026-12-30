@@ -258,6 +258,12 @@ export interface VercelSandboxOption {
   timeout?: number;
   networkPolicy?: unknown;
   name?: string;
+  /**
+   * Create the sandbox when the run starts, not when a tool first needs it.
+   * Then a run whose first answer calls such a tool ends sooner, but every run
+   * pays for a sandbox. Default: `false`.
+   */
+  eagerStart?: boolean;
   [key: string]: unknown;
 }
 
@@ -466,6 +472,12 @@ function normalizeVercelSandboxConfig(
   // Spread, not keyed assignment: a `__proto__` key from JSON must stay an
   // own property instead of becoming the prototype.
   const { type: _type, ...settings } = input;
+  const { eagerStart } = settings;
+  if (eagerStart !== undefined && typeof eagerStart !== 'boolean') {
+    throw new InvalidOptionError(
+      'Vercel sandbox "eagerStart" must be a boolean.',
+    );
+  }
   return { ...settings, type: 'vercel' };
 }
 
@@ -533,8 +545,14 @@ class LazyVercelSandboxProvider implements SandboxProvider {
   }): Promise<HarnessV1NetworkSandboxSession> => {
     const vercel = await this.module();
     // `name` only named the bootstrap template in the legacy provider; runcell
-    // has no bootstrap, so it never reaches the live sandbox.
-    const { type: _type, name: _name, ...createSettings } = this.settings;
+    // has no bootstrap, so it never reaches the live sandbox. `eagerStart` is
+    // a setting of runcell.
+    const {
+      type: _type,
+      name: _name,
+      eagerStart: _eagerStart,
+      ...createSettings
+    } = this.settings;
     return vercel.createVercelNetworkSandboxSession({
       ...createSettings,
       ...(options?.sessionId
