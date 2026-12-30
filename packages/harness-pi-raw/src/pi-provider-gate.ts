@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { FifoQueue } from './fifo-queue';
 import { emitObservation } from './pi-telemetry';
 import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
 
@@ -209,6 +210,34 @@ function withSharedDefaults<
       return options?.onResponse?.(response, model);
     },
   } as Options;
+}
+
+/**
+ * Call `check` before every `streamSimple` and `stream` request of the
+ * session's runtime, including compaction. An error from it fails the request
+ * before anything is sent. It runs twice: at the start, because an extension's
+ * own `streamSimple` may never call `onPayload`, and right before Pi's
+ * `before_provider_request` handlers, because authentication in between takes
+ * time.
+ */
+export function installProviderRequestCheck(
+  runtime: ModelRuntime,
+  check: (model: PiModel) => void,
+): void {
+  for (const method of ['streamSimple', 'stream'] as const) {
+    const inner = boundMethod<PiStreamSimple>(runtime, method);
+    const withCheck: PiStreamSimple = (model, context, options) => {
+      check(model);
+      return inner(model, context, {
+        ...options,
+        onPayload: (payload, requestModel) => {
+          check(model);
+          return options?.onPayload?.(payload, requestModel);
+        },
+      });
+    };
+    installMethod(runtime, method, withCheck);
+  }
 }
 
 /**
@@ -497,7 +526,7 @@ function failureMessage(
  * `result()` (compaction).
  */
 class ForwardingStream<E, R> implements AsyncIterable<E> {
-  private readonly queue: E[] = [];
+  private readonly queue = new FifoQueue<E>();
   private readonly waiters: ((result: IteratorResult<E>) => void)[] = [];
   private done = false;
   private resolveResult!: (result: R) => void;
@@ -511,7 +540,7 @@ class ForwardingStream<E, R> implements AsyncIterable<E> {
     if (waiter) {
       waiter({ value: event, done: false });
     } else {
-      this.queue.push(event);
+      this.queue.enqueue(event);
     }
   }
 
@@ -533,7 +562,7 @@ class ForwardingStream<E, R> implements AsyncIterable<E> {
 
   async *[Symbol.asyncIterator](): AsyncIterator<E> {
     while (true) {
-      const next = this.queue.shift();
+      const next = this.queue.dequeue();
       if (next !== undefined) {
         yield next;
       } else if (this.done) {

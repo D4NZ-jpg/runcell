@@ -781,8 +781,7 @@ describe('thread working directory', { timeout: 60_000 }, () => {
     await agent.run({ prompt: 'one', thread, sandbox });
     await agent.run({ prompt: 'two', thread });
 
-    expect(resumed).toHaveLength(1);
-    expect(resumed).not.toContain(ownedId);
+    expect(resumed).toEqual([]);
     expect(destroyed).not.toContain(ownedId);
     expect((await sandbox.exec('echo alive')).stdout).toContain('alive');
     // The second run's directory is new, so its messages state the directory.

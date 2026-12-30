@@ -1493,17 +1493,24 @@ describe('credentials', () => {
     await expect(statuses()).resolves.toEqual({ a: 'ready' });
   });
 
-  it('marks a refused login as lost', async () => {
-    const { accounts, add, fake, statuses } = setup();
-    await add('a');
-    fake.revoke('a');
-    const lease = await poolOf(accounts).acquire(request());
-    await lease.store.withLock(lease.key, () =>
-      Promise.resolve({ result: undefined }),
-    );
-    await lease.release({ error: new Error('refused') });
-    await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
-  });
+  it.each(['withLock', 'readShared'] as const)(
+    'marks a refused login that the run got from %s as lost',
+    async method => {
+      const { accounts, add, fake, statuses } = setup();
+      await add('a');
+      fake.revoke('a');
+      const lease = await poolOf(accounts).acquire(request());
+      if (method === 'readShared') {
+        await lease.store.readShared?.(lease.key);
+      } else {
+        await lease.store.withLock(lease.key, () =>
+          Promise.resolve({ result: undefined }),
+        );
+      }
+      await lease.release({ error: new Error('refused') });
+      await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
+    },
+  );
 
   it('keeps an account that was reconnected during the run', async () => {
     const { accounts, actor, add, fake, statuses } = setup();
@@ -1843,6 +1850,7 @@ describe('admin', () => {
     ]);
 
     // The run can neither read the login nor write it back.
+    await expect(lease.store.readShared?.(lease.key)).resolves.toBeUndefined();
     await expect(
       lease.store.withLock(lease.key, () =>
         Promise.resolve({
@@ -2243,6 +2251,54 @@ describe('quota windows', () => {
     const { id } = await add('b');
     const lease = await poolOf(accounts).acquire(request());
     expect(lease.key).toBe(`account:${id}`);
+  });
+});
+
+describe('database client', () => {
+  it('goes back to the pool with the error that broke it, and only then', async () => {
+    const lost = new Error('Connection terminated unexpectedly');
+    const released: unknown[] = [];
+    const listeners = new Set<(error: Error) => void>();
+    let answer = () => Promise.resolve({ rows: [] });
+    let rollback = answer;
+    const accounts = createAccounts({
+      pool: {
+        connect: () =>
+          Promise.resolve({
+            query: (sql: string) =>
+              sql === 'ROLLBACK' ? rollback() : answer(),
+            release: (error?: Error | boolean) => released.push(error),
+            on: (_event: 'error', listener: (error: Error) => void) =>
+              listeners.add(listener),
+            removeListener: (
+              _event: 'error',
+              listener: (error: Error) => void,
+            ) => listeners.delete(listener),
+          }),
+      },
+      encryptionKey: 'secret',
+      ensureSchema: false,
+    });
+
+    answer = () => Promise.reject(new Error('bad query'));
+    await expect(accounts.stats()).rejects.toThrow('bad query');
+    expect(new Set(released)).toEqual(new Set([undefined]));
+
+    rollback = () => Promise.reject(lost);
+    released.length = 0;
+    await expect(accounts.stats()).rejects.toThrow('bad query');
+    expect(new Set(released)).toEqual(new Set([lost]));
+
+    // The client reports the lost connection after the answer.
+    released.length = 0;
+    rollback = () => Promise.resolve({ rows: [] });
+    answer = () => {
+      for (const listener of listeners) listener(lost);
+      return Promise.resolve({ rows: [] });
+    };
+    await accounts.stats();
+    expect(new Set(released)).toEqual(new Set([lost]));
+    expect(listeners.size).toBe(0);
   });
 });
 

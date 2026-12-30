@@ -1,6 +1,7 @@
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
+import { forEachConcurrent } from './concurrent-calls';
 import { shellQuote } from './pi-utils';
 
 /*
@@ -46,6 +47,18 @@ const PI_CONTEXT_FILENAMES = [
 function isWorkspaceExtensionPath(relativePath: string): boolean {
   const [configDir, child] = relativePath.split(path.sep);
   return configDir === '.pi' && child?.toLowerCase() === 'extensions';
+}
+
+/**
+ * Whether the mirror copies a regular workspace file, by the same rules as the
+ * listing below. `relativePath` is a normalized path with `/` separators.
+ */
+export function isMirroredWorkspaceFile(relativePath: string): boolean {
+  const [first = '', ...rest] = relativePath.split('/');
+  return rest.length === 0
+    ? (PI_CONTEXT_FILENAMES as readonly string[]).includes(first)
+    : (PI_CONFIG_DIRS as readonly string[]).includes(first) &&
+        !isWorkspaceExtensionPath(relativePath.split('/').join(path.sep));
 }
 
 function normalizeRelativePath(inputPath: string): string {
@@ -206,14 +219,24 @@ export async function hostWorkspaceHasPiConfig(
  * `onChange` after each host file or directory it creates, rewrites, or
  * removes, so callers can skip re-reading Pi's resources when nothing changed.
  * Reported per change so that a sync that fails halfway is not missed.
+ *
+ * Reads at most `maxConcurrentReads` files at once, but updates the host in
+ * listing order: on a case-insensitive host, two names can be one file.
  */
 export async function syncHostWorkspaceFromSandbox(args: {
   sandbox: Experimental_SandboxSession;
   sandboxWorkDir: string;
   hostWorkDir: string;
+  maxConcurrentReads?: number;
   onChange?: () => void;
 }): Promise<void> {
-  const { sandbox, sandboxWorkDir, hostWorkDir, onChange } = args;
+  const {
+    sandbox,
+    sandboxWorkDir,
+    hostWorkDir,
+    maxConcurrentReads = 1,
+    onChange,
+  } = args;
   const remoteEntries = await listRemoteWorkspaceEntries(
     sandbox,
     sandboxWorkDir,
@@ -260,7 +283,7 @@ export async function syncHostWorkspaceFromSandbox(args: {
     }
   }
 
-  for (const relativePath of remoteEntries.files) {
+  const readRemoteFile = async (relativePath: string): Promise<Buffer> => {
     const remotePath = path.posix.join(
       sandboxWorkDir,
       relativePath.split(path.sep).join('/'),
@@ -271,8 +294,13 @@ export async function syncHostWorkspaceFromSandbox(args: {
         `Sandbox workspace file disappeared during mirror sync: ${remotePath}`,
       );
     }
-    const content = Buffer.from(bytes);
+    return Buffer.from(bytes);
+  };
 
+  const updateHostFile = async (
+    content: Buffer,
+    relativePath: string,
+  ): Promise<void> => {
     const hostPath = path.join(hostWorkDir, relativePath);
     let shouldWrite = true;
     try {
@@ -285,5 +313,12 @@ export async function syncHostWorkspaceFromSandbox(args: {
       await writeFile(hostPath, content);
       onChange?.();
     }
-  }
+  };
+
+  await forEachConcurrent(
+    remoteEntries.files,
+    maxConcurrentReads,
+    readRemoteFile,
+    updateHostFile,
+  );
 }

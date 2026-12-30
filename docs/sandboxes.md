@@ -105,8 +105,42 @@ await Promise.all([
 
 runcell keeps its bookkeeping consistent under concurrent use, but does not
 coordinate application-level access. Two agents may write the same file, just
-as two processes may on a real machine. If you want mutual
-exclusion, one opt-in primitive is provided:
+as two processes may on a real machine.
+
+Conversations stay separate in a shared sandbox: a run never continues with the
+turns of another thread or of another copy of its thread. Everything else in the
+sandbox is shared. An agent can read and change every file, process and
+environment variable there, including what a run for another user left behind.
+This includes thread histories:
+
+- runcell writes a thread's history to a file in `.pi-sessions` in the workspace
+  while a run starts, which includes the upload of its `files`, and again while
+  it ends. The file stays longer when the sandbox is slow to delete it.
+- In `host` mode, commands run on the machine that runs runcell. The history of
+  every live run is in a file under `ai-sdk-harness/pi` in that machine's
+  temporary directory for the whole run, and a command of another run can read
+  it unless your isolation prevents that.
+
+Use one sandbox per user or tenant when they must not see each other's data, and
+in `host` mode also one container or VM.
+
+### Old history files in `.pi-sessions`
+
+runcell 1.18.0 and earlier left one history file per thread in the `.pi-sessions`
+directory of a sandbox handle, a `host` `rootDir` or a `custom` sandbox. Newer
+versions remove the files they write, but not the old ones. When every process
+that uses a workspace is upgraded and no run is active in it, delete that
+directory once, for example with `await sandbox.remove('.pi-sessions')`. Stored
+threads keep working: they carry their own history. Runs in a `custom` sandbox
+without a handle each used their own `pi-<session id>` directory, so delete
+`.pi-sessions` in every one of them.
+
+A process that is killed during a run, a sandbox that stops answering, or a
+failed write of the history can also leave a file there. On any sandbox type, a killed process also leaves its
+directory under `ai-sdk-harness/pi` in the temporary directory of its machine.
+Delete them when no run is active.
+
+If you want mutual exclusion, one opt-in primitive is provided:
 
 ```ts
 await sandbox.lock('package.json', async () => {
@@ -260,6 +294,40 @@ With Vercel Sandbox 3, `image` selects an Ubuntu-based Managed Image. Legacy
 When neither is set, the current AI SDK adapter supplies `runtime: 'node24'`,
 which preserves the previous environment.
 
+A run does not wait for its Vercel sandbox to start. runcell sends the first
+model request while the sandbox is created and your `files` are written, and the
+first tool that uses the sandbox waits for both. The `timeout` of a `bash` call
+starts after that wait; `timeoutMs` of the run includes it. This needs the
+default working directory of the sandbox, which only Vercel knows. The first run
+with new sandbox settings in a process therefore still waits, and so does every
+run with a `sessionId`. It has these effects:
+
+- If the sandbox does not start, runcell stops the turn and the run rejects with
+  a `TurnError` whose `cause` is the sandbox error. By then the first model
+  request may have been sent, and tools that do not use the sandbox may have
+  run. Tools that are still running get an aborted `abortSignal`, and agents
+  that they started are cancelled. A `thread` keeps the prompt and the tool
+  calls with their results, so a retry on it knows what has run. Without any
+  tool call it stays as it was. A run that waited rejects with the sandbox error
+  itself, before any request.
+- An answer that finished before the sandbox failed is still returned, and a
+  `thread` keeps the whole turn.
+- A run that ends before any tool needed the sandbox does not finish writing its
+  `files`. Nothing could read them any more.
+- After an abort or `timeoutMs`, the run does not wait for a sandbox that is
+  still being created or set up. runcell destroys it once it exists and its work
+  directory is made, or at most 5 seconds after it exists. Keep the process
+  alive until then. A `thread` keeps the same as after an abort in a
+  running sandbox: the prompt and the tool calls with their results. A call that
+  still waited for the sandbox is kept as failed. The unfinished text of the
+  answer is not sent to the model again.
+- If a sandbox reports another working directory than the one before it, runcell
+  starts the run again in a new sandbox. Tool calls that waited for the first
+  sandbox did not run, but `onToolCall` has reported them and `tool_call` hooks
+  of Pi extensions have seen them. Both can happen again after the restart, so a
+  hook with side effects must expect two calls. If the run already
+  produced text or ran another tool, it rejects with a `TurnError` instead.
+
 ### Custom
 
 Bring your own provider (Docker, E2B, Modal, a pre-created cloud sandbox, …):
@@ -270,6 +338,30 @@ await agent.run({ prompt, sandbox: { type: 'custom', provider } });
 
 `provider` implements the sandbox provider interface; see
 [API reference](./api.md#sandboxprovider).
+
+By default runcell does its own file work on a custom sandbox one call at a
+time: it seeds `files`, syncs skills, reads changed files back, and takes
+snapshots. If every call is a network round trip, raise the limit:
+
+```ts
+await agent.run({
+  prompt,
+  sandbox: { type: 'custom', provider, maxConcurrentFileCalls: 16 },
+});
+```
+
+Raise it only if one session of your provider accepts that many file calls at
+once, and your backend allows that many requests. A call that the backend
+rejects, for example with status 429, fails the run or the snapshot. With 1000
+files and a simulated 50 ms per call, a limit of 16 cut a snapshot from about 51
+to 3.3 seconds. A provider without round trips gains nothing.
+
+With a limit above 1, `onToolResult` can arrive later than the text that follows
+it; see [Events](./files-tools-events.md#events).
+
+`maxConcurrentFileCalls` does not limit the tool calls of the model or the
+number of runs on a handle. Both can call one session several times at once, also
+with a limit of 1.
 
 ### Workspace directory names
 

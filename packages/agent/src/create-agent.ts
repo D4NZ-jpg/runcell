@@ -1,14 +1,19 @@
-import type {
-  ExtensionFactory,
-  PiThinkingLevel,
-  PiTransport,
+import {
+  FifoQueue,
+  type ExtensionFactory,
+  type PiThinkingLevel,
+  type PiTransport,
 } from '@local/harness-pi-raw';
 import { normalizeCredentials, type CredentialPlan } from './credentials.js';
 import type { ConcurrencyOptions } from './concurrency.js';
 import { isRecord } from './concurrency-policy.js';
 import { InvalidOptionError } from './errors.js';
 import { normalizeFiles } from './files.js';
-import { defaultRuntime, type RuncellRuntime } from './runtime.js';
+import {
+  defaultRuntime,
+  type RuncellRuntime,
+  type MessagesRunOptions,
+} from './runtime.js';
 import { resolveSandboxConfig, type SandboxConfig } from './sandbox.js';
 import { getSandboxInternals } from './sandbox-handle.js';
 import { getThreadInternals } from './thread.js';
@@ -60,6 +65,8 @@ export interface ResolvedAgentConfig {
   thinkingLevel: PiThinkingLevel | undefined;
   transport: PiTransport | undefined;
   httpIdleTimeoutMs: number | undefined;
+  /** Only `false` removes old tool results. */
+  keepCompactedToolResults: boolean | undefined;
 }
 
 const THINKING_LEVELS: readonly PiThinkingLevel[] = [
@@ -162,6 +169,18 @@ export function resolveAgentConfig(
     );
   }
 
+  const keepCompactedToolResults = options.pi?.keepCompactedToolResults;
+  if (
+    keepCompactedToolResults !== undefined &&
+    typeof keepCompactedToolResults !== 'boolean'
+  ) {
+    throw new InvalidOptionError(
+      `"pi.keepCompactedToolResults" must be a boolean, received: ${describeReceived(
+        keepCompactedToolResults,
+      )}`,
+    );
+  }
+
   validateConcurrencyOptions(options.concurrency);
 
   return {
@@ -175,6 +194,8 @@ export function resolveAgentConfig(
     thinkingLevel,
     transport,
     httpIdleTimeoutMs,
+    // Removing old tool results is permanent, so it has to be asked for.
+    keepCompactedToolResults: keepCompactedToolResults ?? true,
   };
 }
 
@@ -399,7 +420,7 @@ export function createAgent<W extends string = never>(
 
   // Fold a validated `messages` history into the concrete prompt the runtime
   // expects; `prompt`-shaped options pass through unchanged.
-  const normalizeRunInput = (opts: RunInput): RunInput & { prompt: string } => {
+  const normalizeRunInput = (opts: RunInput): MessagesRunOptions => {
     if (opts.messages === undefined) {
       return opts as RunInput & { prompt: string };
     }
@@ -417,6 +438,11 @@ export function createAgent<W extends string = never>(
     return {
       ...opts,
       prompt: derived.prompt,
+      // A schema wraps the newest message in instructions that history does not
+      // repeat, so real turns would not be reusable from a prompt cache.
+      ...(derived.priorTurns && opts.schema === undefined
+        ? { priorTurns: derived.priorTurns }
+        : {}),
       ...(derived.files.length > 0
         ? { files: [...(opts.files ?? []), ...derived.files] }
         : {}),
@@ -485,7 +511,7 @@ function createAsyncQueue<T>(): {
   close: () => void;
   iterable: AsyncIterable<T>;
 } {
-  const buffer: T[] = [];
+  const buffer = new FifoQueue<T>();
   const pending: ((result: IteratorResult<T>) => void)[] = [];
   let done = false;
 
@@ -497,7 +523,7 @@ function createAsyncQueue<T>(): {
     if (resolve) {
       resolve({ value, done: false });
     } else {
-      buffer.push(value);
+      buffer.enqueue(value);
     }
   };
 
@@ -514,7 +540,7 @@ function createAsyncQueue<T>(): {
   const iterable: AsyncIterable<T> = {
     [Symbol.asyncIterator]: () => ({
       next: (): Promise<IteratorResult<T>> => {
-        const next = buffer.shift();
+        const next = buffer.dequeue();
         if (next !== undefined) {
           return Promise.resolve({ value: next, done: false });
         }

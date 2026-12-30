@@ -1,5 +1,7 @@
 import path from 'node:path';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
+import { runFileMutation, type PiFileMutations } from './pi-file-mutations';
+import { grepFirstFiles } from './pi-grep-early-stop';
 import type { PiPathMapper } from './pi-paths';
 import { shellQuote } from './pi-utils';
 
@@ -11,6 +13,15 @@ export type PiRemoteFileChangeKind = 'create' | 'modify';
 export interface PiRemoteOpsOptions {
   readonly sandbox: Experimental_SandboxSession;
   readonly paths: PiPathMapper;
+  readonly fileMutations: PiFileMutations;
+  /** Tells the files of this sandbox apart from others in `fileMutations`. */
+  readonly sandboxId: string;
+  /** Whether an abort cancels an edit or write that waits for its turn. */
+  readonly settleOnAbort: () => boolean;
+  /** Whether the session has ended, so no edit or write may start. */
+  readonly isStopped: () => boolean;
+  /** See `PiSessionSettings.stopGrepEarly`. */
+  readonly stopGrepEarly?: boolean;
   readonly onFileChange?: (
     event: PiRemoteFileChangeKind,
     relativePath: string,
@@ -19,8 +30,17 @@ export interface PiRemoteOpsOptions {
 
 export interface PiRemoteOps {
   readBuffer(inputPath: string): Promise<Buffer>;
-  writeFile(inputPath: string, content: string): Promise<void>;
-  editFile(inputPath: string, oldText: string, newText: string): Promise<void>;
+  writeFile(
+    inputPath: string,
+    content: string,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  editFile(
+    inputPath: string,
+    oldText: string,
+    newText: string,
+    signal?: AbortSignal,
+  ): Promise<void>;
   listDirectory(inputPath?: string, limit?: number): Promise<string[]>;
   findFiles(
     pattern: string,
@@ -129,11 +149,14 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     return Buffer.from(bytes);
   };
 
-  const writeFile = async (
-    inputPath: string,
+  // An absolute input path keeps its trailing slash, but names the same file.
+  const mutationKey = (remotePath: string) =>
+    `${options.sandboxId}\0${remotePath.replace(/\/$/, '')}`;
+
+  const replaceFile = async (
+    remotePath: string,
     content: string,
   ): Promise<void> => {
-    const remotePath = options.paths.toSandboxPath(inputPath);
     const existed = await fileExists(options.sandbox, remotePath);
     await runShell(`mkdir -p ${shellQuote(path.posix.dirname(remotePath))}`);
     await options.sandbox.writeTextFile({ path: remotePath, content });
@@ -143,20 +166,47 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
     );
   };
 
+  const writeFile = async (
+    inputPath: string,
+    content: string,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const remotePath = options.paths.toSandboxPath(inputPath);
+    await runFileMutation({
+      mutations: options.fileMutations,
+      file: mutationKey(remotePath),
+      signal,
+      settleOnAbort: options.settleOnAbort,
+      isStopped: options.isStopped,
+      mutate: () => replaceFile(remotePath, content),
+    });
+  };
+
   const editFile = async (
     inputPath: string,
     oldText: string,
     newText: string,
+    signal?: AbortSignal,
   ): Promise<void> => {
-    const current = (await readBuffer(inputPath)).toString('utf8');
-    const index = current.indexOf(oldText);
-    if (index === -1) {
-      throw new Error(`Text to replace was not found in ${inputPath}`);
-    }
-    const updated = `${current.slice(0, index)}${newText}${current.slice(
-      index + oldText.length,
-    )}`;
-    await writeFile(inputPath, updated);
+    const remotePath = options.paths.toSandboxPath(inputPath);
+    await runFileMutation({
+      mutations: options.fileMutations,
+      file: mutationKey(remotePath),
+      signal,
+      settleOnAbort: options.settleOnAbort,
+      isStopped: options.isStopped,
+      mutate: async () => {
+        const current = (await readBuffer(inputPath)).toString('utf8');
+        const index = current.indexOf(oldText);
+        if (index === -1) {
+          throw new Error(`Text to replace was not found in ${inputPath}`);
+        }
+        const updated = `${current.slice(0, index)}${newText}${current.slice(
+          index + oldText.length,
+        )}`;
+        await replaceFile(remotePath, updated);
+      },
+    });
   };
 
   const listDirectory = async (
@@ -261,15 +311,40 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
         ? ['-C', String(input.context)]
         : []),
     ];
+    const grepCommand = `grep ${flags.map(shellQuote).join(' ')} -e ${shellQuote(pattern)}`;
+    const firstLines = options.stopGrepEarly
+      ? await grepFirstFiles({
+          sandbox: options.sandbox,
+          searchRoot: remotePath,
+          targetPath,
+          pattern,
+          literal: input.literal === true,
+          ignoreCase: input.ignoreCase === true,
+          glob: input.glob,
+          limit,
+          search: async operands => {
+            // No /dev/null here: just-bash keeps what is written to it, and its
+            // grep prints file names for `-r` even with a single file.
+            const { stdout } = await runShell(
+              `${grepCommand} ${operands.map(shellQuote).join(' ')} | head -n ${limit}`,
+              { cwd: options.paths.sandboxWorkDir },
+            );
+            return stdout;
+          },
+        })
+      : undefined;
     // GNU grep omits the name of a single file; a second operand restores it.
     // The virtual sandbox's grep has no -H.
-    const result = await runShell(
-      [
-        `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_GREP_NOT_FOUND__"; exit 2; fi`,
-        `cd ${shellQuote(options.paths.sandboxWorkDir)}`,
-        `{ grep ${flags.map(shellQuote).join(' ')} -e ${shellQuote(pattern)} ${shellQuote(targetPath)} /dev/null; grep_status=$?; printf '\\n__PI_GREP_EXIT__%s\\n' "$grep_status" >&2; } | head -n ${limit}`,
-      ].join('; '),
-    );
+    const result =
+      firstLines !== undefined
+        ? { exitCode: 0, stdout: firstLines, stderr: '' }
+        : await runShell(
+            [
+              `if [ ! -e ${shellQuote(remotePath)} ]; then echo "__PI_GREP_NOT_FOUND__"; exit 2; fi`,
+              `cd ${shellQuote(options.paths.sandboxWorkDir)}`,
+              `{ ${grepCommand} ${shellQuote(targetPath)} /dev/null; grep_status=$?; printf '\\n__PI_GREP_EXIT__%s\\n' "$grep_status" >&2; } | head -n ${limit}`,
+            ].join('; '),
+          );
 
     if (result.exitCode === 2 && result.stdout === '__PI_GREP_NOT_FOUND__\n') {
       throw new Error(`Path not found: ${input.path ?? '.'}`);

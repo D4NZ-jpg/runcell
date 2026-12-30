@@ -195,6 +195,20 @@ export function accountsSql(options: TableOptions = {}): string {
     .join('\n');
 }
 
+/** Requests of one workload that hold a slot, or that wait for one. */
+export interface SlotCount {
+  workload: string;
+  isGranted: boolean;
+  n: number;
+}
+
+/** An entry that counts. Same predicate as the limiter's `stats()`. */
+const LIVE_ENTRY_SQL = `(
+  (state = 'granted' AND lease_expires_at > now()) OR
+  (state = 'waiting' AND heartbeat_expires_at > now()
+    AND (wait_deadline IS NULL OR wait_deadline > now()))
+)`;
+
 export function openDatabase({
   pool,
   ensureSchema,
@@ -227,9 +241,8 @@ export function openDatabase({
   const oneAtATime = async <T>(
     name: string,
     body: (client: PostgresClient) => Promise<T>,
-  ): Promise<T> => {
-    const client = await pool.connect();
-    try {
+  ): Promise<T> =>
+    withClient(pool, async client => {
       await client.query('BEGIN');
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
         `runcell-accounts-${name}:${table}`,
@@ -237,13 +250,7 @@ export function openDatabase({
       const result = await body(client);
       await client.query('COMMIT');
       return result;
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      client.release();
-    }
-  };
+    });
 
   const ensure = () =>
     (ensured ??= (async () => {
@@ -307,12 +314,10 @@ export function openDatabase({
     params: readonly (string | number | null)[] = [],
   ) => {
     await ensure();
-    const client = await pool.connect();
-    try {
-      return (await client.query(sql, params)).rows;
-    } finally {
-      client.release();
-    }
+    const { rows } = await withClient(pool, client =>
+      client.query(sql, params),
+    );
+    return rows;
   };
 
   /** Update one account. Returns whether a row changed. */
@@ -458,24 +463,43 @@ export function openDatabase({
          OR requests_per_minute IS DISTINCT FROM $3::float8`,
       ),
 
-    /**
-     * Runs that hold or wait for a slot of each limiter, in one query for
-     * all of them. Same predicate as the limiter's `stats()`.
-     */
+    /** Runs that hold or wait for a slot of each limiter, in one query. */
     async demands(limiters: readonly string[]): Promise<Map<string, number>> {
       const rows = await query(
         `SELECT limiter, count(*)::int AS n
          FROM ${quote(`${concurrencyTablePrefix}_entries`)}
          WHERE limiter IN (SELECT jsonb_array_elements_text($1::jsonb))
-           AND (
-             (state = 'granted' AND lease_expires_at > now()) OR
-             (state = 'waiting' AND heartbeat_expires_at > now()
-               AND (wait_deadline IS NULL OR wait_deadline > now()))
-           )
+           AND ${LIVE_ENTRY_SQL}
          GROUP BY limiter`,
         [JSON.stringify(limiters)],
       );
       return new Map(rows.map(row => [String(row.limiter), Number(row.n)]));
+    },
+
+    /** The same runs for each workload and state, in one query. */
+    async slotCounts(
+      limiters: readonly string[],
+    ): Promise<Map<string, SlotCount[]>> {
+      const rows = await query(
+        `SELECT limiter, workload, state, count(*)::int AS n
+         FROM ${quote(`${concurrencyTablePrefix}_entries`)}
+         WHERE limiter IN (SELECT jsonb_array_elements_text($1::jsonb))
+           AND ${LIVE_ENTRY_SQL}
+         GROUP BY limiter, workload, state`,
+        [JSON.stringify(limiters)],
+      );
+      const counts = new Map<string, SlotCount[]>();
+      for (const row of rows) {
+        const limiter = String(row.limiter);
+        const ofLimiter = counts.get(limiter) ?? [];
+        counts.set(limiter, ofLimiter);
+        ofLimiter.push({
+          workload: String(row.workload),
+          isGranted: row.state === 'granted',
+          n: Number(row.n),
+        });
+      }
+      return counts;
     },
 
     /** Pause until `until`. `null` resumes, ending a provider's pause too. */
@@ -800,6 +824,35 @@ export function openDatabase({
          WHERE key IN (SELECT 'account:' || id FROM abandoned)`,
       ),
   };
+}
+
+/**
+ * Run `run` on a client of the pool, and roll back when it fails. The pool
+ * does not listen for errors of a client that is checked out. Without a
+ * listener, a connection that breaks would end the process.
+ */
+async function withClient<T>(
+  pool: PostgresPool,
+  run: (client: PostgresClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  let broken: Error | undefined;
+  const onError = (error: Error) => {
+    broken ??= error;
+  };
+  // A listener that cannot be removed would stay on the pooled client.
+  if (client.removeListener) client.on?.('error', onError);
+  try {
+    return await run(client);
+  } catch (error) {
+    // Fails on a broken connection, also before the client reports the error.
+    await client.query('ROLLBACK').catch(onError);
+    throw error;
+  } finally {
+    client.removeListener?.('error', onError);
+    // With an error, the pool discards the client.
+    client.release(broken);
+  }
 }
 
 function toRow(row: Record<string, unknown>): AccountRow {

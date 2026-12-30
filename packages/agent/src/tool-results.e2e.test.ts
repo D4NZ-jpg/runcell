@@ -4,12 +4,20 @@
  * as in `concurrency.e2e.test.ts`.
  */
 import { describe, expect, it } from 'vitest';
+import { readUIMessageStream } from 'ai';
 import { z } from 'zod';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createAgent } from './create-agent.js';
+import { tinyPdf } from './pdf-pages.fixture.js';
 import { createThread } from './thread.js';
-import type { ToolExecuteContext } from './types.js';
+import type {
+  ToolExecuteContext,
+  UIChatMessage,
+  UIMessageChunk,
+  UIMessageStreamOptions,
+} from './types.js';
+import { uiChatMessagesToRunInput } from './ui-message-stream.js';
 
 interface ToolCall {
   id: string;
@@ -188,6 +196,61 @@ describe('host tool results (end to end)', { timeout: 30_000 }, () => {
     ]);
   });
 
+  it.each([
+    ['before', ['grep', 'submitResult']],
+    ['after', ['submitResult', 'grep']],
+  ])(
+    'stores and reports the matches of a grep called %s submitResult in one message',
+    async (_, names) => {
+      const calls: Record<string, Record<string, unknown>> = {
+        grep: { pattern: 'const', limit: 2 },
+        submitResult: { answer: 42 },
+      };
+      const provider = fakeProvider(
+        names.map((name, index) => ({
+          id: `call-${index}`,
+          name,
+          arguments: calls[name] ?? {},
+        })),
+      );
+      const results: { name: string; output: unknown }[] = [];
+      const agent = createAgent({
+        model: 'fake/model',
+        credentials,
+        pi: { extensions: [provider] },
+      });
+      const thread = createThread();
+
+      const first = await agent.run({
+        prompt: 'go',
+        schema: z.object({ answer: z.number() }),
+        thread,
+        // Enough files for the virtual sandbox to stop the search early.
+        files: Array.from({ length: 120 }, (_file, index) => ({
+          path: `src/f${String(index).padStart(3, '0')}.ts`,
+          text: 'const value = 1;\n',
+        })),
+        events: {
+          onToolResult: ({ name, output }) => results.push({ name, output }),
+        },
+        timeoutMs: 10_000,
+      });
+      expect(first.data).toEqual({ answer: 42 });
+      const matches =
+        'src/f000.ts:1:const value = 1;\nsrc/f001.ts:1:const value = 1;';
+      expect(results).toEqual([{ name: 'grep', output: matches }]);
+
+      // The next turn resumes the journal the first run captured.
+      await agent.run({ prompt: 'again', thread, timeoutMs: 10_000 });
+      expect(
+        provider.transcripts[1]?.find(({ toolName }) => toolName === 'grep'),
+      ).toMatchObject({
+        content: [{ type: 'text', text: matches }],
+        isError: false,
+      });
+    },
+  );
+
   it('shows the model an image the built-in read tool reads, and only its summary to callbacks', async () => {
     const png = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -232,6 +295,119 @@ describe('host tool results (end to end)', { timeout: 30_000 }, () => {
     expect(results).toEqual([{ name: 'read', output: summary }]);
     expect(JSON.stringify(chunks)).toContain(summary);
     expect(JSON.stringify([results, chunks])).not.toContain(base64);
+  });
+
+  describe('page images of the built-in readPdfPages tool', () => {
+    const userMessage: UIChatMessage = {
+      role: 'user',
+      parts: [
+        { type: 'text', text: 'read it' },
+        {
+          type: 'file',
+          mediaType: 'application/pdf',
+          filename: 'a.pdf',
+          url: `data:application/pdf;base64,${Buffer.from(tinyPdf()).toString('base64')}`,
+        },
+      ],
+    };
+
+    /** One chat turn that renders page 1, as the AI SDK client stores it. */
+    async function readPageInChat(options?: UIMessageStreamOptions) {
+      const provider = fakeProvider([
+        {
+          id: 'call-0',
+          name: 'readPdfPages',
+          arguments: { path: 'attachments/a.pdf', pages: [1] },
+        },
+      ]);
+      const results: unknown[] = [];
+      const agent = createAgent({
+        model: 'fake/model',
+        credentials,
+        pi: { extensions: [provider] },
+        events: { onToolResult: ({ output }) => results.push(output) },
+      });
+      const run = agent.stream({ messages: [userMessage], timeoutMs: 20_000 });
+      const chunks: UIMessageChunk[] = [];
+      for await (const chunk of run.toUIMessageStream(options)) {
+        chunks.push(chunk);
+      }
+      await run.result;
+      let assistantMessage;
+      for await (const message of readUIMessageStream({
+        stream: ReadableStream.from(chunks),
+      })) {
+        assistantMessage = message;
+      }
+      const image = provider.transcripts[1]?.[0]?.content[1] as
+        { type: string; data: string; mimeType: string } | undefined;
+      return { assistantMessage, image, results };
+    }
+
+    const summary = {
+      type: 'text',
+      text: 'attachments/a.pdf: rendered page(s) 1 of 1.',
+    };
+
+    it('reach the model and callbacks, but the browser gets their type and size', async () => {
+      const { assistantMessage, image, results } = await readPageInChat();
+
+      expect(image).toMatchObject({ type: 'image', mimeType: 'image/png' });
+      const data = image?.data ?? '';
+      const bytes = Buffer.from(data, 'base64').byteLength;
+      expect(bytes).toBeGreaterThan(100);
+      expect(results).toEqual([
+        [summary, { type: 'image', data, mediaType: 'image/png' }],
+      ]);
+      expect(assistantMessage?.parts).toContainEqual(
+        expect.objectContaining({
+          type: 'tool-readPdfPages',
+          state: 'output-available',
+          output: [
+            summary,
+            {
+              type: 'text',
+              text: `Page image not sent [image/png] (${bytes} bytes)`,
+            },
+          ],
+        }),
+      );
+      expect(JSON.stringify(assistantMessage)).not.toContain(data);
+    });
+
+    it('reach the browser with sendTools: { readPdfPages: true }', async () => {
+      const { assistantMessage, image } = await readPageInChat({
+        sendTools: { readPdfPages: true },
+      });
+
+      expect(assistantMessage?.parts).toContainEqual(
+        expect.objectContaining({
+          type: 'tool-readPdfPages',
+          output: [
+            summary,
+            { type: 'image', data: image?.data, mediaType: 'image/png' },
+          ],
+        }),
+      );
+    });
+
+    it('are not read from messages that an older client posts back', async () => {
+      const withImages = await readPageInChat({
+        sendTools: { readPdfPages: true },
+      });
+      const withoutImages = await readPageInChat();
+      const nextTurn = (assistantMessage: unknown) =>
+        uiChatMessagesToRunInput([
+          userMessage,
+          assistantMessage as UIChatMessage,
+          { role: 'user', parts: [{ type: 'text', text: 'next' }] },
+        ]);
+
+      const input = nextTurn(withImages.assistantMessage);
+      expect(input).toEqual(nextTurn(withoutImages.assistantMessage));
+      expect(input.prompt).toContain('Assistant: done');
+      expect(input.files.map(file => file.path)).toEqual(['attachments/a.pdf']);
+    });
   });
 
   it('fails a hidden host call whose id another running call shares', async () => {
