@@ -1,4 +1,7 @@
-import type { ConcurrencyLimits } from './concurrency.js';
+import type {
+  ConcurrencyLimits,
+  ConcurrencyQueueOrder,
+} from './concurrency.js';
 import { ConcurrencyConfigError } from './errors.js';
 
 /**
@@ -17,6 +20,8 @@ export interface ResolvedWorkload {
 export interface ResolvedConcurrencyLimits<W extends string = string> {
   maxConcurrent: number;
   maxQueued: number | undefined;
+  /** Omitted for `'arrival'`, the default. */
+  queueOrder?: ConcurrencyQueueOrder;
   defaultWorkload: W | undefined;
   workloads: Readonly<Record<W, ResolvedWorkload>>;
 }
@@ -66,7 +71,7 @@ function intAtLeast(
  * `ConcurrencyConfigError` for non-integer or out-of-range limits, a
  * workload ceiling above `maxConcurrent`, a reservation above its workload
  * ceiling, reservations that add up to more than `maxConcurrent`, and an
- * unknown `defaultWorkload`.
+ * unknown `defaultWorkload` or `queueOrder`.
  */
 export function resolveConcurrencyLimits<W extends string>(
   limits: ConcurrencyLimits<W>,
@@ -79,6 +84,13 @@ export function resolveConcurrencyLimits<W extends string>(
     limits.maxQueued === undefined
       ? undefined
       : intAtLeast(0, limits.maxQueued, '"maxQueued"');
+
+  const queueOrder: unknown = limits.queueOrder ?? 'arrival';
+  if (queueOrder !== 'arrival' && queueOrder !== 'started-first') {
+    fail(
+      `"queueOrder" must be "arrival" or "started-first", received: ${describe(queueOrder)}`,
+    );
+  }
 
   const rawWorkloads: unknown = limits.workloads;
   const entries: [string, unknown][] =
@@ -172,6 +184,7 @@ export function resolveConcurrencyLimits<W extends string>(
   return {
     maxConcurrent,
     maxQueued,
+    ...(queueOrder === 'arrival' ? {} : { queueOrder }),
     defaultWorkload: defaultWorkload as W | undefined,
     workloads: workloads as Record<W, ResolvedWorkload>,
   };
@@ -207,7 +220,8 @@ export function resolveWorkload(
 /**
  * Canonical JSON of resolved limits. Workers sharing a distributed limiter
  * must produce the same fingerprint; backends compare it to detect
- * conflicting settings.
+ * conflicting settings. `queueOrder` is not part of it: it never changes how
+ * many slots there are, so workers may differ while a new order rolls out.
  */
 export function concurrencyLimitsFingerprint(
   limits: ResolvedConcurrencyLimits,
@@ -239,12 +253,25 @@ export interface ConcurrencyWaiter {
   workload: string;
   /** Enqueue order; lower is older. */
   seq: number;
+  /**
+   * With the order `'started-first'`: whether the run has started
+   * (`rootRunStarted` of the request). Omit it for arrival order.
+   */
+  isStarted?: boolean;
 }
 
+/** After how many slots in a row for started runs a new run gets one. */
+const MAX_STARTED_IN_A_ROW = 9;
+
 /**
- * Choose which waiting requests to grant now. Pure and deterministic:
- * callers run it inside their atomic section with the valid active slot
- * counts (expired leases already removed) and live waiters.
+ * Choose which waiting requests to grant now. Deterministic: callers run it
+ * inside their atomic section with the valid active slot counts (expired
+ * leases already removed) and live waiters.
+ *
+ * `startedInARow` holds, by workload, how many slots started runs got since
+ * the workload last started a new run. A limiter that sets `isStarted` keeps
+ * one map and passes it to each call, which updates it. Then started runs
+ * cannot hold back new ones forever.
  *
  * - Total active never exceeds `maxConcurrent`; a workload's active never
  *   exceeds its `maxConcurrent`.
@@ -253,6 +280,8 @@ export interface ConcurrencyWaiter {
  *   capacity. Reserved slots stay idle rather than being lent.
  * - Higher priority first among workloads with room; ties go to the oldest
  *   head of queue; FIFO within a workload.
+ * - Waiters with `isStarted` go before the others of the same priority, except
+ *   that a new run gets a slot after nine in a row for started runs.
  * - A workload blocked by its own ceiling or by reservations never blocks
  *   another workload.
  */
@@ -260,6 +289,7 @@ export function selectConcurrencyGrants(
   limits: ResolvedConcurrencyLimits,
   activeByWorkload: ReadonlyMap<string, number>,
   waiters: readonly ConcurrencyWaiter[],
+  startedInARow = new Map<string, number>(),
 ): string[] {
   const active = new Map<string, number>();
   let total = 0;
@@ -267,18 +297,33 @@ export function selectConcurrencyGrants(
     active.set(workload, count);
     total += count;
   }
-  const queues = new Map<string, ConcurrencyWaiter[]>();
+  interface Queue {
+    started: ConcurrencyWaiter[];
+    fresh: ConcurrencyWaiter[];
+  }
+  const queues = new Map<string, Queue>();
   for (const waiter of [...waiters].sort((a, b) => a.seq - b.seq)) {
     if (!Object.hasOwn(limits.workloads, waiter.workload)) {
       continue;
     }
-    const queue = queues.get(waiter.workload);
-    if (queue) {
-      queue.push(waiter);
-    } else {
-      queues.set(waiter.workload, [waiter]);
+    let queue = queues.get(waiter.workload);
+    if (!queue) {
+      queue = { started: [], fresh: [] };
+      queues.set(waiter.workload, queue);
     }
+    (waiter.isStarted ? queue.started : queue.fresh).push(waiter);
   }
+
+  /** The next waiter of a workload. A lower `rank` goes first. */
+  const headOf = (workload: string, { started, fresh }: Queue) => {
+    const isNewRunNext =
+      (startedInARow.get(workload) ?? 0) >= MAX_STARTED_IN_A_ROW;
+    if (fresh[0] && isNewRunNext) {
+      return { waiter: fresh[0], rank: 0, from: fresh };
+    }
+    if (started[0]) return { waiter: started[0], rank: 1, from: started };
+    return fresh[0] && { waiter: fresh[0], rank: 2, from: fresh };
+  };
 
   const unmetReservations = (except: string): number => {
     let sum = 0;
@@ -295,13 +340,12 @@ export function selectConcurrencyGrants(
     let best:
       | {
           workload: string;
-          head: ConcurrencyWaiter;
+          head: NonNullable<ReturnType<typeof headOf>>;
           priority: number;
-          queue: ConcurrencyWaiter[];
         }
       | undefined;
     for (const [workload, queue] of queues) {
-      const head = queue[0];
+      const head = headOf(workload, queue);
       const settings = limits.workloads[workload];
       if (!head || !settings) {
         continue;
@@ -315,18 +359,27 @@ export function selectConcurrencyGrants(
       if (
         !best ||
         settings.priority > best.priority ||
-        (settings.priority === best.priority && head.seq < best.head.seq)
+        (settings.priority === best.priority &&
+          (head.rank - best.head.rank ||
+            head.waiter.seq - best.head.waiter.seq) < 0)
       ) {
-        best = { workload, head, priority: settings.priority, queue };
+        best = { workload, head, priority: settings.priority };
       }
     }
     if (!best) {
       break;
     }
-    best.queue.shift();
+    best.head.from.shift();
+    if (best.head.waiter.isStarted) {
+      for (const name of Object.keys(limits.workloads)) {
+        startedInARow.set(name, (startedInARow.get(name) ?? 0) + 1);
+      }
+    } else {
+      startedInARow.set(best.workload, 0);
+    }
     active.set(best.workload, (active.get(best.workload) ?? 0) + 1);
     total += 1;
-    grants.push(best.head.id);
+    grants.push(best.head.waiter.id);
   }
   return grants;
 }

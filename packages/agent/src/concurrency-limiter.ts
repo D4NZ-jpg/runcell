@@ -60,6 +60,7 @@ interface Waiter<W extends string> {
   id: string;
   workload: string;
   seq: number;
+  isStarted: boolean;
   settle(result: { lease: ConcurrencyLease<W> } | { error: Error }): void;
 }
 
@@ -100,6 +101,7 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
 
   const slots = new Map<string, Slot>();
   const waiters = new Map<string, Waiter<W>>();
+  const startedInARow = new Map<string, number>();
   let expiryTimer: LongTimeout | undefined;
   let seq = 0;
 
@@ -142,9 +144,12 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
     for (const slot of slots.values()) {
       active.set(slot.workload, (active.get(slot.workload) ?? 0) + 1);
     }
-    for (const id of selectConcurrencyGrants(limits, active, [
-      ...waiters.values(),
-    ])) {
+    for (const id of selectConcurrencyGrants(
+      limits,
+      active,
+      [...waiters.values()],
+      startedInARow,
+    )) {
       const waiter = waiters.get(id);
       if (!waiter) continue;
       waiters.delete(id);
@@ -200,6 +205,9 @@ export function createConcurrencyLimiter<W extends string = 'default'>(
           id: randomUUID(),
           workload: workload.name,
           seq: (seq += 1),
+          isStarted:
+            limits.queueOrder === 'started-first' &&
+            request.rootRunStarted === true,
           settle(result) {
             clearLongTimeout(timer);
             abortListener[Symbol.dispose]();

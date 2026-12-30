@@ -12,14 +12,22 @@ import {
   ConcurrencyTimeoutError,
 } from './errors.js';
 
-describe('in-memory limiter conformance', () => {
-  for (const testCase of concurrencyConformanceCases({
-    createLimiter: ({ capacity, leaseTtlMs }) =>
-      createConcurrencyLimiter({ maxConcurrent: capacity, leaseTtlMs }),
-  })) {
-    it(testCase.name, () => testCase.run(), 20_000);
-  }
-});
+describe.each(['arrival', 'started-first'] as const)(
+  'in-memory limiter conformance, order %s',
+  queueOrder => {
+    for (const testCase of concurrencyConformanceCases({
+      queueOrder,
+      createLimiter: ({ capacity, leaseTtlMs }) =>
+        createConcurrencyLimiter({
+          maxConcurrent: capacity,
+          leaseTtlMs,
+          queueOrder,
+        }),
+    })) {
+      it(testCase.name, () => testCase.run(), 20_000);
+    }
+  },
+);
 
 let counter = 0;
 // `W` comes from the limiter the request is passed to.
@@ -47,6 +55,31 @@ afterEach(() => {
 });
 
 describe('createConcurrencyLimiter', () => {
+  it('keeps the arrival order by default', async () => {
+    for (const testCase of concurrencyConformanceCases({
+      queueOrder: 'arrival',
+      createLimiter: ({ capacity }) =>
+        createConcurrencyLimiter({ maxConcurrent: capacity }),
+    })) {
+      if (testCase.name.includes('arrival order')) await testCase.run();
+    }
+  });
+
+  it('rejects the request that finds the queue full, also of a started run', async () => {
+    const limiter = createConcurrencyLimiter({
+      maxConcurrent: 1,
+      maxQueued: 1,
+      queueOrder: 'started-first',
+    });
+    const holder = await limiter.acquire(request(undefined));
+    const queued = limiter.acquire(request(undefined));
+    await expect(
+      limiter.acquire(request(undefined, { rootRunStarted: true })),
+    ).rejects.toBeInstanceOf(ConcurrencyQueueFullError);
+    await limiter.release(holder);
+    await limiter.release(await queued);
+  });
+
   it('grants waiters a slot that stats() found expired', async () => {
     vi.useFakeTimers();
     const limiter = createConcurrencyLimiter({

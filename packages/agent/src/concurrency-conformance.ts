@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import type { ConcurrencyLease, ConcurrencyLimiter } from './concurrency.js';
+import type {
+  ConcurrencyLease,
+  ConcurrencyLimiter,
+  ConcurrencyQueueOrder,
+} from './concurrency.js';
 
 /** Settings the suite asks a limiter factory to honor. */
 export interface ConcurrencyConformanceSetup {
@@ -7,6 +11,8 @@ export interface ConcurrencyConformanceSetup {
   capacity: number;
   /** Lease validity without renewal, in milliseconds. */
   leaseTtlMs: number;
+  /** The `queueOrder` option of the suite. */
+  queueOrder: ConcurrencyQueueOrder | undefined;
 }
 
 export interface ConcurrencyConformanceOptions {
@@ -25,6 +31,11 @@ export interface ConcurrencyConformanceOptions {
    * with coarse clocks or slow round trips. Defaults to 200.
    */
   leaseTtlMs?: number;
+  /**
+   * Also check that waiting requests get their slots in this order. Omit it
+   * for a limiter with an order of its own.
+   */
+  queueOrder?: ConcurrencyQueueOrder;
 }
 
 /** One conformance check. Rejects with a descriptive error on violation. */
@@ -85,7 +96,7 @@ async function settledWithin<T>(
  *
  * The cases cover atomic capacity, blocking and hand-off, idempotent and
  * stale-safe release and renewal, expiry recovery, and cancellation-safe
- * acquisition.
+ * acquisition. With `queueOrder`, they also cover the order of the queue.
  */
 export function concurrencyConformanceCases(
   options: ConcurrencyConformanceOptions,
@@ -103,6 +114,7 @@ export function concurrencyConformanceCases(
       const limiter = await options.createLimiter({
         capacity,
         leaseTtlMs,
+        queueOrder: options.queueOrder,
       });
       try {
         await body(limiter);
@@ -114,6 +126,7 @@ export function concurrencyConformanceCases(
   const acquire = (
     limiter: ConcurrencyLimiter,
     signal = new AbortController().signal,
+    rootRunStarted = false,
   ) => {
     const runId = randomUUID();
     return limiter.acquire({
@@ -121,6 +134,7 @@ export function concurrencyConformanceCases(
       runId,
       rootRunId: runId,
       parentRunId: undefined,
+      rootRunStarted,
       requestId: randomUUID(),
       metadata: {},
       timeoutMs: undefined,
@@ -133,7 +147,76 @@ export function concurrencyConformanceCases(
   // Long TTL for cases that must not observe expiry.
   const longTtl = Math.max(ttl * 50, 10_000);
 
+  /** Queue `n1` (new), `s1` (started), `n2` and `s2`; return the grant order. */
+  const servedOrder = async (limiter: ConcurrencyLimiter) => {
+    const holder = await acquire(limiter);
+    const served: string[] = [];
+    const queued = ['n1', 's1', 'n2', 's2'].map(async label => {
+      const lease = await acquire(limiter, undefined, label.startsWith('s'));
+      served.push(label);
+      await limiter.release(lease);
+    });
+    await sleep(settle);
+    await limiter.release(holder);
+    await Promise.all(queued);
+    return served.join(' ');
+  };
+
+  const orderCases: Record<
+    ConcurrencyQueueOrder,
+    ConcurrencyConformanceCase[]
+  > = {
+    arrival: [
+      {
+        name: 'serves waiting requests in arrival order',
+        run: withLimiter(1, longTtl, async limiter => {
+          const served = await servedOrder(limiter);
+          check(served === 'n1 s1 n2 s2', `served in the order ${served}`);
+        }),
+      },
+    ],
+    'started-first': [
+      {
+        name: 'serves started runs before new ones, each in arrival order',
+        run: withLimiter(1, longTtl, async limiter => {
+          const served = await servedOrder(limiter);
+          check(served === 's1 s2 n1 n2', `served in the order ${served}`);
+        }),
+      },
+      {
+        name: 'started runs cannot hold back a new run forever',
+        run: withLimiter(1, longTtl, async limiter => {
+          const holder = await acquire(limiter);
+          let isNewRunServed = false;
+          let before = 0;
+          // At each release, two requests of started runs are waiting.
+          const started = Array.from({ length: 3 }, async () => {
+            while (!isNewRunServed && before < 100) {
+              const lease = await acquire(limiter, undefined, true);
+              before += 1;
+              await sleep(1);
+              await limiter.release(lease);
+            }
+          });
+          const newRun = acquire(limiter).then(async lease => {
+            isNewRunServed = true;
+            await limiter.release(lease);
+          });
+          await sleep(settle);
+          await limiter.release(holder);
+          await Promise.all([...started, newRun]);
+          check(
+            before < 100,
+            'a new run got no slot while started runs waited',
+          );
+          check(before > 1, 'a new run went before started runs');
+        }),
+      },
+    ],
+  };
+
   return [
+    ...(options.queueOrder ? orderCases[options.queueOrder] : []),
     {
       name: 'grants a lease with a unique id and a positive ttl',
       run: withLimiter(2, longTtl, async limiter => {

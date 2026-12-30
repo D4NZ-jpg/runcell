@@ -45,6 +45,7 @@ function setup(
       parentRunId: 'parent',
       signal: undefined,
       deadline: undefined,
+      lineage: { isStarted: false },
       ...overrides,
       concurrency: { limiter, workload: undefined, metadata: { tenant: 't' } },
     },
@@ -92,6 +93,26 @@ describe('createRunConcurrency', () => {
       outcome: 'completed',
       requestId: request.requestId,
     });
+  });
+
+  it('marks the requests of a root run after the first complete answer', async () => {
+    const seen: unknown[] = [];
+    const limiter: Partial<ConcurrencyLimiter> = {
+      acquire: request => {
+        seen.push(request.rootRunStarted);
+        return Promise.resolve(lease());
+      },
+    };
+    const lineage = { isStarted: false };
+    const parent = setup(limiter, { lineage }).run;
+    const child = setup(limiter, { lineage }).run;
+    const other = setup(limiter).run;
+    await (await admit(parent)).release('failed');
+    await (await admit(parent)).release('completed');
+    await (await admit(child)).release('completed');
+    await (await admit(parent)).release('completed');
+    await (await admit(other)).release('completed');
+    expect(seen).toEqual([false, false, true, true, false]);
   });
 
   it('times out at the effective deadline without granting', async () => {
