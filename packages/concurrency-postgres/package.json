@@ -1,6 +1,6 @@
 {
   "name": "@runcell/postgres-concurrency",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "PostgreSQL concurrency limiter for runcell: shared provider-request capacity, workload limits, reservations, and priorities across independent workers.",
   "type": "module",
   "license": "MIT",

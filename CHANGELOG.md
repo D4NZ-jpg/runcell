@@ -4,6 +4,115 @@ All notable changes to `runcell` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.19.0 - 2026-12-30
+
+If you use `@runcell/postgres-credentials`, `@runcell/postgres-concurrency` or
+`@runcell/accounts`, update them too. Their new versions fix a crash when the
+database restarts.
+
+### Changed
+
+- **Behavior change:** UI message streams no longer send the page images of the
+  built-in `readPdfPages` tool. Each image is replaced by a short text with its
+  type and size, because chat clients post tool outputs back on every later
+  turn. If your UI shows the pages, set `sendTools: { readPdfPages: true }`;
+  `sendTools: true` alone does not send them. The model, `onToolResult`, and
+  threads still get the images, and images from your own tools are still sent.
+- **Behavior change:** when the connection to the provider drops in the middle
+  of an answer, `run()` without `onText` repeats the request, and the new answer
+  replaces the partial text. Before, the run was rejected after the repeated
+  answer, so a caller that tried again repeated every tool call. `stream()`, and
+  a run whose `onText` is set, reject at once instead of sending another request.
+  A run with a `schema` goes on as before, and `text` no longer contains the
+  partial text.
+- **Behavior change:** many parallel runs on one login read it without waiting
+  for each other, if the store has the new optional method `readShared`. This
+  does not apply to runs with a concurrency limiter.
+  - Wrapped stores: a wrapper such as `{ ...postgresStore, withLock }` also
+    copies `readShared`, and runcell then reads past your `withLock`. Override
+    `readShared` too, or set it to `undefined`.
+  - Large bursts: the runs now reach the provider almost at once and can get
+    `429` answers. Set `concurrency` or `limits` for large bursts.
+- **Behavior change:** on `vercel` sandboxes, and on `custom` ones with
+  `maxConcurrentFileCalls` above 1, the text stream no longer waits while changed
+  files are read back. `onFileChange`, and the tool results after it, can arrive
+  later than the text and tool calls that follow them.
+- Runs on `host`, and on `vercel` sandboxes that start empty, reuse the name of
+  their working directory, as virtual sandboxes do since 1.18.0. The path is part
+  of the prompt, so the provider's prompt cache now works across these runs.
+- On `custom` and other `vercel` sandboxes, which get a new directory for each
+  run, the path is now at the end of the user message that runcell sends, not in
+  the system prompt. The prompt cache now works there too. `thread.messages` keeps
+  your text as it is. Custom model providers and `before_provider_request` hooks
+  see the changed message. Extensions that change the prompt or the messages can
+  lose this gain; see "Threads" in the docs.
+- When both output streams of a `bash` call are long, each keeps its own end
+  within the same total limit. Before, stderr could push out all of stdout.
+- Claude models get the earlier `messages` of a chat as real user and assistant
+  turns, so that the prompt cache can reuse them. Pass a stable `conversationId`
+  with `messages`; the examples now do so.
+- **Behavior change:** on Claude, a run with a `messages` history fails with a
+  `TurnError` if an extension that only registered provider settings in its
+  factory adds a handler, tool, command or provider code during the run, or
+  switches to a model that is not Claude. Register these in the factory and
+  choose the model in the agent options.
+- A run on a new `vercel` sandbox sends its first model request while the
+  sandbox starts. The first tool that uses the sandbox waits for it.
+  If the working directory is not the expected one, the run starts again, so
+  `tool_call` hooks of extensions can run twice for it. A sandbox that cannot be
+  created rejects the run with a `TurnError` and no longer counts against the
+  model login.
+
+### Added
+
+- `maxConcurrentFileCalls` for `custom` sandboxes: how many file reads or writes
+  runcell itself starts at once. The default is 1, as before.
+- `CredentialStore.readShared`, optional: returns the current login without
+  keeping other readers out.
+- `pi.keepCompactedToolResults: false` makes long threads much smaller. Once Pi
+  has compacted a thread, runcell then replaces each tool result of more than
+  2,048 characters from before the compaction with a short marker in the stored
+  thread. `thread.messages` stay the same, and so does what the model receives,
+  unless an extension passes on older entries. **This deletes the old tool
+  results permanently**, also on threads that were compacted earlier. The default
+  is `true`: nothing is removed. If agents share a thread, set the same value on
+  all of them.
+
+### Fixed
+
+- Several `edit` or `write` calls for one file in one message no longer
+  overwrite each other. Since 1.0.0 only one of the edits survived, although
+  every call reported success.
+- Copies of one thread that run at the same time in one workspace no longer mix
+  their histories. This includes one template thread cloned for several users in
+  one sandbox. Threads that already stored mixed turns are not repaired.
+- A thread can continue on `sandbox: { type: 'vercel' }`. Its second run failed
+  with "Sandbox not found", with and without a `sessionId`. Each turn starts in a
+  new sandbox; use `createSandbox()` to keep files.
+- A stored journal that was cut or damaged between two of its parts no longer
+  loses the latest turns: the run replays the messages of the thread.
+- An abort or timeout before the turn starts rejects with a `TurnError` and calls
+  `onError` once.
+- With `env` credentials, a run uses the provider keys from the moment of the
+  call, also when the app changes them right after.
+- After an aborted run, an extension tool that ignores the abort can no longer
+  reach the workspace copy of a later run.
+
+### Performance
+
+- On `vercel` sandboxes, runcell sends up to 16 file reads and 4 file writes at
+  once when it writes `files`, syncs skills, takes a snapshot, or reads changed
+  files back. `custom` sandboxes can do the same with `maxConcurrentFileCalls`.
+- The built-in `grep` tool stops early on virtual sandboxes when the first files
+  fill its limit.
+- Reading a very long stream late no longer blocks the process.
+
+### Documentation
+
+- Existing routes must add `signal: req.signal` themselves to stop a run when the
+  browser leaves. The examples now do so, and the chat route saves the thread also
+  after the browser has left.
+
 ## 1.18.0 - 2026-12-28
 
 ### Changed

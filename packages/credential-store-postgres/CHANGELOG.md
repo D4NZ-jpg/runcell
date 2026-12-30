@@ -4,6 +4,35 @@ All notable changes to `@runcell/postgres-credentials` are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.0 - 2026-12-30
+
+### Changed
+
+- **Wrapped stores:** a wrapper made with a spread of the store now also copies
+  the new `readShared`, and runcell 1.19.0 or later reads past your `withLock`.
+  Override `readShared` too, or set it to `undefined`.
+
+### Added
+
+- `readShared(key)` returns the current login with one statement. Readers do not
+  wait for each other, but they wait for a refresh in any process. Calls in one
+  process share a read.
+
+### Performance
+
+- Many parallel runs without a concurrency limiter no longer queue for one login.
+  This needs runcell 1.19.0 or later.
+
+### Fixed
+
+- A database connection that breaks while the package uses it no longer ends the
+  process. This happened when the database restarted or switched to a standby.
+  Only the call that used the connection fails, and the next one works. Your pool
+  still needs `pool.on('error', ...)` for idle connections; see the README.
+- A call that loses its connection while it waits for another process to refresh
+  the login tries a new connection before it uses the cached login. Otherwise it
+  could use a refresh token twice, and the provider could revoke the login.
+
 ## 0.3.2 - 2026-12-28
 
 ### Performance

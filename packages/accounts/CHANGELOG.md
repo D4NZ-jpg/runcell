@@ -4,6 +4,40 @@ This file records all notable changes to `@runcell/accounts`. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.0 - 2026-12-30
+
+**Give the pool at least two connections.** `check()` holds one while a provider
+refreshes a login. With a pool of one, runs that need a connection at that time
+can fail, more often than before.
+
+### Changed
+
+- `check()` reads the quotas of up to 4 accounts of each provider at once. After
+  a 429 or 503 the rest of that provider goes one at a time.
+- Events of different accounts arrive in the order of the answers, not of the
+  list. The events of one account keep their order.
+- Needs `@runcell/postgres-credentials` 0.4.0 and
+  `@runcell/postgres-concurrency` 0.1.2, which contain parts of the fix for lost
+  connections below.
+
+### Performance
+
+- `stats()` takes two queries for any number of accounts, instead of three for
+  each account and one more. All counts come from one snapshot.
+- Many parallel runs without `limits` no longer queue for one login. This needs
+  runcell 1.19.0 or later.
+
+### Fixed
+
+- A database connection that breaks while the package uses it no longer ends the
+  process. This happened when the database restarted or switched to a standby.
+  Only the call that used the connection fails, and the next one works. Your pool
+  still needs `pool.on('error', ...)` for idle connections; see the README.
+- `limits` with an empty `concurrencyTablePrefix` uses the default tables instead
+  of throwing.
+- If an `onEvent` listener fails once for a pool event, it gets the event again in
+  the same check.
+
 ## 0.3.1 - 2026-12-28
 
 ### Performance
