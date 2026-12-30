@@ -191,7 +191,11 @@ export function renderThreadContext(
       message.role === 'agent' && message.data !== undefined
         ? `\nResult: ${JSON.stringify(message.data)}`
         : '';
-    return `${speaker}: ${message.content}${result}`;
+    const content =
+      message.role === 'agent' && !result && message.content.trim() === ''
+        ? '[The turn ended without a text answer. Its outcome is not recorded here.]'
+        : message.content;
+    return `${speaker}: ${content}${result}`;
   });
   return `Conversation so far:\n${lines.join('\n')}`;
 }

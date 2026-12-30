@@ -789,7 +789,8 @@ describe('messages history that stays a transcript', () => {
         user('thanks'),
       ],
       'Conversation so far:\nUser: hi\nAssistant: hello\n' +
-        'User: delete the old records\n\nthanks',
+        'User: delete the old records\n' +
+        'Assistant: [These tool calls have already run and returned a result: deleteRecords]\n\nthanks',
     ],
     [
       'the last answer was aborted before any text',
@@ -817,9 +818,7 @@ describe('messages history that stays a transcript', () => {
           role: 'assistant',
           parts: [
             { type: 'step-start' },
-            { type: 'text', text: 'Hello, I c', state: 'streaming' } as {
-              type: string;
-            },
+            { type: 'text', text: 'Hello, I c', state: 'streaming' },
           ],
         },
         user('go on'),

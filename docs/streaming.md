@@ -84,7 +84,11 @@ prompt. For durable server-side history, prefer [threads](./threads.md) and
 `prompt`.
 
 Only the text and attachment paths of earlier messages are sent: reasoning, tool
-calls, and tool results are left out. By default, the whole history is one text
+calls, and tool results are left out. If no text follows the last tool calls of
+an answer, runcell names those tools and says how the calls ended, so that the
+model does not repeat an action that is already done. It reads this from the tool
+parts in `messages`. With `sendTools: false` the client has none; use
+`'names-only'` for tools that change something, such as a deletion. By default, the whole history is one text
 transcript in front of the prompt.
 
 Claude receives earlier messages as real user and assistant turns instead,
@@ -115,7 +119,7 @@ Claude still receives the transcript when:
 - the user message before the newest one has no text answer, because the
   assistant only used tools, the answer was aborted before any text, or the user
   sent several messages in a row. The transcript keeps that earlier request apart
-  from the new message, but does not say what the tools did
+  from the new message
 - an answer was stopped in the browser in the middle of its text. The AI SDK marks
   such a text part with `state: 'streaming'`. An answer that failed or was aborted
   on the server has no such mark and is sent as a finished turn. The same goes for

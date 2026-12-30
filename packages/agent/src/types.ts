@@ -260,6 +260,14 @@ export interface UIChatMessage {
     url?: string;
     mediaType?: string;
     filename?: string;
+    /** Of a `dynamic-tool` part; other tool parts have the type `tool-<name>`. */
+    toolName?: string;
+    /** Of a text or tool part, as the AI SDK sets it. */
+    state?: string;
+    /** The result of a tool part is not the final one. */
+    preliminary?: boolean;
+    /** The answer to the approval request of a tool part. */
+    approval?: { approved?: boolean };
   }[];
   content?: string;
 }

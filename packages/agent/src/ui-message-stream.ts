@@ -37,6 +37,79 @@ function hasUnfinishedText(message: UIChatMessage): boolean {
   );
 }
 
+type ToolCallOutcome = 'result' | 'error' | 'unknown' | 'rejected';
+
+const TOOL_CALL_NOTES: Record<ToolCallOutcome, string> = {
+  result: 'These tool calls have already run and returned a result',
+  error: 'These tool calls ended with an error',
+  unknown: 'These tool calls were requested, but their result is unknown',
+  rejected: 'These tool calls were rejected and did not run',
+};
+
+/** Undefined for a call that was not complete or still waits for approval. */
+function toolCallOutcome(
+  part: NonNullable<UIChatMessage['parts']>[number],
+): ToolCallOutcome | undefined {
+  switch (part.state) {
+    case 'output-available':
+      return part.preliminary === true ? 'unknown' : 'result';
+    case 'output-error':
+      return 'error';
+    case 'output-denied':
+      return 'rejected';
+    case 'approval-responded':
+      return part.approval?.approved === false ? 'rejected' : 'unknown';
+    case 'input-available':
+      return 'unknown';
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Name the tool calls of an answer that no text follows. Without this, the
+ * request before them looks as if nobody had handled it, and the model can
+ * repeat an action, such as a deletion, at the next message.
+ */
+function openToolCallsNote(message: UIChatMessage): string {
+  if (message.role !== 'assistant') return '';
+  const parts = message.parts ?? [];
+  const lastText = parts
+    .map(part => part.type === 'text' && VISIBLE_TEXT.test(part.text ?? ''))
+    .lastIndexOf(true);
+  const calls = parts.slice(lastText + 1);
+  return Object.entries(TOOL_CALL_NOTES)
+    .flatMap(([outcome, label]) => {
+      const counts = new Map<string, number>();
+      for (const part of calls) {
+        const name = toolNameOf(part);
+        if (name === undefined || toolCallOutcome(part) !== outcome) continue;
+        counts.set(name, (counts.get(name) ?? 0) + 1);
+      }
+      if (counts.size === 0) return [];
+      const names = [...counts].map(([name, count]) =>
+        count > 1 ? `${name} (${count} times)` : name,
+      );
+      return [`[${label}: ${names.join(', ')}]`];
+    })
+    .join(' ');
+}
+
+/** The tool of a part, or undefined for other parts. Clients send the name. */
+function toolNameOf(part: {
+  type: string;
+  toolName?: string;
+}): string | undefined {
+  const name =
+    part.type === 'dynamic-tool'
+      ? (part.toolName ?? '')
+      : part.type.startsWith('tool-')
+        ? part.type.slice('tool-'.length)
+        : undefined;
+  if (name === undefined) return undefined;
+  return /^[\w.:/-]{1,128}$/.test(name) ? name : 'unknown tool';
+}
+
 /** File parts of one UI chat message (AI SDK attachment shape). */
 export function uiChatMessageFileParts(
   message: UIChatMessage,
@@ -187,25 +260,39 @@ const VISIBLE_TEXT = /[^\s\p{Cc}\p{Surrogate}]/u;
  * - a turn has no visible text: Pi drops half surrogate pairs, and Claude
  *   rejects a turn that is blank without them
  *
+ * The note about the tool calls of an answer goes to the user turn after it:
+ * in an answer, the model could take it for a way to call tools.
+ *
  * A "/command" that is the only message also returns `undefined`, so that an
  * attachment note cannot become its argument.
  */
 function toPriorTurns(
-  messages: readonly { role: string; text: string; stopped: boolean }[],
+  messages: readonly {
+    role: string;
+    text: string;
+    note: string;
+    stopped: boolean;
+  }[],
 ): PiPriorTurns | undefined {
   if (
-    messages.at(-2)?.role === 'user' ||
+    messages.filter(({ text }) => text).at(-2)?.role === 'user' ||
     messages.some(message => message.stopped)
   ) {
     return undefined;
   }
   const turns: { role: 'user' | 'assistant'; text: string }[] = [];
+  const notes: string[] = [];
   for (const message of messages) {
     const { role } = message;
     if (role !== 'user' && role !== 'assistant') {
       return undefined;
     }
-    const text = role === 'user' ? message.text.trim() : message.text;
+    const isUser = role === 'user';
+    const text = isUser
+      ? [...notes.splice(0), message.text.trim()].join('\n\n')
+      : message.text;
+    if (message.note) notes.push(message.note);
+    if (!text) continue;
     const previous = turns.at(-1);
     if (previous?.role === role) {
       previous.text += `\n\n${text}`;
@@ -349,9 +436,13 @@ export function uiChatMessagesToRunInput(
     .map((message, messageIndex) => ({
       role: message.role,
       text: describe(message, messageIndex),
+      note: openToolCallsNote(message),
       stopped: hasUnfinishedText(message),
     }))
-    .filter(message => message.text.trim().length > 0);
+    .map(message =>
+      message.text.trim().length > 0 ? message : { ...message, text: '' },
+    )
+    .filter(({ text, note }) => text || note);
   // `last` always has text or a file, so it is never filtered out above.
   const prior = described.slice(0, -1);
   const lastText = uiChatMessageText(last);
@@ -360,7 +451,10 @@ export function uiChatMessagesToRunInput(
   const transcript =
     prior.length > 0
       ? `Conversation so far:\n${prior
-          .map(message => `${speaker[message.role]}: ${message.text}`)
+          .map(
+            ({ role, text, note }) =>
+              `${speaker[role]}: ${[text, note].filter(Boolean).join(' ')}`,
+          )
           .join('\n')}`
       : undefined;
 
