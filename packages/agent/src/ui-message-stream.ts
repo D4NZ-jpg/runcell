@@ -37,15 +37,34 @@ function hasUnfinishedText(message: UIChatMessage): boolean {
   );
 }
 
-/** The states of a tool part whose call has run, or may have. */
-const TOOL_CALL_NOTES: readonly (readonly [string, readonly string[]])[] = [
-  ['The assistant has already finished these tool calls', ['output-available']],
-  ['These tool calls failed', ['output-error']],
-  [
-    'These tool calls were started, but their result is unknown',
-    ['input-available', 'approval-responded'],
-  ],
-];
+type ToolCallOutcome = 'result' | 'error' | 'unknown' | 'rejected';
+
+const TOOL_CALL_NOTES: Record<ToolCallOutcome, string> = {
+  result: 'These tool calls have already run and returned a result',
+  error: 'These tool calls ended with an error',
+  unknown: 'These tool calls were requested, but their result is unknown',
+  rejected: 'These tool calls were rejected and did not run',
+};
+
+/** Undefined for a call that was not complete or still waits for approval. */
+function toolCallOutcome(
+  part: NonNullable<UIChatMessage['parts']>[number],
+): ToolCallOutcome | undefined {
+  switch (part.state) {
+    case 'output-available':
+      return part.preliminary === true ? 'unknown' : 'result';
+    case 'output-error':
+      return 'error';
+    case 'output-denied':
+      return 'rejected';
+    case 'approval-responded':
+      return part.approval?.approved === false ? 'rejected' : 'unknown';
+    case 'input-available':
+      return 'unknown';
+    default:
+      return undefined;
+  }
+}
 
 /**
  * Name the tool calls of an answer that no text follows. Without this, the
@@ -59,19 +78,21 @@ function openToolCallsNote(message: UIChatMessage): string {
     .map(part => part.type === 'text' && VISIBLE_TEXT.test(part.text ?? ''))
     .lastIndexOf(true);
   const calls = parts.slice(lastText + 1);
-  return TOOL_CALL_NOTES.flatMap(([label, states]) => {
-    const counts = new Map<string, number>();
-    for (const part of calls) {
-      const name = toolNameOf(part);
-      if (name === undefined || !states.includes(part.state ?? '')) continue;
-      counts.set(name, (counts.get(name) ?? 0) + 1);
-    }
-    if (counts.size === 0) return [];
-    const names = [...counts].map(([name, count]) =>
-      count > 1 ? `${name} (${count} times)` : name,
-    );
-    return [`[${label}: ${names.join(', ')}]`];
-  }).join(' ');
+  return Object.entries(TOOL_CALL_NOTES)
+    .flatMap(([outcome, label]) => {
+      const counts = new Map<string, number>();
+      for (const part of calls) {
+        const name = toolNameOf(part);
+        if (name === undefined || toolCallOutcome(part) !== outcome) continue;
+        counts.set(name, (counts.get(name) ?? 0) + 1);
+      }
+      if (counts.size === 0) return [];
+      const names = [...counts].map(([name, count]) =>
+        count > 1 ? `${name} (${count} times)` : name,
+      );
+      return [`[${label}: ${names.join(', ')}]`];
+    })
+    .join(' ');
 }
 
 /** The tool of a part, or undefined for other parts. Clients send the name. */

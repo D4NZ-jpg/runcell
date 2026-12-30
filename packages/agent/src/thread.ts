@@ -193,7 +193,7 @@ export function renderThreadContext(
         : '';
     const content =
       message.role === 'agent' && !result && message.content.trim() === ''
-        ? '[The assistant finished this request without a text answer.]'
+        ? '[The turn ended without a text answer. Its outcome is not recorded here.]'
         : message.content;
     return `${speaker}: ${content}${result}`;
   });

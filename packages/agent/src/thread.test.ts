@@ -162,14 +162,14 @@ describe('renderThreadContext', () => {
     );
   });
 
-  it('says that a request without a text answer is finished', () => {
+  it('says that a turn ended without a text answer', () => {
     const context = renderThreadContext([
       { role: 'user', content: 'delete it', createdAt: 't1' },
       { role: 'agent', content: ' ', createdAt: 't2' },
     ]);
     expect(context).toBe(
       'Conversation so far:\nUser: delete it\n' +
-        'Assistant: [The assistant finished this request without a text answer.]',
+        'Assistant: [The turn ended without a text answer. Its outcome is not recorded here.]',
     );
   });
 });

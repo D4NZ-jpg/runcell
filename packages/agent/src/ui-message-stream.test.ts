@@ -915,7 +915,7 @@ describe('uiChatMessagesToRunInput after tool calls', () => {
     state,
   });
   const DONE =
-    '[The assistant has already finished these tool calls: deleteRecords]';
+    '[These tool calls have already run and returned a result: deleteRecords]';
 
   it('says what was done when the answer has no text', () => {
     for (const blank of [[], [text('')], [text(' \n')]]) {
@@ -1001,9 +1001,16 @@ describe('uiChatMessagesToRunInput after tool calls', () => {
         },
         tool('pay', 'output-error'),
         tool('delete', 'input-available'),
-        // These never ran, or say nothing about it.
-        tool('ask', 'approval-requested'),
+        // Only a preliminary result: the final one never arrived.
+        { ...tool('export'), preliminary: true },
+        { ...tool('move', 'approval-responded'), approval: { approved: true } },
+        {
+          ...tool('wipe', 'approval-responded'),
+          approval: { approved: false },
+        },
         tool('no', 'output-denied'),
+        // These did not run.
+        tool('ask', 'approval-requested'),
         tool('half', 'input-streaming'),
         { type: 'tool-stateless' },
       ),
@@ -1011,9 +1018,10 @@ describe('uiChatMessagesToRunInput after tool calls', () => {
     ]);
     expect(prompt).toBe(
       'Conversation so far:\nUser: go\nAssistant: ' +
-        '[The assistant has already finished these tool calls: send (2 times), mcp.save] ' +
-        '[These tool calls failed: pay] ' +
-        '[These tool calls were started, but their result is unknown: delete]' +
+        '[These tool calls have already run and returned a result: send (2 times), mcp.save] ' +
+        '[These tool calls ended with an error: pay] ' +
+        '[These tool calls were requested, but their result is unknown: delete, export, move] ' +
+        '[These tool calls were rejected and did not run: wipe, no]' +
         '\n\nnext',
     );
   });
@@ -1026,7 +1034,7 @@ describe('uiChatMessagesToRunInput after tool calls', () => {
     ]);
     expect(prompt).toBe(
       'Conversation so far:\nUser: go\nAssistant: ' +
-        '[The assistant has already finished these tool calls: unknown tool]\n\nnext',
+        '[These tool calls have already run and returned a result: unknown tool]\n\nnext',
     );
   });
 

@@ -790,7 +790,7 @@ describe('messages history that stays a transcript', () => {
       ],
       'Conversation so far:\nUser: hi\nAssistant: hello\n' +
         'User: delete the old records\n' +
-        'Assistant: [The assistant has already finished these tool calls: deleteRecords]\n\nthanks',
+        'Assistant: [These tool calls have already run and returned a result: deleteRecords]\n\nthanks',
     ],
     [
       'the last answer was aborted before any text',

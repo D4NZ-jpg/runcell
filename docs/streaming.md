@@ -85,7 +85,7 @@ prompt. For durable server-side history, prefer [threads](./threads.md) and
 
 Only the text and attachment paths of earlier messages are sent: reasoning, tool
 calls, and tool results are left out. If no text follows the last tool calls of
-an answer, runcell names those tools and says whether they finished, so that the
+an answer, runcell names those tools and says how the calls ended, so that the
 model does not repeat an action that is already done. It reads this from the tool
 parts in `messages`. With `sendTools: false` the client has none; use
 `'names-only'` for tools that change something, such as a deletion. By default, the whole history is one text
