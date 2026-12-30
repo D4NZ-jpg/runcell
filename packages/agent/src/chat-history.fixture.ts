@@ -58,7 +58,10 @@ export function randomChatHistory(random: () => number): UIChatMessage[] {
       parts.push({ type: 'step-start' }, { type: 'reasoning', text: text() });
     }
     if (role === 'assistant' && random() < 0.3) {
-      parts.push({ type: 'tool-lookup' }, { type: 'dynamic-tool' });
+      parts.push(
+        { type: 'tool-lookup', state: 'output-available' },
+        { type: 'dynamic-tool', toolName: 'other', state: 'output-error' },
+      );
     }
     if (random() < 0.9) parts.push({ type: 'text', text: text() });
     if (random() < 0.15) parts.push({ type: 'text', text: text() });
