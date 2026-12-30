@@ -136,14 +136,16 @@ export function createFakeVercelApi(
       return json({ error: { code: 'failed', message } }, status);
     }
     created += 1;
-    const { name = `sandbox-${created}` } = JSON.parse(body) as {
+    // Parallel creations change `created` during the waits below.
+    const number = created;
+    const { name = `sandbox-${number}` } = JSON.parse(body) as {
       name?: string;
     };
     const session = await createVirtualSandboxProvider().createSession();
     await session.run({ command: `mkdir -p ${quote(behavior.cwd)}` });
     const sandbox: FakeSandbox = {
       name,
-      sessionId: `session${created}`,
+      sessionId: `session${number}`,
       cwd: behavior.cwd,
       session,
     };

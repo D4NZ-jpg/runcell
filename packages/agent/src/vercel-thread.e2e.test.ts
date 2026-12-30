@@ -421,6 +421,8 @@ const VERCEL_SANDBOX = {
   teamId: 'team',
   projectId: 'project',
 } as const;
+/** Creates a sandbox for every run, also when its model calls no tool. */
+const EAGER_SANDBOX = { ...VERCEL_SANDBOX, eagerStart: true } as const;
 
 const echo = ({ prompt }: ModelRequest): Reply => ({ text: `re: ${prompt}` });
 
@@ -460,7 +462,7 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
   }
 
   it('creates a new sandbox for each turn and keeps the conversation', async () => {
-    const { agent, requests } = setup(echo);
+    const { agent, requests } = setup(echo, { sandbox: EAGER_SANDBOX });
     const thread = createThread();
     const ids: string[] = [];
     for (const prompt of ['one', 'two', 'three']) {
@@ -684,10 +686,12 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
   });
 
   it('repairs a later turn in the sandbox of that turn', async () => {
-    const { agent, requests } = setup(request =>
-      request.prompt.startsWith('Call submitResult now')
-        ? { tool: 'submitResult', arguments: { ok: true } }
-        : echo(request),
+    const { agent, requests } = setup(
+      request =>
+        request.prompt.startsWith('Call submitResult now')
+          ? { tool: 'submitResult', arguments: { ok: true } }
+          : echo(request),
+      { sandbox: EAGER_SANDBOX },
     );
     const thread = createThread();
     await agent.run({ prompt: 'one', thread });
@@ -716,6 +720,7 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
         return { error: '401 Unauthorized' };
       },
       {
+        sandbox: EAGER_SANDBOX,
         credentials: [
           { type: 'apiKeys', keys: { anthropic: 'first' } },
           { type: 'apiKeys', keys: { anthropic: 'second' } },
