@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { HarnessV1NetworkSandboxSession } from '@ai-sdk/harness';
 import type { HarnessAgentSandboxCreator } from '@ai-sdk/harness/agent';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
+import { unlessAborted } from './abort.js';
 import { disposeSandboxSession } from './sandbox-handle.js';
 import type { SandboxProvider, VercelSandboxOption } from './sandbox.js';
 
@@ -238,24 +239,4 @@ export function startSandbox({
       await destroyed;
     },
   };
-}
-
-/** Wait for `promise`, or reject with the reason once `signal` aborts. */
-async function unlessAborted<T>(
-  promise: Promise<T>,
-  signal: AbortSignal,
-): Promise<T> {
-  signal.throwIfAborted();
-  let onAbort!: () => void;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      reject(signal.reason as Error);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([promise, aborted]);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
 }

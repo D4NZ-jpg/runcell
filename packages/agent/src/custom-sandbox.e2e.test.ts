@@ -406,6 +406,44 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
     );
   });
 
+  it.each(['createSession', 'resumeSession'] as const)(
+    'gives %s the abort signal and disposes a session that comes after it',
+    async method => {
+      const abort = new AbortController();
+      const stop = new Error('caller left');
+      const signals: (AbortSignal | undefined)[] = [];
+      const destroy = vi.fn(() => Promise.resolve());
+      const provider = customProvider(session =>
+        Object.assign(session, { destroy }),
+      );
+      const open: SandboxProvider['createSession'] = async options => {
+        signals.push(options?.abortSignal);
+        abort.abort(stop);
+        return provider.createSession({ sessionId: 'mine' });
+      };
+      const agent = createAgent({
+        model: 'fake/model',
+        pi: { extensions: [toolCallingProvider([], [])] },
+      });
+      const thread = createThread();
+      await agent.run({ prompt: 'one', thread });
+
+      await expect(
+        agent.run({
+          prompt: 'two',
+          sandbox: {
+            type: 'custom',
+            provider: { ...provider, [method]: open },
+          },
+          signal: abort.signal,
+          ...(method === 'resumeSession' ? { thread, sessionId: 'mine' } : {}),
+        }),
+      ).rejects.toMatchObject({ cause: stop });
+      expect(signals.map(signal => signal?.aborted)).toEqual([true]);
+      expect(destroy).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each([
     ['the first write', 1, 'signal'],
     ['the last write', 3, 'signal'],

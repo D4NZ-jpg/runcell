@@ -351,6 +351,16 @@ In all runs that do not wait before the first request:
   produced text or ran another tool, it rejects with a `TurnError` instead. The
   next run uses the new directory.
 
+A run that waits for its sandbox before the first request also ends at once
+after an abort or `timeoutMs`. If the sandbox is still being created then,
+runcell deletes it once it exists. Keep the process alive until then. If the
+process exits first, for example with `process.exit()`, the sandbox runs and is
+billed until its `timeout`.
+
+With a `sessionId`, runcell does not delete a sandbox whose creation was
+cancelled, because another run could be using it by then. Such a sandbox can run
+until its `timeout`.
+
 ### Custom
 
 Bring your own provider (Docker, E2B, Modal, a pre-created cloud sandbox, …):
