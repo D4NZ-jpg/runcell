@@ -40,6 +40,12 @@ database restarts.
 - Runs on `host`, and on `vercel` sandboxes that start empty, reuse the name of
   their working directory, as virtual sandboxes do since 1.18.0. The path is part
   of the prompt, so the provider's prompt cache now works across these runs.
+- On `custom` and other `vercel` sandboxes, which get a new directory for each
+  run, the path is now at the end of the user message that runcell sends, not in
+  the system prompt. The prompt cache now works there too. `thread.messages` keeps
+  your text as it is. Custom model providers and `before_provider_request` hooks
+  see the changed message. Extensions that change the prompt or the messages can
+  lose this gain; see "Threads" in the docs.
 - When both output streams of a `bash` call are long, each keeps its own end
   within the same total limit. Before, stderr could push out all of stdout.
 - Claude models get the earlier `messages` of a chat as real user and assistant
