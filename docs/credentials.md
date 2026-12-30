@@ -220,15 +220,20 @@ a lockable store. The official Postgres implementation is
 import pg from 'pg';
 import { createPostgresCredentialStore } from '@runcell/postgres-credentials';
 
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+pool.on('error', error => console.error(error));
 const store = createPostgresCredentialStore({
-  pool: new pg.Pool({ connectionString: process.env.DATABASE_URL }),
+  pool,
   encryptionKey: process.env.CREDENTIAL_STORE_SECRET, // optional, at-rest encryption
 });
 ```
 
-It serializes concurrent refreshes across deployments on a Postgres row lock,
-so a rotated token is never clobbered. When the database is unreachable, it
-serves the last blob that the process read (`cacheFallback`, on by default).
+Keep the `error` listener on the pool: `pg` reports a lost idle connection
+there, and without a listener Node.js ends the process.
+
+The store serializes concurrent refreshes across deployments on a Postgres row
+lock, so a rotated token is never clobbered. When the database is unreachable,
+it serves the last blob that the process read (`cacheFallback`, on by default).
 If a rotated token fails to save, the store keeps it and saves it later. To
 store a new login, call `store.replace(key, blob)`.
 For all options (`table`, `ensureTable`, `lockTimeoutMs`, `cacheFallback`,
@@ -253,8 +258,28 @@ A `CredentialStore` implementation receives the current credential blob and
 returns the updated blob when tokens rotate. Pi may read credentials for
 multiple providers in parallel, so concurrent `withLock` calls for the same key
 **must wait in a queue**. Do not reject a call merely because another caller
-holds the lock. Within one process, concurrent reads share a single `withLock`
+holds the lock. Within one run, concurrent reads share a single `withLock`
 call; a write always takes its own.
+
+A store can also offer `readShared(key)`, which returns the blob without keeping
+other readers out, so that parallel runs do not queue for one login. It must
+wait for a `withLock` call in progress for the key, in any process: a provider
+may refuse the old token as soon as a refresh starts. If it returns
+`undefined`, runcell reads again with `withLock`. The Postgres store has it.
+
+A wrapper made with `{ ...store, withLock }` also copies `readShared`, and
+runcell then reads past your `withLock`. If the wrapper changes the key or the
+blob, override `readShared` in the same way, or set `readShared: undefined` to
+read with `withLock` only.
+
+A run with a concurrency limiter, from the agent's `concurrency` or from the
+`limits` of `@runcell/accounts`, does not call `readShared`. It reads with
+`withLock`, also when the limiter is in memory or has its own pool.
+
+Without a limiter, parallel runs on one login no longer wait for each other
+before a request, so a large burst reaches the provider almost at once and can
+get `429` answers. Set `concurrency` or `limits` for large bursts. Those runs
+then read with `withLock` again, one at a time per login.
 
 ```ts
 type StoredCredential =

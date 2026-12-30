@@ -23,7 +23,15 @@ export interface PostgresClient {
     sql: string,
     params?: readonly unknown[],
   ): Promise<{ rows: Record<string, unknown>[] }>;
-  release(): void;
+  /** Return the client to its pool. An error discards the client. */
+  release(error?: Error | boolean): void;
+  /**
+   * With `on` and `removeListener`, as `pg` has them, a connection that breaks
+   * while the client is checked out only fails the call. Without them, the
+   * pool has to handle the client's `error` events itself.
+   */
+  on?(event: 'error', listener: (error: Error) => void): unknown;
+  removeListener?(event: 'error', listener: (error: Error) => void): unknown;
 }
 
 /**
@@ -59,6 +67,11 @@ export interface PostgresCredentialStoreOptions {
    * value only as a last-resort guard against a wedged holder; on expiry
    * the call rejects with an error whose `code` is `55P03`, whether it
    * waited on the row lock or on a call in this process.
+   *
+   * `readShared` sends one statement, so its timeout does not cover a lock on
+   * the whole table, such as a migration's `ALTER TABLE`: the read that is
+   * running waits until the table is free. Set `lock_timeout` on the role or
+   * the connection to limit that wait too.
    */
   lockTimeoutMs?: number;
 
@@ -147,6 +160,13 @@ export function postgresCredentialStoreSql(
  * blob before deciding to refresh. Calls for a key from one process run
  * one at a time in that process, whether they reach the database or not.
  *
+ * Reading: `readShared` takes `SELECT ... FOR KEY SHARE`, which waits for a
+ * `withLock` call in any process but not for other readers. Concurrent reads
+ * of a key in one process share a query that starts after each of them asked,
+ * so they hold one connection and see every blob committed before they asked.
+ * The exception is an outage: the cache can hold an older blob than another
+ * process saved.
+ *
  * Failed saves: a refresh consumes the old refresh token, so a rotated blob
  * that fails to save is kept in memory and saved again as long as the row
  * still holds the blob it replaces. The callback never runs twice.
@@ -172,31 +192,28 @@ export function createPostgresCredentialStore(
   const unsaved = new Map<string, Snapshot>();
   /** The last `withLock` call per key; the next one starts after it. */
   const queues = new Map<string, Promise<unknown>>();
+  /** The read per key that has not started yet; new readers share it. */
+  const nextReads = new Map<
+    string,
+    { previous: Promise<unknown>; blob: Promise<AuthBlob | undefined> }
+  >();
   let ensured: Promise<void> | undefined;
 
   const ensure = async (): Promise<void> => {
     if (!ensureTable) return;
     // Memoize success; reset on failure so a transient outage during
     // startup does not permanently disable the store.
-    ensured ??= (async () => {
-      const client = await pool.connect();
-      try {
-        // `IF NOT EXISTS` is not safe when several processes create the
-        // table at once. The transaction-scoped advisory lock serializes
-        // them and ends at commit, so it also works behind transaction-mode
-        // poolers.
-        await client.query('BEGIN');
-        const [name, schema = null] = table.split('.').reverse();
-        await client.query(SCHEMA_LOCK_SQL, [schema, name]);
-        await client.query(postgresCredentialStoreSql(table));
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => undefined);
-        throw err;
-      } finally {
-        client.release();
-      }
-    })().catch((err: unknown) => {
+    ensured ??= withClient(pool, async client => {
+      // `IF NOT EXISTS` is not safe when several processes create the
+      // table at once. The transaction-scoped advisory lock serializes
+      // them and ends at commit, so it also works behind transaction-mode
+      // poolers.
+      await client.query('BEGIN');
+      const [name, schema = null] = table.split('.').reverse();
+      await client.query(SCHEMA_LOCK_SQL, [schema, name]);
+      await client.query(postgresCredentialStoreSql(table));
+      await client.query('COMMIT');
+    }).catch((err: unknown) => {
       ensured = undefined;
       throw err;
     });
@@ -206,10 +223,11 @@ export function createPostgresCredentialStore(
   const transaction = async <T>(
     timeoutMs: number,
     body: (client: PostgresClient) => Promise<T>,
+    onConnected?: () => void,
   ): Promise<T> => {
     await ensure();
-    const client = await pool.connect();
-    try {
+    return withClient(pool, async client => {
+      onConnected?.();
       await client.query('BEGIN');
       if (timeoutMs > 0) {
         // `SET LOCAL` cannot take a parameter; the value is a validated
@@ -221,12 +239,7 @@ export function createPostgresCredentialStore(
       const result = await body(client);
       await client.query('COMMIT');
       return result;
-    } catch (err) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw err;
-    } finally {
-      client.release();
-    }
+    });
   };
 
   const lockRow = async (
@@ -264,6 +277,7 @@ export function createPostgresCredentialStore(
     key: string,
     fn: CredentialUpdate<T>,
     timeoutMs = lockTimeoutMs,
+    onConnected?: () => void,
   ): Promise<T> => {
     const { result, snapshot, saved } = await transaction(
       timeoutMs,
@@ -296,6 +310,7 @@ export function createPostgresCredentialStore(
           saved: pending,
         };
       },
+      onConnected,
     );
     if (unsaved.get(key) === saved) unsaved.delete(key);
     cache.set(key, snapshot);
@@ -356,6 +371,22 @@ export function createPostgresCredentialStore(
     });
   };
 
+  /** Make the next call for `key` wait for `previous` and `call`. */
+  const enqueue = (
+    key: string,
+    previous: Promise<unknown>,
+    call: Promise<unknown>,
+  ): void => {
+    // A waiter that gave up must not let the next one overtake the holder.
+    const tail = previous
+      .then(() => call)
+      .catch(() => undefined)
+      .then(() => {
+        if (queues.get(key) === tail) queues.delete(key);
+      });
+    queues.set(key, tail);
+  };
+
   /**
    * Run `task` after the previous call for `key` in this process has
    * settled, so two calls never refresh with the same token: a call whose
@@ -365,31 +396,34 @@ export function createPostgresCredentialStore(
   const queued = <T>(key: string, task: () => Promise<T>): Promise<T> => {
     const previous = queues.get(key) ?? Promise.resolve();
     const call = turn(key, previous).then(task);
-    // A waiter that gave up must not let the next one overtake the holder.
-    const tail = previous
-      .then(() => call)
-      .catch(() => undefined)
-      .then(() => {
-        if (queues.get(key) === tail) queues.delete(key);
-      });
-    queues.set(key, tail);
+    enqueue(key, previous, call);
     return call;
   };
 
   const attempt = async <T>(
     key: string,
     fn: CredentialUpdate<T>,
+    isRetry = false,
   ): Promise<T> => {
-    const call: { started: boolean; finished?: { result: T } } = {
-      started: false,
-    };
+    const call: {
+      connected: boolean;
+      started: boolean;
+      finished?: { result: T };
+    } = { connected: false, started: false };
     try {
-      return await locked(key, async current => {
-        call.started = true;
-        const update = await fn(current);
-        call.finished = update;
-        return update;
-      });
+      return await locked(
+        key,
+        async current => {
+          call.started = true;
+          const update = await fn(current);
+          call.finished = update;
+          return update;
+        },
+        lockTimeoutMs,
+        () => {
+          call.connected = true;
+        },
+      );
     } catch (err) {
       const outage = cacheFallback && isUnavailableError(err);
       if (call.finished !== undefined) {
@@ -398,26 +432,89 @@ export function createPostgresCredentialStore(
         throw err;
       }
       if (call.started || !outage || !cache.has(key)) throw err;
+      // Perhaps only this connection broke, and the process that holds the
+      // lock is using the cached refresh token. A new connection waits for it.
+      if (call.connected && !isRetry) return attempt(key, fn, true);
       return offline(key, fn);
+    }
+  };
+
+  /** Whether the cache can stand in for the database after `err`. */
+  const isCovered = (key: string, err: unknown): boolean =>
+    cacheFallback && isUnavailableError(err) && cache.has(key);
+
+  /**
+   * Reach the database before joining the queue, so that calls during an
+   * outage fail together instead of one connect timeout each. The connection
+   * is not kept: a queued call must not hold one, or the retry of a failed
+   * save could wait for the pool forever. Returns `false` when the call has
+   * to run on the cache.
+   */
+  const reach = async (key: string): Promise<boolean> => {
+    try {
+      await ensure();
+      (await pool.connect()).release();
+      return true;
+    } catch (err) {
+      if (!isCovered(key, err)) throw err;
+      return false;
+    }
+  };
+
+  /** Read the row in one statement, without keeping other readers out. */
+  const readRow = async (key: string): Promise<AuthBlob | undefined> => {
+    // The exclusive lock also saves the rotated blob.
+    if (unsaved.has(key)) return attempt(key, keepBlob);
+    const cached = cache.get(key);
+    try {
+      const { rows } = await withClient(pool, async client => {
+        const select = () =>
+          client.query(sharedReadSql(quotedTable, lockTimeoutMs), [key]);
+        try {
+          return await select();
+        } catch (err) {
+          // Under `REPEATABLE READ`, a read that waited for a refresh fails.
+          // The next one sees the new blob.
+          if ((err as { code?: unknown } | null)?.code !== '40001') throw err;
+          // The application may have returned the client inside a transaction.
+          await client.query('ROLLBACK');
+          return select();
+        }
+      });
+      if (rows.length === 0) return undefined;
+      const stored = rows[0].blob ?? null;
+      const blob = await readStoredBlob(stored, cipher);
+      // `replace` does not queue, so it may have cached a newer blob.
+      if (cache.get(key) === cached) cache.set(key, { stored, blob });
+      return blob;
+    } catch (err) {
+      if (!isCovered(key, err)) throw err;
+      return offline(key, keepBlob);
     }
   };
 
   return {
     async withLock<T>(key: string, fn: CredentialUpdate<T>): Promise<T> {
-      try {
-        // Reach the database before joining the queue, so that calls during
-        // an outage fail together instead of one connect timeout each. The
-        // connection is not kept: a queued call must not hold one, or the
-        // retry of a failed save could wait for the pool forever.
-        await ensure();
-        (await pool.connect()).release();
-      } catch (err) {
-        if (!cacheFallback || !isUnavailableError(err) || !cache.has(key)) {
-          throw err;
-        }
-        return queued(key, () => offline(key, fn));
+      const task = (await reach(key)) ? attempt : offline;
+      return queued(key, () => task(key, fn));
+    },
+
+    async readShared(key) {
+      if (!(await reach(key))) return queued(key, () => offline(key, keepBlob));
+      let next = nextReads.get(key);
+      if (!next) {
+        const previous = queues.get(key) ?? Promise.resolve();
+        const blob = previous.then(() => {
+          nextReads.delete(key);
+          return readRow(key);
+        });
+        enqueue(key, previous, blob);
+        next = { previous, blob };
+        nextReads.set(key, next);
       }
-      return queued(key, () => attempt(key, fn));
+      // Each caller has its own timeout, also when it shares the read.
+      await turn(key, next.previous);
+      return next.blob;
     },
 
     async replace(key, blob, { overwriteUnreadable = false } = {}) {
@@ -450,6 +547,24 @@ const SCHEMA_LOCK_SQL = `SELECT pg_advisory_xact_lock(hashtext(
   'runcell-credentials-schema:' || coalesce($1::name, current_schema()) || '.' || $2::name
 ))`;
 
+/**
+ * Reads a row under `FOR KEY SHARE`. The settings end with the statement.
+ * Without `synchronous_commit = off` every reader holds its lock until the
+ * commit is on disk, and a steady stream of readers can keep a refresh
+ * waiting for many seconds. The commit writes nothing but the lock, so a
+ * crash loses nothing.
+ */
+function sharedReadSql(quotedTable: string, timeoutMs: number): string {
+  const settings = [`set_config('synchronous_commit', 'off', true)`];
+  if (timeoutMs > 0) {
+    settings.push(
+      `set_config('lock_timeout', '${Math.floor(timeoutMs)}ms', true)`,
+    );
+  }
+  return `WITH settings AS (SELECT ${settings.join(', ')})
+SELECT c.blob FROM settings, ${quotedTable} AS c WHERE c.key = $1 FOR KEY SHARE OF c`;
+}
+
 /** Waits before each attempt to save a rotated blob again. */
 const SAVE_RETRY_DELAYS_MS = [0, 250, 1000];
 const SAVE_LOCK_TIMEOUT_MS = 5000;
@@ -457,6 +572,10 @@ const SAVE_LOCK_TIMEOUT_MS = 5000;
 type CredentialUpdate<T> = (
   current: AuthBlob | undefined,
 ) => Promise<{ result: T; next?: AuthBlob }>;
+
+/** An update that only reads the blob. */
+const keepBlob: CredentialUpdate<AuthBlob | undefined> = current =>
+  Promise.resolve({ result: current });
 
 /**
  * A blob and the row value it belongs to. For an unsaved blob, `stored` is
@@ -652,6 +771,35 @@ function isUnavailableError(err: unknown): boolean {
     return typeof message === 'string' && UNAVAILABLE_MESSAGES.has(message);
   }
   return UNAVAILABLE_CODES.has(code) || code.startsWith('08');
+}
+
+/**
+ * Run `run` on a client of the pool, and roll back when it fails. The pool
+ * does not listen for errors of a client that is checked out. Without a
+ * listener, a connection that breaks would end the process.
+ */
+async function withClient<T>(
+  pool: PostgresPool,
+  run: (client: PostgresClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  let broken: Error | undefined;
+  const onError = (error: Error) => {
+    broken ??= error;
+  };
+  // A listener that cannot be removed would stay on the pooled client.
+  if (client.removeListener) client.on?.('error', onError);
+  try {
+    return await run(client);
+  } catch (error) {
+    // Fails on a broken connection, also before the client reports the error.
+    await client.query('ROLLBACK').catch(onError);
+    throw error;
+  } finally {
+    client.removeListener?.('error', onError);
+    // With an error, the pool discards the client.
+    client.release(broken);
+  }
 }
 
 function quoteIdentifier(table: string): string {

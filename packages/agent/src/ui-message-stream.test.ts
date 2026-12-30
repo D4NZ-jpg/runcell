@@ -8,7 +8,11 @@ import {
   uiChatMessageText,
   uiMessageChunksToResponse,
 } from './ui-message-stream.js';
-import type { UIChatMessage, UIMessageChunk } from './types.js';
+import type {
+  UIChatMessage,
+  UIMessageChunk,
+  UIMessageStreamOptions,
+} from './types.js';
 import { uiChatMessageAttachments } from './index.js';
 
 const usage: RunUsage = {
@@ -403,6 +407,47 @@ describe('createUIMessageChunkConverter', () => {
     ]);
   });
 
+  it('leaves out only the page images of readPdfPages, unless it is listed as true', () => {
+    const image = { type: 'image', data: 'AAAA', mediaType: 'image/png' };
+    const output = Object.freeze([{ type: 'text', text: 'page 1' }, image]);
+    const outputs = (options?: UIMessageStreamOptions) => {
+      const converter = createUIMessageChunkConverter(options);
+      return ['readPdfPages', 'screenshot'].map(toolName =>
+        converter
+          .handlePart({
+            type: 'tool-result',
+            toolCallId: toolName,
+            toolName,
+            output,
+          })
+          .flatMap(chunk =>
+            chunk.type === 'tool-output-available' ? [chunk.output] : [],
+          ),
+      );
+    };
+    const withoutImage = [
+      { type: 'text', text: 'page 1' },
+      { type: 'text', text: 'Page image not sent [image/png] (3 bytes)' },
+    ];
+
+    for (const options of [
+      undefined,
+      { sendTools: true },
+      { sendTools: { screenshot: true } },
+    ]) {
+      expect(outputs(options)).toEqual([[withoutImage], [output]]);
+    }
+    expect(outputs({ sendTools: { readPdfPages: true } })).toEqual([
+      [output],
+      [output],
+    ]);
+    expect(outputs({ sendTools: 'names-only' })).toEqual([[null], [null]]);
+    expect(outputs({ sendTools: { readPdfPages: false } })).toEqual([
+      [],
+      [output],
+    ]);
+  });
+
   it('hides tool activity entirely with sendTools false', () => {
     const converter = createUIMessageChunkConverter({ sendTools: false });
     const chunks = [
@@ -460,7 +505,11 @@ describe('uiChatMessagesToRunInput', () => {
       uiChatMessagesToRunInput([
         { role: 'user', parts: [{ type: 'text', text: 'hello' }] },
       ]),
-    ).toEqual({ prompt: 'hello', files: [] });
+    ).toEqual({
+      prompt: 'hello',
+      files: [],
+      priorTurns: { turns: [], prompt: 'hello' },
+    });
   });
 
   it('replays prior turns as conversation context', () => {
@@ -748,6 +797,105 @@ describe('uiChatMessagesToRunInput', () => {
       second.files.map(file => file.path),
     );
     expect(second.prompt).toContain('[attached: attachments/attachment-1.pdf]');
+  });
+});
+
+describe('uiChatMessagesToRunInput priorTurns', () => {
+  const text = (role: UIChatMessage['role'], value: string): UIChatMessage => ({
+    role,
+    parts: [{ type: 'text', text: value }],
+  });
+
+  it('joins neighboring messages with the same role', () => {
+    expect(
+      uiChatMessagesToRunInput([
+        text('user', 'one'),
+        text('user', 'two'),
+        text('assistant', 'a'),
+        text('assistant', 'b'),
+        text('user', 'three'),
+      ]).priorTurns,
+    ).toEqual({
+      turns: [
+        { role: 'user', text: 'one\n\ntwo' },
+        { role: 'assistant', text: 'a\n\nb' },
+      ],
+      prompt: 'three',
+    });
+  });
+
+  it('keeps only text from assistant messages, like the transcript', () => {
+    expect(
+      uiChatMessagesToRunInput([
+        text('user', 'weather?'),
+        {
+          role: 'assistant',
+          parts: [
+            { type: 'reasoning', text: 'secret thought' },
+            { type: 'text', text: 'Checking. ' },
+            {
+              type: 'tool-weather',
+              toolCallId: 't1',
+              state: 'output-available',
+              input: { city: 'Oslo' },
+              output: { celsius: 4 },
+            } as { type: string },
+            { type: 'text', text: 'It is 4 degrees.' },
+          ],
+        },
+        text('user', 'thanks'),
+      ]).priorTurns?.turns[1],
+    ).toEqual({ role: 'assistant', text: 'Checking. It is 4 degrees.' });
+  });
+
+  it('skips messages without content', () => {
+    expect(
+      uiChatMessagesToRunInput([
+        { role: 'assistant', parts: [{ type: 'tool-weather' }] },
+        { role: 'system', content: '  ' },
+        text('user', 'one'),
+        { role: 'assistant', parts: [] },
+        text('user', 'two'),
+        text('assistant', 'a'),
+        text('user', 'three'),
+      ]).priorTurns,
+    ).toEqual({
+      turns: [
+        { role: 'user', text: 'one\n\ntwo' },
+        { role: 'assistant', text: 'a' },
+      ],
+      prompt: 'three',
+    });
+  });
+
+  it.each<[string, UIChatMessage[]]>([
+    ['starts with an assistant message', [text('assistant', 'welcome')]],
+    [
+      'contains a system message',
+      [text('user', 'q'), text('system', 'rules'), text('assistant', 'a')],
+    ],
+    [
+      'contains an unknown role',
+      [text('user', 'q'), text('tool' as 'user', 'out')],
+    ],
+    ['has no answer', [text('user', 'q'), text('assistant', '')]],
+    [
+      'ends with an unanswered message',
+      [text('user', 'q'), text('assistant', 'a'), text('user', 'r')],
+    ],
+    [
+      'ends with an answer that only used a tool',
+      [
+        text('user', 'q'),
+        text('assistant', 'a'),
+        text('user', 'r'),
+        { role: 'assistant', parts: [{ type: 'tool-weather' }] },
+      ],
+    ],
+  ])('is absent when the history %s', (_name, history) => {
+    expect(
+      uiChatMessagesToRunInput([...history, text('user', 'go')]),
+    ).not.toHaveProperty('priorTurns');
   });
 });
 

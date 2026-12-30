@@ -18,12 +18,23 @@ const agent = createAgent({
 });
 
 export async function POST(req: Request): Promise<Response> {
-  const { messages } = await req.json();
+  const { tenantId } = await requireUser(req); // your own authentication
+  const { id, messages } = await req.json();
   return agent
-    .stream({ messages, signal: req.signal })
+    .stream({
+      messages,
+      conversationId: `${tenantId}:${id}`,
+      signal: req.signal,
+    })
     .toUIMessageStreamResponse();
 }
 ```
+
+`useChatRuntime` sends the thread's id as `id` with every request. Pass it as
+[`conversationId`](../api.md#conversation-cache-identity) so that the provider
+can reuse its prompt cache for the earlier turns of the chat. The browser
+controls `id`, so put a tenant or user id from your own authentication in front
+of it. If you customize the request body, keep sending the chat id.
 
 ## Frontend
 
@@ -61,7 +72,8 @@ export function Chat() {
   into the run workspace under `attachments/`, and the agent reads them with
   its file tools. With the optional peers `pdfjs-dist` and `@napi-rs/canvas`
   installed, PDF attachments get a built-in `readPdfPages` tool that renders
-  pages as images the model can view. See
+  pages as images the model can view. The browser gets a short text instead
+  of the images unless you set `sendTools: { readPdfPages: true }`. See
   [messages input](../streaming.md#zero-glue-chat-frontends) for limits.
 
 ## Controlling what crosses the wire
@@ -71,11 +83,13 @@ of what the UI renders. Redaction therefore happens server-side, on the
 response:
 
 ```ts
-return agent.stream({ messages }).toUIMessageStreamResponse({
-  sendReasoning: false,
-  sendTools: { queryBilling: false, weather: 'names-only' },
-  onError: () => 'Something went wrong.',
-});
+return agent
+  .stream({ messages, signal: req.signal })
+  .toUIMessageStreamResponse({
+    sendReasoning: false,
+    sendTools: { queryBilling: false, weather: 'names-only' },
+    onError: () => 'Something went wrong.',
+  });
 ```
 
 See [wire-level controls](../streaming.md#wire-level-controls) for the full

@@ -139,6 +139,11 @@ export type EngineEvent = PiEngineEvent;
  * throwing callback is swallowed and never affects the run.
  */
 export interface AgentEvents {
+  /**
+   * A text delta. With this callback, a run without a `schema` fails when the
+   * provider connection drops after text. Without it, `run()` repeats the
+   * request.
+   */
   onText?: (text: string) => void;
   onToolCall?: (call: ToolCallEvent) => void;
   onToolResult?: (result: ToolResultEvent) => void;
@@ -193,6 +198,15 @@ export interface PiOptions {
    * An integer from 1 to 2147483647. Defaults to Pi's own idle timeout.
    */
   httpIdleTimeoutMs?: number;
+  /**
+   * Keep the full content of old tool results in a thread's continuation.
+   * Defaults to `true`. After Pi compacts a conversation, the model no longer
+   * sees the tool results before the compaction. With `false`, runcell
+   * replaces the large ones with a short marker, so long threads stay small.
+   * This is permanent: a replaced result is gone for good, and `true` does not
+   * bring it back. Keep the default when an extension reads old tool results.
+   */
+  keepCompactedToolResults?: boolean;
 }
 
 /**
@@ -262,8 +276,9 @@ export interface RunOptionsBase<W extends string = string> {
   /**
    * A UI chat history in the AI SDK `UIMessage` shape (as POSTed by
    * `useChat` and assistant-ui's `useChatRuntime`). The last message must be
-   * a user message; it becomes the prompt, and earlier user/assistant turns
-   * are replayed as conversation context. Provide either `messages` or
+   * a user message; it becomes the prompt. Earlier messages are sent before it
+   * as a text transcript, or to Claude as real turns when that is possible (not
+   * with a `schema` or a `system` message, for example). Provide either `messages` or
    * `prompt`, not both. Cannot be combined with `thread`: use `prompt` for
    * the new turn when continuing a thread.
    */
@@ -297,7 +312,12 @@ export interface RunOptionsBase<W extends string = string> {
   thread?: Thread;
   /** Per-run lifecycle callbacks, invoked in addition to the agent-level ones. */
   events?: AgentEvents;
-  /** Resume a previous session by id. */
+  /**
+   * Id for this run's session and sandbox. With a `thread` that has a stored
+   * continuation, the run resumes the sandbox with this id. On Vercel, it
+   * creates an empty one if that sandbox no longer exists. Use one id for one
+   * run at a time.
+   */
   sessionId?: string;
   /** Abort signal to cancel the run. */
   signal?: AbortSignal;
@@ -439,6 +459,10 @@ export interface UIMessageStreamOptions {
    * payloads and generic error text, so the UI shows which tool ran but
    * not its data; `false` hides tool activity entirely. A record applies a policy per tool name
    * (`true`, `'names-only'`, or `false`); unlisted tools default to `true`.
+   *
+   * The page images of the built-in `readPdfPages` tool are replaced by a
+   * short text, because chat clients post tool outputs back on every later
+   * turn. List the tool to send them: `{ readPdfPages: true }`.
    */
   sendTools?: boolean | 'names-only' | Record<string, boolean | 'names-only'>;
   /**

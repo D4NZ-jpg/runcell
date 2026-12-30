@@ -1,3 +1,4 @@
+import { createPostgresConcurrencyLimiter } from '@runcell/postgres-concurrency';
 import { describe, expect, it } from 'vitest';
 import { poolOf, setup } from './testing.fixture.js';
 
@@ -151,5 +152,85 @@ describe('stats', () => {
       { active: 1, startedLastMinute: 1 },
     ]);
     await limiter?.release(held);
+  });
+
+  it('equals the stats of each limiter, in two queries', async () => {
+    const limits = {
+      maxConcurrent: 4,
+      workloads: { chat: {}, batch: { maxConcurrent: 1 } },
+      defaultWorkload: 'chat' as const,
+    };
+    const { accounts, actor, counts, pool, seed, sql, tables } = setup({
+      limits,
+    });
+    await seed(12);
+    const idOf = (n: number) => `account-seed-${n}`;
+    await accounts.pause(idOf(2), {
+      actor,
+      until: new Date(Date.now() + 60_000),
+    });
+    await accounts.setLimits(idOf(3), { maxConcurrent: 2 }, { actor });
+    await accounts.disable(idOf(4), { actor, reason: 'test' });
+
+    // Entries in every state, live and expired, also of a workload that is
+    // not configured here. Accounts 11 and 12 never ran.
+    const pick = <T>(values: readonly T[]) =>
+      values[Math.floor(Math.random() * values.length)];
+    const entries = Array.from({ length: 400 }, (_, index) => ({
+      id: `entry-${index}`,
+      limiter: `account:${idOf(1 + Math.floor(Math.random() * 10))}`,
+      workload: pick(['chat', 'batch', 'gone']),
+      state: pick(['granted', 'waiting', 'expired']),
+      wait: pick([null, -60, 60]),
+      heartbeat: pick([-60, 60]),
+      lease: pick([null, -60, 60]),
+    }));
+    const prefix = tables.concurrencyTablePrefix;
+    await sql.query(
+      `INSERT INTO "${prefix}_entries" (id, limiter, workload, state,
+         wait_deadline, heartbeat_expires_at, lease_expires_at,
+         request_id, run_id, root_run_id)
+       SELECT id, limiter, workload, state, now() + wait * interval '1 second',
+         now() + heartbeat * interval '1 second',
+         now() + lease * interval '1 second', id, id, id
+       FROM jsonb_to_recordset($1::jsonb) AS entry (id text, limiter text,
+         workload text, state text, wait int, heartbeat int, lease int)`,
+      [JSON.stringify(entries)],
+    );
+    // Its entries stay behind.
+    await accounts.disable(idOf(5), { actor, reason: 'test' });
+    await accounts.remove(idOf(5), { actor, confirm: 'seed-5' });
+
+    counts.reset();
+    const stats = await accounts.stats();
+    expect(counts.queries).toBe(2);
+
+    expect(stats.map(({ id }) => id).sort()).toEqual(
+      [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12].map(idOf).sort(),
+    );
+    for (const { id, active, queued, workloads } of stats) {
+      const limiter = createPostgresConcurrencyLimiter({
+        ...limits,
+        name: `account:${id}`,
+        db: pool,
+        tablePrefix: prefix,
+        ensureSchema: false,
+      });
+      expect({ active, queued, workloads }).toEqual(await limiter.stats());
+    }
+    expect(stats.some(({ active }) => active)).toBe(true);
+    expect(stats.some(({ queued }) => queued)).toBe(true);
+  });
+
+  it('runs one query without limits or accounts', async () => {
+    const unlimited = setup();
+    await unlimited.seed(3);
+    const empty = setup({ limits: { maxConcurrent: 1 } });
+    await empty.accounts.list();
+    for (const { accounts, counts } of [unlimited, empty]) {
+      counts.reset();
+      await accounts.stats();
+      expect(counts.queries).toBe(1);
+    }
   });
 });

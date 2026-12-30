@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { gunzipSync } from 'node:zlib';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -63,9 +64,12 @@ afterEach(async () => {
 
 async function startProvider() {
   const requests: { body: string }[] = [];
-  const script: { answers: Answer[]; onRequest?: (() => void) | undefined } = {
-    answers: [],
-  };
+  const script: {
+    answers: Answer[];
+    onRequest?: (() => void) | undefined;
+    /** The size of the request that the model reports. */
+    promptTokens: number;
+  } = { answers: [], promptTokens: 7 };
   const chunk = (delta: object, finishReason: string | null = null) =>
     `data: ${JSON.stringify({
       id: 'chunk',
@@ -75,7 +79,11 @@ async function startProvider() {
       choices: [{ index: 0, delta, finish_reason: finishReason }],
       ...(finishReason
         ? {
-            usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 },
+            usage: {
+              prompt_tokens: script.promptTokens,
+              completion_tokens: 3,
+              total_tokens: script.promptTokens + 3,
+            },
           }
         : {}),
     })}\n\n`;
@@ -182,6 +190,7 @@ function createTestAgent(options: Partial<AgentOptions> = {}) {
     sandbox: settings,
     ...options,
     pi: {
+      ...options.pi,
       extensions: [provider.extension, ...(options.pi?.extensions ?? [])],
     },
   });
@@ -419,6 +428,50 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     expect(api.calls).toEqual(firstTurn);
     expect(api.calls.filter(call => call.endsWith('/fs/write'))).toEqual([]);
   });
+
+  it.each<[string, boolean | undefined]>([
+    ['by default', undefined],
+    ['with true', true],
+    ['only with false', false],
+  ])(
+    'removes old tool results after a compaction: %s',
+    async (_, keepCompactedToolResults) => {
+      await warmUp();
+      const size = 60_000;
+      const agent = createTestAgent({
+        pi: { keepCompactedToolResults },
+        tools: {
+          big: {
+            description: 'Return a lot of text.',
+            schema: z.object({ turn: z.number() }),
+            execute: ({ turn }) => `${turn} `.repeat(size).slice(0, size),
+          },
+        },
+      });
+      const thread = createThread();
+      for (const turn of [1, 2, 3, 4]) {
+        // Turn 3 fills the context window, so Pi compacts the conversation.
+        provider.script.promptTokens = turn === 3 ? 95_000 : 7;
+        provider.script.answers = [
+          [{ name: 'big', arguments: { turn } }],
+          `answer ${turn}`,
+        ];
+        await agent.run({ prompt: `turn ${turn}`, thread });
+      }
+
+      const journal = gunzipSync(
+        Buffer.from(thread.toJSON().continuation?.journalGz ?? '', 'base64'),
+      ).toString();
+      expect(journal).toContain('\n{"type":"compaction"');
+      // No sandbox got the journal, so this is the direct hand-over.
+      expect(api.calls.filter(call => call.endsWith('/fs/write'))).toEqual([]);
+      const isKept = keepCompactedToolResults !== false;
+      expect(journal.includes('1 '.repeat(size / 2))).toBe(isKept);
+      expect(
+        journal.includes('[runcell removed this tool result after compaction'),
+      ).toBe(!isKept);
+    },
+  );
 
   it('shows extension hooks the same workspace', async () => {
     const seen: string[] = [];
