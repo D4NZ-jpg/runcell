@@ -26,6 +26,8 @@ export interface VercelApiBehavior {
   callMs: number;
   /** The default working directory of new sandboxes. */
   cwd: string;
+  /** Change a command before it runs, for example to make it fail. */
+  editCommand?: ((command: string) => string) | undefined;
   /** Answer a call only when the returned promise resolves. */
   hold?: ((call: string) => Promise<unknown> | undefined) | undefined;
   /** Answer the creation with this error. */
@@ -171,7 +173,7 @@ export function createFakeVercelApi(
         ? (args[1] ?? '')
         : [input.command, ...args].map(quote).join(' ');
     const result = await sandbox.session.run({
-      command,
+      command: behavior.editCommand?.(command) ?? command,
       workingDirectory: input.cwd ?? sandbox.cwd,
       ...(input.env ? { env: input.env } : {}),
       ...(signal ? { abortSignal: signal } : {}),

@@ -76,6 +76,7 @@ import { assertSafeWorkspacePath } from './paths.js';
 import {
   createSandboxProvider,
   fileCallLimitsFor,
+  ownWorkingDirectory,
   predictableWorkDirCheck,
   resolveSandboxConfig,
   type FileCallLimits,
@@ -830,12 +831,13 @@ async function runAttemptInWorkDir({
     fileCallLimits,
     stopGrepEarly,
     workingDirectoryKey: directoryKey,
+    ownWorkingDirectory: ownDirectory,
     eagerStart = false,
   } = resolveRunSandbox({ config, runOptions, workDirName });
   const expectedDirectory =
     directoryKey === undefined
       ? undefined
-      : knownWorkingDirectory(directoryKey);
+      : (knownWorkingDirectory(directoryKey) ?? ownDirectory);
 
   // A thread carries its own compressed journal, so it can resume the exact
   // conversation in any sandbox. Without one, or with one whose bytes no
@@ -989,6 +991,10 @@ async function runAttemptInWorkDir({
       provider: sandboxProvider,
       sessionId,
       workingDirectory: expectedDirectory,
+      ownWorkDir:
+        workDirName !== undefined && expectedDirectory === ownDirectory
+          ? path.posix.join(expectedDirectory, workDirName)
+          : undefined,
       eager: eagerStart,
       abortSignal: runOptions.signal,
       onWorkingDirectory: directory => {
@@ -2013,6 +2019,8 @@ export function resolveRunSandbox({
    * this run, so that its workspace starts empty even with a snapshot.
    */
   workingDirectoryKey?: string | undefined;
+  /** Where runcell puts the workspace without asking such a sandbox. */
+  ownWorkingDirectory?: string | undefined;
   /** Whether such a sandbox is created before anything needs it. */
   eagerStart?: boolean;
 } {
@@ -2040,6 +2048,7 @@ export function resolveRunSandbox({
     ...(sandboxConfig.type === 'vercel' && runOptions.sessionId === undefined
       ? {
           workingDirectoryKey: workingDirectoryKey(sandboxConfig),
+          ownWorkingDirectory: ownWorkingDirectory(sandboxConfig),
           eagerStart: sandboxConfig.eagerStart === true,
         }
       : {}),

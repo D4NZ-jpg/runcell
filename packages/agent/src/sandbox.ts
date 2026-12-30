@@ -432,6 +432,31 @@ export function predictableWorkDirCheck(
   }
 }
 
+/**
+ * The images of Vercel that make `/vercel`, give it to the user of the sandbox
+ * and let that user run `sudo` without a password. Not the `al-` tags, where
+ * root owns it. A digest does not say which of the two it is.
+ */
+const VERCEL_HOME_IMAGE =
+  /^vercel\/sandbox\/(?:universal|ubuntu|node|python|arch)(?::(?!al-)[\w.-]+)?$/;
+
+/**
+ * The directory in which runcell makes the work directory of a run without
+ * asking the sandbox for its default one, or nothing if only the sandbox can
+ * tell a directory that its user can write to. A `runtime` names an image with
+ * `/vercel` or one without, depending on the version of `@vercel/sandbox`.
+ */
+export function ownWorkingDirectory(
+  config: VercelSandboxOption,
+): string | undefined {
+  const { image = 'vercel/sandbox/universal', runtime } = config;
+  return startsEmpty(config) &&
+    runtime === undefined &&
+    VERCEL_HOME_IMAGE.test(image)
+    ? '/vercel'
+    : undefined;
+}
+
 function startsEmpty(config: VercelSandboxOption): boolean {
   const { image } = config;
   return (

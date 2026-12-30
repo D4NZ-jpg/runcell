@@ -193,13 +193,25 @@ async function startProvider() {
 
 let provider: Awaited<ReturnType<typeof startProvider>>;
 let api: FakeVercelApi;
-let settings: { type: 'vercel'; networkId: string; eagerStart?: boolean };
+let settings: {
+  type: 'vercel';
+  networkId: string;
+  runtime?: string;
+  eagerStart?: boolean;
+};
 let settingsCount = 0;
 
-/** A process knows no working directory for settings it has not used yet. */
+/**
+ * A process knows no working directory for settings it has not used yet. With a
+ * `runtime`, it has to ask a sandbox for it.
+ */
 function useNewSettings() {
   settingsCount += 1;
-  settings = { ...api.option, networkId: `network-${settingsCount}` };
+  settings = {
+    ...api.option,
+    networkId: `network-${settingsCount}`,
+    runtime: 'node24',
+  };
 }
 
 /** Create the sandboxes of this test with their runs, not at the first use. */
@@ -1453,6 +1465,145 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       expect(error).toBeInstanceOf(Error);
       expect(provider.requests).toHaveLength(0);
       expect(api.calls).toEqual([]);
+    });
+  });
+
+  describe('whose directory runcell chooses', () => {
+    beforeEach(() => {
+      // The default image.
+      delete settings.runtime;
+    });
+
+    const files = [
+      { path: 'AGENTS.md', text: 'Be brief.' },
+      {
+        path: '.agents/skills/s1/SKILL.md',
+        text: '---\nname: s1\ndescription: one\n---\nbody-4711',
+      },
+      { path: 'data/a.txt', text: 'seeded' },
+    ];
+    const tool = (name: string, args: Record<string, unknown>): ToolCall[] => [
+      { name, arguments: args },
+    ];
+
+    it('is not created by the first run of a process that needs none', async () => {
+      api.behavior.failCreate = { status: 401, message: 'Unauthorized' };
+      const { result } = await observe(createTestAgent(), {
+        prompt: 'go',
+        files,
+      });
+
+      expect(result?.text).toBe('done');
+      expect(provider.requests[0]?.body).toContain('/vercel/pi_workspace');
+      expect(api.calls).toEqual([]);
+    });
+
+    it.each(['/vercel', '/vercel/sandbox', '/app'])(
+      'works the same when the sandbox starts in %s',
+      async cwd => {
+        api.behavior.cwd = cwd;
+        const agent = createTestAgent();
+        const thread = createThread();
+        const bodies: string[][] = [];
+        // The first run of the settings, a later one, and two turns of a thread.
+        for (const options of [{}, {}, { thread }, { thread }]) {
+          provider.requests.length = 0;
+          provider.script.answers = [
+            bash('pwd; cat data/a.txt'),
+            tool('read', { file_path: 'data/a.txt' }),
+            tool('read', { file_path: '.agents/skills/s1/SKILL.md' }),
+            tool('write', { file_path: 'out/b.txt', content: 'one two' }),
+            tool('edit', {
+              file_path: 'out/b.txt',
+              old_string: 'two',
+              new_string: '2',
+            }),
+            tool('grep', { pattern: 'seed' }),
+            'finished',
+          ];
+          const { result, error } = await observe(agent, {
+            prompt: 'go',
+            files,
+            ...options,
+          });
+
+          expect(error).toBeUndefined();
+          expect(result?.text).toBe('finished');
+          expect(
+            result?.files.map(({ path, bytes }) => [
+              path,
+              Buffer.from(bytes).toString('utf8'),
+            ]),
+          ).toEqual([['out/b.txt', 'one 2']]);
+          bodies.push(comparableBodies());
+        }
+
+        const [first = [], second = [], ...turns] = bodies;
+        const last = first.at(-1) ?? '';
+        expect(first[0]).toContain('Be brief.');
+        expect(first[0]).toContain('/.agents/skills/s1/SKILL.md');
+        expect(last).toMatch(/\/vercel\/pi_workspace\\nseeded/);
+        expect(last).toContain('body-4711');
+        expect(last).toContain('data/a.txt:1:seeded');
+        const system = (body = '{}') =>
+          (JSON.parse(body) as { messages: unknown[] }).messages[0];
+        // Same prompt prefix, so that provider caches work.
+        expect(second).toEqual(first);
+        expect(system(turns[1]?.[0])).toEqual(system(turns[0]?.[0]));
+        expect(turns[1]?.[0]).toContain('body-4711');
+        expect(api.createdCount()).toBe(4);
+        expect(api.sandboxes.size).toBe(0);
+      },
+    );
+
+    it('adds no command when the sandbox starts in that directory', async () => {
+      const commands: Record<string, number> = {};
+      for (const cwd of ['/vercel', '/app']) {
+        api.behavior.cwd = cwd;
+        api.calls.length = 0;
+        provider.script.answers = [bash('echo ok'), 'done'];
+        await createTestAgent().run({ prompt: 'go' });
+        commands[cwd] = api.calls.filter(call => call === COMMAND).length;
+      }
+      expect(commands).toEqual({ '/vercel': 2, '/app': 3 });
+    });
+
+    const SUDO = 'chown() { true; }; sudo() { eval "$2 $3 $4"; }; ';
+
+    /** The user cannot write to `/vercel`, and has `sudo` or not. */
+    function denyParent(hasSudo: boolean) {
+      api.behavior.cwd = '/app';
+      api.behavior.editCommand = command =>
+        command.includes('sudo -n mkdir')
+          ? `${hasSudo ? SUDO : ''}${command.replace('mkdir', 'false')}`
+          : command;
+    }
+
+    it('takes a directory that only root can make', async () => {
+      denyParent(true);
+      provider.script.answers = [bash('pwd; echo x > a.txt; cat a.txt')];
+      const { result, error } = await observe(createTestAgent(), {
+        prompt: 'go',
+      });
+
+      expect(error).toBeUndefined();
+      expect(result?.text).toBe('done');
+      expect(provider.requests[1]?.body).toContain('/vercel/pi_workspace\\nx');
+      expect(api.createdCount()).toBe(1);
+    });
+
+    it('starts again, and remembers it, without a usable directory', async () => {
+      denyParent(false);
+      provider.script.answers = [bash('pwd'), bash('pwd'), 'done', bash('pwd')];
+      const agent = createTestAgent();
+      for (const created of [2, 3]) {
+        const { result, error } = await observe(agent, { prompt: 'go' });
+        expect(error).toBeUndefined();
+        expect(result?.text).toBe('done');
+        expect(provider.requests.at(-1)?.body).toContain('/app/pi_workspace');
+        expect(api.createdCount()).toBe(created);
+      }
+      expect(api.sandboxes.size).toBe(0);
     });
   });
 

@@ -33,6 +33,7 @@ describe('startSandbox', () => {
       },
       sessionId: 'id',
       workingDirectory: '/root',
+      ownWorkDir: undefined,
       eager,
       abortSignal: undefined,
       onWorkingDirectory: () => undefined,

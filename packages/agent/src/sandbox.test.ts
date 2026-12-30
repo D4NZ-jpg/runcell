@@ -19,6 +19,7 @@ import { createSandbox } from './sandbox-handle.js';
 import {
   createSandboxProvider,
   fileCallLimitsFor,
+  ownWorkingDirectory,
   readProcParents,
   resolveSandboxConfig,
   type HostSandboxOption,
@@ -955,6 +956,35 @@ describe('host sandbox command paths in a root without /workspace', () => {
     expect(expected.length).toBeGreaterThan(0);
 
     await expect(printed(rootDir, form, env)).resolves.toEqual(expected);
+  });
+});
+
+describe('ownWorkingDirectory', () => {
+  it.each([
+    {},
+    { image: 'vercel/sandbox/universal' },
+    { image: 'vercel/sandbox/node:24' },
+    { image: 'vercel/sandbox/python:3.14' },
+    { image: 'vercel/sandbox/arch:latest' },
+  ])('chooses /vercel with %j', settings => {
+    expect(ownWorkingDirectory({ type: 'vercel', ...settings })).toBe(
+      '/vercel',
+    );
+  });
+
+  it.each([
+    { runtime: 'node24' },
+    { image: 'vercel/sandbox/node:al-24' },
+    { image: 'vercel/sandbox/node@sha256:0123' },
+    { image: 'vercel/sandbox/future:1' },
+    { image: 'team/app' },
+    { source: { type: 'snapshot', snapshotId: 'x' } },
+    { template: {} },
+    { mounts: {} },
+  ])('asks the sandbox with %j', settings => {
+    expect(ownWorkingDirectory({ type: 'vercel', ...settings })).toBe(
+      undefined,
+    );
   });
 });
 
