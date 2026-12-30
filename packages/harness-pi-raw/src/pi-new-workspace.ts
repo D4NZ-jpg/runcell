@@ -23,6 +23,12 @@ export interface PiNewWorkspace {
     toolCallId: string,
     abortSignal: AbortSignal | undefined,
   ) => Promise<void>;
+  /**
+   * Called when the model begins to write a call to a builtin tool, so that the
+   * sandbox can start before the call is complete. Not called when an extension
+   * could still block the call.
+   */
+  readonly expectSandbox?: () => void;
   /** Takes the Pi journal, which then does not go through the sandbox. */
   readonly saveJournal: (journal: Uint8Array) => void;
 }

@@ -908,6 +908,9 @@ async function runAttemptInWorkDir({
               waitingToolCalls.add(toolCallId);
               await startingSandbox?.settled(abortSignal);
             },
+            expectSandbox: () => {
+              startingSandbox?.start();
+            },
             saveJournal: journal => {
               savedJournal = journal;
             },

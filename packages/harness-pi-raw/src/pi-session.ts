@@ -39,7 +39,12 @@ import {
   engineObservation,
   type PiEngineEvent,
 } from './pi-telemetry';
-import { getPiTerminalError, parseNativeEvent } from './pi-events';
+import {
+  getPiTerminalError,
+  parseNativeEvent,
+  streamedToolName,
+  type PiSessionEvent,
+} from './pi-events';
 import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
 import type { PiFileMutations } from './pi-file-mutations';
@@ -1327,6 +1332,9 @@ export async function createPiSession(
       if (!translatorState) return;
       const event = parseNativeEvent(rawEvent);
       if (!event) return;
+      if (newWorkspace?.expectSandbox && callsBuiltinTool(event)) {
+        newWorkspace.expectSandbox();
+      }
       if (event.type === 'tool_execution_end' && event.toolCallId) {
         dropUnusedEarlyToolResult(event.toolCallId);
       }
@@ -1360,6 +1368,17 @@ export async function createPiSession(
         failDuplicateToolCall(event.toolCallId);
       }
     });
+  }
+
+  /** Whether the model is writing a builtin call that no extension can block. */
+  function callsBuiltinTool(event: PiSessionEvent): boolean {
+    const name = streamedToolName(event);
+    return (
+      PI_NATIVE_BUILTIN_NAMES.some(builtin => builtin === name) &&
+      !resourceLoader
+        .getExtensions()
+        .extensions.some(({ handlers }) => handlers.get('tool_call')?.length)
+    );
   }
 
   /** Whether `model` gains from real turns and no extension code can miss them. */

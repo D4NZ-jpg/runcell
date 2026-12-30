@@ -3,6 +3,7 @@ import {
   extractAssistantText,
   getPiTerminalError,
   parseNativeEvent,
+  streamedToolName,
 } from './pi-events';
 
 describe('parseNativeEvent', () => {
@@ -20,6 +21,29 @@ describe('parseNativeEvent', () => {
     expect(parseNativeEvent(null)).toBeUndefined();
     expect(parseNativeEvent({})).toBeUndefined();
     expect(parseNativeEvent({ type: 42 })).toBeUndefined();
+  });
+});
+
+describe('streamedToolName', () => {
+  const update = (type: string, contentIndex: number) => ({
+    type: 'message_update',
+    assistantMessageEvent: { type, contentIndex },
+    message: {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'x' }, { type: 'toolCall', name: 'bash' }],
+    },
+  });
+
+  it('names the tool of a call that is being written', () => {
+    expect(streamedToolName(update('toolcall_start', 1))).toBe('bash');
+    expect(streamedToolName(update('toolcall_delta', 1))).toBe('bash');
+  });
+
+  it('ignores text, unknown parts and other events', () => {
+    expect(streamedToolName(update('text_delta', 1))).toBeUndefined();
+    expect(streamedToolName(update('toolcall_start', 0))).toBeUndefined();
+    expect(streamedToolName(update('toolcall_start', 7))).toBeUndefined();
+    expect(streamedToolName({ type: 'tool_execution_start' })).toBeUndefined();
   });
 });
 

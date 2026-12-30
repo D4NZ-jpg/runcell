@@ -37,7 +37,13 @@ const SILENCE = Symbol('silence');
 
 /** One answer of the model. `status` refuses the request. */
 type Answer =
-  string | ToolCall[] | { status: number } | typeof ENDLESS | typeof SILENCE;
+  | string
+  | ToolCall[]
+  | { status: number }
+  // The name of the tool, then its arguments when the promise resolves.
+  | { call: ToolCall; until: Promise<unknown> }
+  | typeof ENDLESS
+  | typeof SILENCE;
 
 /** A promise that the test resolves when something has happened. */
 function createSignal() {
@@ -101,6 +107,24 @@ async function startProvider() {
         await sleep(25);
       }
       res.end(chunk({}, 'stop') + 'data: [DONE]\n\n');
+      return;
+    }
+    if (typeof answer === 'object' && 'call' in answer) {
+      const { call, until } = answer;
+      const part = (fields: object, text: string) =>
+        chunk({
+          role: 'assistant',
+          tool_calls: [
+            { index: 0, ...fields, function: { ...fields, arguments: text } },
+          ],
+        });
+      const text = JSON.stringify(call.arguments);
+      const head = { id: `call-${id}-0`, type: 'function', name: call.name };
+      res.write(part(head, text.slice(0, 1)));
+      await until;
+      res.end(
+        part({}, text.slice(1)) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n',
+      );
       return;
     }
     const delta =
@@ -730,6 +754,78 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
         expect(api.sandboxes.size).toBe(0);
       });
       expect(api.calls.at(-1)).toBe(DELETE);
+    });
+  });
+
+  describe('while the model writes a call that needs it', () => {
+    const [call] = bash('echo ran-$((40+2))') as [ToolCall];
+
+    it('starts before the call is complete', async () => {
+      await warmUp();
+      const creation = createSignal();
+      api.behavior.hold = request => {
+        if (request === CREATE) creation.send();
+        return undefined;
+      };
+      provider.script.answers = [{ call, until: creation.sent }, 'done'];
+      const { result, error } = await observe(createTestAgent(), {
+        prompt: 'go',
+        timeoutMs: 20_000,
+      });
+
+      expect(error).toBeUndefined();
+      expect(result?.text).toBe('done');
+      expect(provider.requests[1]?.body).toContain('ran-42');
+      expect(api.calls.filter(request => request === CREATE)).toHaveLength(1);
+      expect(api.sandboxes.size).toBe(0);
+    });
+
+    it('ends the run when it fails, although the call is not complete', async () => {
+      await warmUp({ failCreate: { status: 400, message: 'quota exceeded' } });
+      const never = createSignal();
+      provider.script.answers = [{ call, until: never.sent }];
+      const thread = createThread();
+      const before = JSON.stringify(thread);
+      const { error } = await observe(createTestAgent(), {
+        prompt: 'go',
+        thread,
+        timeoutMs: 20_000,
+      });
+
+      expect((error as TurnError).message).toMatch(/sandbox did not start/);
+      expect(JSON.stringify(thread)).toBe(before);
+    });
+
+    it('does not start for tools on the host', async () => {
+      await warmUp();
+      const note = {
+        description: 'note',
+        schema: z.object({}),
+        execute: () => 'noted',
+      };
+      provider.script.answers = [
+        { call: { name: 'note', arguments: {} }, until: sleep(100) },
+        'done',
+      ];
+      const agent = createTestAgent({ tools: { note } });
+      const { result } = await observe(agent, { prompt: 'go' });
+
+      expect(result?.text).toBe('done');
+      expect(api.calls).toEqual([]);
+    });
+
+    it('waits for an extension that can block the call', async () => {
+      await warmUp();
+      const gate: ExtensionFactory = pi => {
+        pi.on('tool_call', () => ({ block: true, reason: 'not allowed' }));
+      };
+      provider.script.answers = [{ call, until: sleep(100) }, 'done'];
+      const agent = createTestAgent({ pi: { extensions: [gate] } });
+      const { result } = await observe(agent, { prompt: 'go' });
+
+      expect(result?.text).toBe('done');
+      expect(provider.requests[1]?.body).toContain('not allowed');
+      expect(api.calls).toEqual([]);
     });
   });
 

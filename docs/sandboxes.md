@@ -298,7 +298,9 @@ runcell creates the Vercel sandbox when a tool first needs it, once per run. A
 run that only answers with text, submits a result, or uses your own `tools`
 creates none, and Vercel bills nothing for it. The first tool that uses the
 sandbox (`bash`, `read`, `write`, `edit`, `grep`, `find` or `ls`) waits until it
-is created and your `files` are written. The `timeout` of a `bash` call starts
+is created and your `files` are written. The creation already starts when the
+model begins to write the call, unless a Pi extension has a `tool_call` hook,
+which could block it. The `timeout` of a `bash` call starts
 after that wait; `timeoutMs` of the run includes it.
 
 This needs the default working directory of the sandbox, which only Vercel
