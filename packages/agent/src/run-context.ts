@@ -138,6 +138,10 @@ export function createRunContext({
         ? signals[0]
         : AbortSignal.any(signals);
 
+  // Only a tool call of the parent starts a child, so the model has answered.
+  // A parent without a limiter does not record that itself.
+  if (parent) parent.lineage.isStarted = true;
+
   return {
     context: {
       runId,

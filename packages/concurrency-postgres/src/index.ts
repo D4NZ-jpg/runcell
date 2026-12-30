@@ -15,7 +15,11 @@ import {
   type ResolvedConcurrencyLimits,
 } from 'runcell/concurrency';
 import { createBatcher } from './batch.js';
-import { limiterStatements, type NewEntry } from './statements.js';
+import {
+  COUNT_KEY_PREFIX,
+  limiterStatements,
+  type NewEntry,
+} from './statements.js';
 
 /**
  * The subset of a Postgres client this limiter needs. `pg.PoolClient`
@@ -275,6 +279,11 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   const name = options.name;
   if (typeof name !== 'string' || name.length === 0) {
     throw new ConcurrencyConfigError('"name" must be a non-empty string.');
+  }
+  if (name.startsWith(COUNT_KEY_PREFIX)) {
+    throw new ConcurrencyConfigError(
+      `"name" must not start with "${COUNT_KEY_PREFIX}".`,
+    );
   }
   const prefix = options.tablePrefix ?? DEFAULT_PREFIX;
   const t = tables(prefix);

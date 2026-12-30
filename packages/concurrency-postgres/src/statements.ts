@@ -65,9 +65,10 @@ export interface NewEntry {
  * The key of the row in the table of the limiters that counts, by workload, how
  * many slots started runs got since the workload last started a new run. It is
  * read and written under the limiter's row lock. No other statement and no
- * older version uses it.
+ * older version uses it. No limiter can have a name with this prefix.
  */
-const countKey = (name: string): string => `runcell:started-in-a-row:${name}`;
+const countKey = (name: string): string => `${COUNT_KEY_PREFIX}${name}`;
+export const COUNT_KEY_PREFIX = 'runcell:started-in-a-row:';
 
 /** After how many slots in a row for started runs a new run gets one. */
 const MAX_STARTED_IN_A_ROW = 9;

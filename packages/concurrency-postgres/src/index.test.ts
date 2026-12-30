@@ -577,9 +577,12 @@ describe('createPostgresConcurrencyLimiter', () => {
     expect(() =>
       limiter({ maxConcurrent: 1 }, { tablePrefix: 'bad-name' }),
     ).toThrow(ConcurrencyConfigError);
-    expect(() => limiter({ maxConcurrent: 1 }, { name: '' })).toThrow(
-      ConcurrencyConfigError,
-    );
+    // The second name is the key of the row in which the limiter "a" counts.
+    for (const name of ['', 'runcell:started-in-a-row:a']) {
+      expect(() => limiter({ maxConcurrent: 1 }, { name })).toThrow(
+        ConcurrencyConfigError,
+      );
+    }
     expect(() =>
       limiter(
         { maxConcurrent: 1 },

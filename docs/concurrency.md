@@ -347,10 +347,13 @@ run DDL, apply `postgresConcurrencySchemaSql()` as a migration and pass
 `ensureSchema: false`.
 
 Use the same `queueOrder` on all workers. The limits do not include it, so you can
-change it in a rolling deploy without a new `name`. While workers with and
-without `'started-first'` run together, started runs of the workers that have it
-go before all others of the same priority, and slots that the other workers give
-do not count for the limit of nine in a row.
+change it in a rolling deploy without a new `name`. Finish that deploy quickly:
+while workers with and without `'started-first'` run together, started runs of
+the workers that have it go before all others of the same priority, and slots that
+the other workers give do not count for the limit of nine in a row. Until all
+workers have the option, a new run can therefore wait without a limit. If you
+cannot accept that, use a new `name` for the workers with the new order. The old
+and the new name then each allow `maxConcurrent` requests during the deploy.
 
 ### Change the limits
 
