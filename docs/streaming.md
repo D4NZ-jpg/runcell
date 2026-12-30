@@ -228,6 +228,19 @@ See [Files, tools, and events](./files-tools-events.md) for the full list.
 If the run fails, `textStream` still ends normally and `result` rejects with
 the same failure object delivered to `onError`. Handle errors where you `await
 result`; a `try`/`catch` around only the `for await` loop is not enough.
+
+When the connection to the provider drops in the middle of an answer, the text
+that already streamed cannot be taken back. A run whose text is read, through
+`stream()` or `onText`, then fails instead of repeating the request. A `run()`
+without `onText` repeats the request, and the new answer replaces the partial
+text. A run with a `schema` repeats the request in both cases,
+because its result is the submitted value; the partial text is not in
+`result.text`, but a text stream shows it before the new answer.
+
+Pi extensions do not change this. They receive the partial text, then its
+`message_end` with `stopReason: 'error'`, and then the new message. An extension
+that forwards text to a user must discard the partial text at that point.
+
 Use `getRunUsage(error)` to discover reconciled token and cost usage on
 failures after a session starts, and the usage of retried attempts on a
 credential or extension failure raised after a credential fallback. Option

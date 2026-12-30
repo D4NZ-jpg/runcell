@@ -207,6 +207,9 @@ with `maxConcurrentFileCalls` above 1, runcell reads changed files back while th
 model goes on. There, `onFileChange` and the tool results after it can arrive
 later than the text and tool calls that follow them.
 
+`onText` also decides what happens when the provider connection drops in the
+middle of an answer: see [streaming errors](./streaming.md#errors).
+
 ### Output limits of the builtin tools
 
 The builtin `read` and `bash` tools return at most 2000 lines or 50 KB per call,
@@ -257,6 +260,9 @@ this boundary.
 
 - `type: 'retry'`: `phase` (`scheduled` or `finished`), `source` (`turn` or
   `summary`), and available `attempt`, `maxAttempts`, `delayMs`, and `success`.
+  A `scheduled` retry is not always sent: when the connection drops after text
+  that `stream()` or `onText` has already passed on, `finished` follows with
+  `success: false`.
 - `type: 'compaction'`: `phase` (`start` or `end`), `reason` (`manual`,
   `threshold`, or `overflow`), and available `aborted`, `willRetry`, and
   `tokensBefore`.

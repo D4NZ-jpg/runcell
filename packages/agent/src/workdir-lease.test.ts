@@ -3,7 +3,8 @@
  * extension registers a scripted in-process provider, so the prompt, the tools,
  * the sandbox, and the process-wide `fs` routing are the ones production uses.
  */
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import fs from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,7 +14,11 @@ import type { ExtensionFactory } from '@local/harness-pi-raw';
 import { createAgent } from './create-agent.js';
 import { createPatchedJustBashSandboxSession } from './just-bash-env.js';
 import { createSandbox, createVirtualSandbox } from './sandbox-handle.js';
-import { createSandboxProvider, type SandboxProvider } from './sandbox.js';
+import {
+  createSandboxProvider,
+  predictableWorkDirCheck,
+  type SandboxProvider,
+} from './sandbox.js';
 import { createThread, threadFromJSON, type ThreadState } from './thread.js';
 import { leaseThreadWorkDir, leaseWorkDir } from './workdir-lease.js';
 
@@ -277,6 +282,56 @@ describe('leaseWorkDir', () => {
   });
 });
 
+describe('names that are taken in the sandbox', () => {
+  it('skips them', () => {
+    const lease = leaseWorkDir(undefined, name => name === 'pi_workspace');
+    expect(lease.name).toBe('pi_workspace-2');
+    lease.release();
+    const stored = 'pi_0123456789abcdef';
+    const thread = leaseThreadWorkDir(stored, name => name === stored);
+    expect(thread.name).toMatch(/^pi_[0-9a-f]{16}$/);
+    expect(thread.name).not.toBe(stored);
+    thread.release();
+  });
+
+  it.each([
+    [{ type: 'host', rootDir: '/no/root', isolation: 'external' }, true],
+    [{ type: 'vercel', runtime: 'node24' }, true],
+    [{ type: 'vercel', source: { type: 'snapshot', snapshotId: 's' } }, false],
+    [{ type: 'vercel', source: { type: 'git', url: 'u' } }, false],
+    [{ type: 'vercel', mounts: { '/vercel/sandbox/data': {} } }, false],
+    [{ type: 'vercel', image: 'vercel/sandbox/node:24' }, true],
+    [{ type: 'vercel', image: 'my-repo:v1' }, false],
+    [{ type: 'vercel', image: 'other/vercel/sandbox/node:24' }, false],
+    [{ type: 'vercel', image: 'vcr.vercel.com/my-team/app/repo:v1' }, false],
+    [{ type: 'vercel', template: { identity: 't' } }, false],
+    [{ type: 'vercel', image: 'vercel/sandbox/node:24', template: {} }, false],
+  ] as const)('%j can use a predictable name: %s', (config, expected) => {
+    expect(predictableWorkDirCheck(config) !== undefined).toBe(expected);
+  });
+
+  it.each([
+    [
+      { type: 'host', rootDir: '/no/root', isolation: 'external' },
+      ['/no/root/pi_workspace', '/workspace/pi_workspace'],
+    ],
+    [{ type: 'vercel' }, ['/vercel/sandbox/pi_workspace']],
+  ] as const)('looks for them on this host for %j', (config, paths) => {
+    for (const existing of paths) {
+      const exists = vi
+        .spyOn(fs, 'existsSync')
+        .mockImplementation(file => file === existing);
+      try {
+        const isTaken = predictableWorkDirCheck(config);
+        expect(isTaken?.('pi_workspace')).toBe(true);
+        expect(isTaken?.('pi_workspace-2')).toBe(false);
+      } finally {
+        exists.mockRestore();
+      }
+    }
+  });
+});
+
 describe('leaseThreadWorkDir', () => {
   const stored = 'pi_0123456789abcdef';
 
@@ -442,7 +497,7 @@ describe('stable working directory', { timeout: 60_000 }, () => {
     expect(ownedAgain).toBe(owned);
   });
 
-  it('keeps session-named directories for host sandboxes', async () => {
+  it('gives sequential runs in a host root one directory', async () => {
     const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-workdir-'));
     try {
       const { agent, cwds } = setup(done, {
@@ -450,9 +505,10 @@ describe('stable working directory', { timeout: 60_000 }, () => {
       });
       await agent.run({ prompt: 'one' });
       await agent.run({ prompt: 'two' });
-      const [first, second] = cwds();
-      expect(first).toMatch(/\/pi-[0-9a-f-]{36}$/);
-      expect(second).not.toBe(first);
+      expect(cwds()).toEqual([
+        '/workspace/pi_workspace',
+        '/workspace/pi_workspace',
+      ]);
     } finally {
       await rm(rootDir, { recursive: true, force: true });
     }
@@ -980,6 +1036,88 @@ describe('thread working directory', { timeout: 60_000 }, () => {
     },
   );
 
+  it('keeps an extension tool that outlives its host run away from the next root', async () => {
+    const base = await mkdtemp(path.join(tmpdir(), 'runcell-workdir-'));
+    const root = async (name: string) => {
+      const rootDir = path.join(base, name);
+      await mkdir(rootDir);
+      await writeFile(path.join(rootDir, 'AGENTS.md'), `rules of ${name}`);
+      return { type: 'host', rootDir, isolation: 'external' } as const;
+    };
+    try {
+      const first = await root('first');
+      const second = await root('second');
+      // An aborted host run waits for its tools. A run that cannot read back a
+      // changed file ends at once, while the other tool of the batch runs on.
+      await writeFile(path.join(first.rootDir, 'changed.txt'), '', {
+        mode: 0o200,
+      });
+      const nextRunIsLive = deferred();
+      const lateToolFinished = deferred();
+      const lateCalls: string[] = [];
+      const requests: ProviderRequest[] = [];
+      const extension: ExtensionFactory = pi => {
+        pi.registerTool({
+          name: 'stubborn',
+          label: 'Stubborn',
+          description: 'Uses the workspace late, whatever the signal says.',
+          parameters: { type: 'object', properties: {} } as never,
+          execute: async (_id, _params, _signal, _update, ctx) => {
+            const file = path.join(ctx.cwd, 'AGENTS.md');
+            await nextRunIsLive.promise;
+            for (const call of [
+              () => readFile(file, 'utf8'),
+              () => writeFile(file, 'late rules').then(() => 'written'),
+            ]) {
+              lateCalls.push(await call().catch(() => 'no workspace'));
+            }
+            lateToolFinished.resolve();
+            return { content: [{ type: 'text', text: 'late' }], details: {} };
+          },
+        });
+      };
+      const agent = createAgent({
+        model: 'fake/model',
+        pi: {
+          extensions: [
+            fakeProvider(requests, async ({ prompt }) => {
+              if (prompt === 'first') {
+                return {
+                  tools: [
+                    { tool: 'stubborn', arguments: {} },
+                    {
+                      tool: 'write',
+                      arguments: { file_path: 'changed.txt', content: 'x' },
+                    },
+                  ],
+                };
+              }
+              nextRunIsLive.resolve();
+              await lateToolFinished.promise;
+              return { text: 'done' };
+            }),
+            extension,
+          ],
+        },
+      });
+      await expect(
+        agent.run({ prompt: 'first', sandbox: first }),
+      ).rejects.toThrow('EACCES');
+      await agent.run({ prompt: 'second', sandbox: second });
+      expect(lateCalls).toEqual(['no workspace', 'no workspace']);
+      expect(requests.map(request => request.cwd)).toEqual([
+        '/workspace/pi_workspace',
+        '/workspace/pi_workspace-2',
+      ]);
+      // The name is free again once the tool has returned.
+      await vi.waitFor(() => {
+        expect(leasedNames()).toEqual([]);
+      });
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
   it('keeps the name when a corrupt journal falls back to replay', async () => {
     const { agent, cwds, requests } = setup(echo);
     const thread = createThread();
@@ -1037,7 +1175,7 @@ describe('thread working directory', { timeout: 60_000 }, () => {
     expect(requests.at(-1)?.cwd).toBe(requests[0]?.cwd);
   });
 
-  it('keeps a new session-named directory per turn for host sandboxes', async () => {
+  it('keeps the name of a thread in a host root', async () => {
     const rootDir = await mkdtemp(path.join(tmpdir(), 'runcell-workdir-'));
     try {
       const { agent, cwds } = setup(echo, {
@@ -1047,10 +1185,9 @@ describe('thread working directory', { timeout: 60_000 }, () => {
       await agent.run({ prompt: 'one', thread });
       await agent.run({ prompt: 'two', thread });
       const [first, second] = cwds();
-      expect(first).toMatch(/\/pi-[0-9a-f-]{36}$/);
-      expect(second).toMatch(/\/pi-[0-9a-f-]{36}$/);
-      expect(second).not.toBe(first);
-      expect(thread.toJSON().continuation?.workDir).toBeUndefined();
+      expect(first).toMatch(/^\/workspace\/pi_[0-9a-f]{16}$/);
+      expect(second).toBe(first);
+      expect(`/workspace/${thread.toJSON().continuation?.workDir}`).toBe(first);
     } finally {
       await rm(rootDir, { recursive: true, force: true });
     }

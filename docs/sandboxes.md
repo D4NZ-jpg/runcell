@@ -254,6 +254,14 @@ paths, globs and variables (`"/workspace/a"`, `/workspace/*.md`,
 the working directory. Virtual paths in `env` values are rewritten the same
 way; `rootDir` in command output is shown as `/workspace`.
 
+The model works in a directory such as `/workspace/pi_workspace`, which is
+another name for `rootDir`: runcell does not create it. If `rootDir` has an
+entry of that name, the run uses a different one. runcell rewrites the path in
+commands and `env` values, but not inside script files: a script that contains
+it can write to a real `/workspace/pi_workspace` on the host, which runs of
+other processes and with another `rootDir` can share. Use relative paths in
+scripts.
+
 Cancelling a command (an abort signal, a tool timeout, or `kill()`) ends the
 shell and the processes it started: `SIGTERM` first, then `SIGKILL` two
 seconds later for anything still running; a process that exits right after
@@ -320,6 +328,26 @@ it; see [Events](./files-tools-events.md#events).
 `maxConcurrentFileCalls` does not limit the tool calls of the model or the
 number of runs on a handle. Both can call one session several times at once, also
 with a limit of 1.
+
+### Workspace directory names
+
+Runs in `virtual` and `host` mode reuse the name of their workspace directory,
+so that the system prompt stays the same and provider prompt caches work. So do
+runs on a `vercel` sandbox that starts empty: without `source`, `template` or
+`mounts`, and without an `image` of your own. Runs that are live at the same
+time in one process always have different names. Other `vercel` sandboxes and
+`custom` ones get a new directory for each run, unless you pass a `sessionId`
+or a sandbox handle.
+
+For Pi extensions this means:
+
+- `ctx.cwd` does not identify a sandbox or a `rootDir`: a later run can have the
+  same path for other files. Do not use it as the key of state that outlives the
+  run.
+- Code that still runs after its run has ended, such as a timer, can reach the
+  project files (`AGENTS.md`, `.pi`, `.agents`) of a later run under the old
+  path. Stop it in a `session_shutdown` handler. While a tool call is still
+  running, runcell does not reuse the name.
 
 ## Using runcell with Next.js and other bundlers
 

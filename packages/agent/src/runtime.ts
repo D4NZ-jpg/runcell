@@ -75,8 +75,10 @@ import { assertSafeWorkspacePath } from './paths.js';
 import {
   createSandboxProvider,
   fileCallLimitsFor,
+  predictableWorkDirCheck,
   resolveSandboxConfig,
   type FileCallLimits,
+  type SandboxConfig,
   type SandboxProvider,
 } from './sandbox.js';
 import {
@@ -553,7 +555,8 @@ function loadHarnessAgent(): Promise<HarnessAgentModule> {
 async function runWithHarness(
   input: RuntimeRunInput & AttemptInput,
 ): Promise<RunResult<unknown>> {
-  if (!canUseStableWorkDir(input)) {
+  const isTaken = stableWorkDirCheck(input);
+  if (!isTaken) {
     return runAttemptInWorkDir(input);
   }
   // Released here, after the attempt has disposed its session and sandbox, so
@@ -562,8 +565,11 @@ async function runWithHarness(
   // stays leased until the tool returns.
   const { thread, conversationId } = input.runOptions;
   const lease = thread
-    ? leaseThreadWorkDir(getThreadInternals(thread)?.continuation?.workDir)
-    : leaseWorkDir(conversationId);
+    ? leaseThreadWorkDir(
+        getThreadInternals(thread)?.continuation?.workDir,
+        isTaken,
+      )
+    : leaseWorkDir(conversationId, isTaken);
   let adapterSession: object | undefined;
   try {
     return await runAttemptInWorkDir({
@@ -585,23 +591,21 @@ async function runWithHarness(
 }
 
 /**
- * Whether a run can use a predictable working directory. Only the built-in
- * virtual sandbox guarantees a new, empty filesystem for each run. A `host`
- * root is shared, a `vercel` sandbox can start from a snapshot that already
- * contains the directory, and a `custom` provider can do either. Explicit
- * session ids keep the directory named after their session.
+ * The check for names a run cannot use as its predictable working directory,
+ * or nothing if it needs a directory of its own. Explicit session ids and
+ * sandbox handles keep the directory named after their session.
  */
-function canUseStableWorkDir({ config, runOptions }: RuntimeRunInput): boolean {
-  if (runOptions.sessionId !== undefined) {
-    return false;
+function stableWorkDirCheck({
+  config,
+  runOptions,
+}: RuntimeRunInput): ((name: string) => boolean) | undefined {
+  if (
+    runOptions.sessionId !== undefined ||
+    getSandboxInternals(runOptions.sandbox)
+  ) {
+    return undefined;
   }
-  const sandbox: unknown = runOptions.sandbox ?? config.sandbox;
-  return (
-    sandbox === 'virtual' ||
-    (typeof sandbox === 'object' &&
-      sandbox !== null &&
-      (sandbox as { type?: unknown }).type === 'virtual')
-  );
+  return predictableWorkDirCheck(runSandboxConfig({ config, runOptions }));
 }
 
 async function runAttemptInWorkDir({
@@ -627,7 +631,10 @@ async function runAttemptInWorkDir({
   const { credentials, account } = runAttempt;
   const files = normalizeFiles(runOptions.files ?? []);
   const changedFiles = new Map<string, ChangedFile>();
-  let text = '';
+  // One entry for each text part, so that the part of a failed request can be
+  // left out when the request is repeated.
+  const textParts = new Map<string, string>();
+  const droppedTextIds = new Set<string>();
   let finishReason: string;
   const usage: PiSessionUsageTotals = {
     inputTokens: 0,
@@ -646,6 +653,12 @@ async function runAttemptInWorkDir({
 
   const schema = runOptions.schema;
   const events = mergeEvents(agentOptions.events, runOptions.events);
+  const isTextRead =
+    onTextDelta !== undefined ||
+    onStreamPart !== undefined ||
+    // The merged events always have every callback.
+    agentOptions.events?.onText !== undefined ||
+    runOptions.events?.onText !== undefined;
   const threadInternals = getThreadInternals(runOptions.thread);
   const outcome = { succeeded: false };
   let interrupted = false;
@@ -738,7 +751,7 @@ async function runAttemptInWorkDir({
     outlivesRun,
     fileCallLimits,
     stopGrepEarly,
-  } = resolveRunSandbox({ config, runOptions });
+  } = resolveRunSandbox({ config, runOptions, workDirName });
 
   // A thread carries its own compressed journal, so it can resume the exact
   // conversation in any sandbox. Without one, or with one whose bytes no
@@ -782,6 +795,13 @@ async function runAttemptInWorkDir({
         session => {
           adapterSession = session;
           onAdapterSession?.(session);
+        },
+        textIds => {
+          // Text that someone already read cannot be taken back. A schema
+          // run goes on, because its result is the submitted value.
+          if (isTextRead && schema === undefined) return 'fail';
+          for (const id of textIds) droppedTextIds.add(id);
+          return 'replace';
         },
       )),
       stopGrepEarly,
@@ -914,6 +934,10 @@ async function runAttemptInWorkDir({
     );
 
   const complete = (data: unknown): RunResult<unknown> => {
+    const text = [...textParts]
+      .filter(([id]) => !droppedTextIds.has(id))
+      .map(([, part]) => part)
+      .join('');
     recordThreadTurn(threadInternals, runOptions.prompt, text, data);
     outcome.succeeded = true;
     return {
@@ -1013,8 +1037,8 @@ async function runAttemptInWorkDir({
             events,
             fileChanges,
             sessionId: session.sessionId,
-            appendText(delta) {
-              text += delta;
+            appendText(id, delta) {
+              textParts.set(id, (textParts.get(id) ?? '') + delta);
               runAttempt.progress.textProduced = true;
               onTextDelta?.(delta);
             },
@@ -1739,9 +1763,11 @@ function gunzipFromBase64(data: string): Uint8Array {
 export function resolveRunSandbox({
   config,
   runOptions,
+  workDirName,
 }: {
   config: ResolvedAgentConfig;
   runOptions: RuntimeRunOptions;
+  workDirName?: string | undefined;
 }): {
   provider: SandboxProvider;
   sessionId: string | undefined;
@@ -1763,12 +1789,9 @@ export function resolveRunSandbox({
     };
   }
 
-  const sandboxConfig =
-    runOptions.sandbox !== undefined
-      ? resolveSandboxConfig(runOptions.sandbox)
-      : config.sandbox;
+  const sandboxConfig = runSandboxConfig({ config, runOptions });
   return {
-    provider: createSandboxProvider(sandboxConfig),
+    provider: createSandboxProvider(sandboxConfig, workDirName),
     sessionId: runOptions.sessionId,
     ownsSandbox: true,
     outlivesRun:
@@ -1776,6 +1799,15 @@ export function resolveRunSandbox({
     fileCallLimits: fileCallLimitsFor(sandboxConfig),
     stopGrepEarly: sandboxConfig.type === 'virtual',
   };
+}
+
+function runSandboxConfig({
+  config,
+  runOptions,
+}: Pick<RuntimeRunInput, 'config' | 'runOptions'>): SandboxConfig {
+  return runOptions.sandbox !== undefined
+    ? resolveSandboxConfig(runOptions.sandbox)
+    : config.sandbox;
 }
 
 function recordThreadTurn(
@@ -2252,7 +2284,7 @@ async function handleStreamPart({
   events: AgentOptions['events'];
   fileChanges: FileChangeReader;
   sessionId: string;
-  appendText: (delta: string) => void;
+  appendText: (id: string, delta: string) => void;
   setFinishReason: (reason: string) => void;
   addUsage: (usage: PiSessionUsageTotals) => void;
   setStreamError: (cause: unknown) => void;
@@ -2261,7 +2293,7 @@ async function handleStreamPart({
   switch (part.type) {
     case 'text-delta': {
       const delta = typeof part['text'] === 'string' ? part['text'] : '';
-      appendText(delta);
+      appendText(typeof part['id'] === 'string' ? part['id'] : '', delta);
       safeEmit(events?.onText, delta);
       return;
     }
@@ -2478,6 +2510,7 @@ async function createPiSettings(
   onProviderResponse?: CredentialLease['onResponse'],
   onAnswered?: () => void,
   onSessionStart?: PiHarnessSettings['onSessionStart'],
+  onTextDropped?: PiHarnessSettings['onTextDropped'],
 ): Promise<PiHarnessSettings> {
   const { credentials, model, systemPrompt, extensions } = config;
   const thinkingLevel = runThinkingLevel ?? config.thinkingLevel;
@@ -2539,6 +2572,7 @@ async function createPiSettings(
         }
       : {}),
     ...(onSessionStart ? { onSessionStart } : {}),
+    ...(onTextDropped ? { onTextDropped } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(transport ? { transport } : {}),
     ...(config.httpIdleTimeoutMs !== undefined
