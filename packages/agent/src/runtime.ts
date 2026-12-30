@@ -890,6 +890,8 @@ async function runAttemptInWorkDir({
         return 'replace';
       },
       (runOptions as MessagesRunOptions).priorTurns,
+      // Neither a leased name nor a pinned id: the directory is new per run.
+      workDirName === undefined && pinnedSessionId === undefined,
     )),
     stopGrepEarly,
     ...(expectedDirectory === undefined
@@ -2748,6 +2750,7 @@ async function createPiSettings(
   onSessionStart?: PiHarnessSettings['onSessionStart'],
   onTextDropped?: PiHarnessSettings['onTextDropped'],
   priorTurns?: PiPriorTurns,
+  cwdInUserMessages?: boolean,
 ): Promise<PiHarnessSettings> {
   const { credentials, model, systemPrompt, extensions } = config;
   const thinkingLevel = runThinkingLevel ?? config.thinkingLevel;
@@ -2811,6 +2814,7 @@ async function createPiSettings(
       : {}),
     ...(onSessionStart ? { onSessionStart } : {}),
     ...(onTextDropped ? { onTextDropped } : {}),
+    ...(cwdInUserMessages ? { cwdInUserMessages } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(transport ? { transport } : {}),
     ...(config.httpIdleTimeoutMs !== undefined
