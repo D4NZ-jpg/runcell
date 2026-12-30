@@ -45,6 +45,7 @@ interface PiOptions {
   thinkingLevel?: PiThinkingLevel;
   transport?: PiTransport;
   httpIdleTimeoutMs?: number;
+  keepCompactedToolResults?: boolean;
 }
 ```
 
@@ -69,6 +70,12 @@ stay idle before Pi aborts it, also for requests that extensions make: an
 integer from 1 to 2147483647 (the longest
 delay a Node timer accepts). When unset, Pi's own idle timeout applies. Invalid
 values of either option make `createAgent()` throw `InvalidOptionError`.
+
+`keepCompactedToolResults` keeps the full content of tool results that a
+compaction replaced in the thread's continuation. The default is `true`. Set it
+to `false` to permanently remove the large ones, which keeps long threads
+small; see
+[Old tool results after a compaction](./pi-extensions.md#old-tool-results-after-a-compaction).
 
 `runcell` exports `PiThinkingLevel` and `PiTransport`. See
 [Pi options](./pi-extensions.md) for examples and extension semantics.

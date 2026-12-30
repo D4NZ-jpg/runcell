@@ -198,6 +198,15 @@ export interface PiOptions {
    * An integer from 1 to 2147483647. Defaults to Pi's own idle timeout.
    */
   httpIdleTimeoutMs?: number;
+  /**
+   * Keep the full content of old tool results in a thread's continuation.
+   * Defaults to `true`. After Pi compacts a conversation, the model no longer
+   * sees the tool results before the compaction. With `false`, runcell
+   * replaces the large ones with a short marker, so long threads stay small.
+   * This is permanent: a replaced result is gone for good, and `true` does not
+   * bring it back. Keep the default when an extension reads old tool results.
+   */
+  keepCompactedToolResults?: boolean;
 }
 
 /**

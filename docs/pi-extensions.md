@@ -148,6 +148,53 @@ createAgent({ model: 'corporate-ai/coder', pi: { extensions: [corp] } });
   extensions use Pi's local agent directory, so they work best with
   `credentials: 'local'` or `{ type: 'agentDir' }`.
 
+## Old tool results after a compaction
+
+When a conversation gets too long, Pi compacts it: a summary takes the place of
+the older turns. The model no longer gets the old tool results, but the thread
+keeps all of them, and each run loads and stores them again.
+
+If you do not need them, you can have the large ones removed. Long threads then
+stay much smaller:
+
+```ts
+const agent = createAgent({
+  model: 'anthropic/claude-sonnet-5-6',
+  pi: { keepCompactedToolResults: false },
+});
+```
+
+**This deletes data permanently.** Setting the option back to `true` does not
+bring the content back. The default, `true`, never removes anything.
+
+With `false`, the tool results from before a compaction lose their content when
+the run ends, if they hold more than 2,048 characters of text and image data.
+This includes threads that were compacted before you set the option. Later runs
+see a marker instead:
+
+```text
+[runcell removed this tool result after compaction: 102400 characters of text, 0 images]
+```
+
+All entries stay, with their ids, order and `details`. User and assistant
+messages, tool call arguments, custom entries, labels and smaller tool results
+keep their content. A tool result also keeps it while another branch of the
+session still uses it.
+
+Pi itself does not send these tool results to the model after a compaction, so
+its requests stay the same. But extensions can read the whole conversation with
+`ctx.sessionManager`. With `false`, every extension that reads entries from
+before a compaction gets the marker, and may pass it on to a model. This includes:
+
+- `getEntries()` and `getBranch()`, for example in a `context` handler;
+- `branchEntries` in `session_before_compact`, which holds the whole branch and
+  not only the part since the last compaction;
+- a branch from an entry before the compaction, or a compaction with a
+  `firstKeptEntryId` older than the previous one.
+
+The agent that runs the turn decides, so use the same value for every agent that
+shares a thread.
+
 ## Versioning
 
 The `pi` options and `runcell/pi` APIs track Pi's API and versioning. They are

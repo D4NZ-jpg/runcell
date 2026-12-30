@@ -61,6 +61,8 @@ export interface ResolvedAgentConfig {
   thinkingLevel: PiThinkingLevel | undefined;
   transport: PiTransport | undefined;
   httpIdleTimeoutMs: number | undefined;
+  /** Only `false` removes old tool results. */
+  keepCompactedToolResults: boolean | undefined;
 }
 
 const THINKING_LEVELS: readonly PiThinkingLevel[] = [
@@ -163,6 +165,18 @@ export function resolveAgentConfig(
     );
   }
 
+  const keepCompactedToolResults = options.pi?.keepCompactedToolResults;
+  if (
+    keepCompactedToolResults !== undefined &&
+    typeof keepCompactedToolResults !== 'boolean'
+  ) {
+    throw new InvalidOptionError(
+      `"pi.keepCompactedToolResults" must be a boolean, received: ${describeReceived(
+        keepCompactedToolResults,
+      )}`,
+    );
+  }
+
   validateConcurrencyOptions(options.concurrency);
 
   return {
@@ -176,6 +190,8 @@ export function resolveAgentConfig(
     thinkingLevel,
     transport,
     httpIdleTimeoutMs,
+    // Removing old tool results is permanent, so it has to be asked for.
+    keepCompactedToolResults: keepCompactedToolResults ?? true,
   };
 }
 

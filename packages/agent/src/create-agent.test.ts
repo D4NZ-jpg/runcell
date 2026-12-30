@@ -4,6 +4,7 @@ import { createAgent, resolveAgentConfig } from './create-agent.js';
 import { InvalidOptionError } from './errors.js';
 import { createThread } from './thread.js';
 import type { RuncellRuntime, RuntimeRunInput } from './runtime.js';
+import type { PiOptions } from './types.js';
 
 describe('resolveAgentConfig', () => {
   it('resolves a minimal config with defaults', () => {
@@ -22,6 +23,7 @@ describe('resolveAgentConfig', () => {
       thinkingLevel: undefined,
       transport: undefined,
       httpIdleTimeoutMs: undefined,
+      keepCompactedToolResults: true,
     });
   });
 
@@ -215,6 +217,31 @@ describe('resolveAgentConfig', () => {
           { model: 'm', pi: { httpIdleTimeoutMs: timeout as never } },
           { nodeEnv: 'development' },
         ),
+      ).toThrow(InvalidOptionError);
+    }
+  });
+
+  it('removes compacted tool results only when asked to', () => {
+    const keeps = (pi?: PiOptions) =>
+      resolveAgentConfig({ model: 'm', ...(pi ? { pi } : {}) })
+        .keepCompactedToolResults;
+    const extensions = [() => undefined];
+
+    expect(keeps()).toBe(true);
+    expect(keeps({ extensions: [] })).toBe(true);
+    expect(keeps({ extensions })).toBe(true);
+    expect(keeps({ keepCompactedToolResults: true })).toBe(true);
+    expect(keeps({ keepCompactedToolResults: false })).toBe(false);
+    expect(keeps({ extensions, keepCompactedToolResults: false })).toBe(false);
+  });
+
+  it('rejects a pi keepCompactedToolResults that is not a boolean', () => {
+    for (const value of ['true', 1, null]) {
+      expect(() =>
+        resolveAgentConfig({
+          model: 'm',
+          pi: { keepCompactedToolResults: value as never },
+        }),
       ).toThrow(InvalidOptionError);
     }
   });

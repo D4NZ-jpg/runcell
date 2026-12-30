@@ -2,6 +2,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import { z } from 'zod';
+import { trimCompactedToolResults } from './pi-journal-trim';
 import { shellQuote } from './pi-utils';
 
 /**
@@ -22,15 +23,23 @@ const PI_SESSIONS_DIR = '.pi-sessions';
 /**
  * Copy the Pi session file from the host's local mirror to a stable location
  * inside the sandbox workspace. Called during resumable lifecycle methods so
- * the session survives a sandbox snapshot or a process handoff.
+ * the session survives a sandbox snapshot or a process handoff. Large tool
+ * results that a compaction replaced are left out of the copy only if
+ * `keepCompactedToolResults` is `false`; the host file, which a live session
+ * may still append to, is not changed.
  */
 export async function persistSessionFileToSandbox(args: {
   readonly sandbox: Experimental_SandboxSession;
   readonly sessionWorkDir: string;
   readonly hostSessionFile: string;
   readonly sessionFileName: string;
+  readonly keepCompactedToolResults?: boolean;
 }): Promise<void> {
-  const content = await readFile(args.hostSessionFile);
+  const journal = await readFile(args.hostSessionFile);
+  const content =
+    args.keepCompactedToolResults === false
+      ? trimCompactedToolResults(journal)
+      : journal;
   const remotePath = path.posix.join(
     args.sessionWorkDir,
     PI_SESSIONS_DIR,

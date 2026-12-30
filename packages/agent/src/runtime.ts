@@ -1182,6 +1182,7 @@ async function runAttemptInWorkDir({
           // A stored journal that did not decode must not be extended.
           previous: continuation && storedContinuation,
           removeJournal,
+          previousJournal: continuation?.journal,
         }),
       );
       if (captured) {
@@ -1349,6 +1350,7 @@ async function captureContinuation({
   interrupted,
   previous,
   removeJournal,
+  previousJournal,
 }: {
   session: {
     hasUnfinishedTurn(): boolean;
@@ -1361,13 +1363,20 @@ async function captureContinuation({
   removeJournal: (
     resume: Promise<HarnessAgentResumeSessionState>,
   ) => Promise<void>;
+  /** The journal `previous` decodes to. */
+  previousJournal: Uint8Array | undefined;
 }): Promise<PiContinuation | undefined> {
   if (interrupted && session.hasUnfinishedTurn()) {
     return undefined;
   }
   const detached = session.detach();
   const capture = detached.then(async resume => {
-    const journal = await readJournal(sandboxContext, resume, previous);
+    const journal = await readJournal(
+      sandboxContext,
+      resume,
+      previous,
+      previousJournal,
+    );
     return journal ? { engine: 'pi' as const, resume, ...journal } : undefined;
   });
   try {
@@ -1636,6 +1645,7 @@ async function readJournal(
   sandboxContext: SandboxContext | undefined,
   resume: HarnessAgentResumeSessionState,
   previous: PiContinuation | undefined,
+  previousJournal: Uint8Array | undefined,
 ): Promise<CapturedJournal | undefined> {
   if (!sandboxContext) {
     return undefined;
@@ -1645,7 +1655,18 @@ async function readJournal(
     return undefined;
   }
   const bytes = await sandboxContext.session.readBinaryFile({ path });
-  return bytes ? captureJournal(bytes, previous) : undefined;
+  if (!bytes) {
+    return undefined;
+  }
+  // The harness rewrites the journal when a compaction made old tool results
+  // unused, so the previous capture may no longer be a prefix of it.
+  const appendedOnly =
+    previousJournal !== undefined &&
+    Buffer.compare(
+      bytes.subarray(0, previousJournal.length),
+      previousJournal,
+    ) === 0;
+  return captureJournal(bytes, appendedOnly ? previous : undefined);
 }
 
 /**
@@ -1719,7 +1740,9 @@ export function captureJournal(
  * on its first line. A truncation shrinks the file below `length`, and a
  * truncate-then-append changes the trailing window. Only a same-length
  * rewrite confined to the bytes between the two windows would go unnoticed,
- * and nothing in Pi writes the file that way.
+ * and nothing in Pi writes the file that way. The harness can shorten old
+ * tool results in the sandbox copy after a compaction; `readJournal` compares
+ * the bytes themselves and drops the previous capture then.
  */
 function hashJournalPrefix(bytes: Uint8Array, length: number): string {
   const hash = createHash('sha256');
@@ -2577,6 +2600,10 @@ async function createPiSettings(
     ...(transport ? { transport } : {}),
     ...(config.httpIdleTimeoutMs !== undefined
       ? { httpIdleTimeoutMs: config.httpIdleTimeoutMs }
+      : {}),
+    // Removes data for good, so only an explicit `false` may do it.
+    ...(config.keepCompactedToolResults === false
+      ? { keepCompactedToolResults: false }
       : {}),
     ...(systemPrompt
       ? {

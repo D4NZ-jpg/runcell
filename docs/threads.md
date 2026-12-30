@@ -31,6 +31,13 @@ A thread has two parts:
   and after a turn the caller aborted, allowing the next run to restore the
   internal state rather than a summary. Do not inspect or edit it.
 
+When a conversation gets too long for the model, Pi compacts it: a summary
+takes the place of the older turns. The continuation still keeps the full tool
+results from those turns, so a long thread with large results keeps growing. To
+permanently remove the large ones, set `pi.keepCompactedToolResults` to `false`;
+see
+[Old tool results after a compaction](./pi-extensions.md#old-tool-results-after-a-compaction).
+
 If a continuation is missing or unusable, such as after an engine upgrade,
 runcell falls back to replaying `messages` as context. Some conversation state
 may be lost, but the thread remains usable.
