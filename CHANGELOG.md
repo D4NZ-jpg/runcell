@@ -4,6 +4,24 @@ All notable changes to `runcell` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.19.1 - 2026-12-30
+
+### Fixed
+
+- In a chat that sends `messages`, a model could repeat an action that a tool had
+  already done, such as a deletion, when the user only wrote "thanks". This
+  happened when no text followed the tool call in the answer. runcell now names
+  these tool calls and says how they ended. Inputs and outputs are still left out.
+  With `sendTools: false` the client cannot tell runcell about a call; use
+  `'names-only'` for tools that change something.
+- When a stored thread can only be replayed as text, a turn without a text answer
+  now says so, instead of looking like an open request.
+
+### Changed
+
+- If the only earlier message is an answer that only used tools, a `/command`
+  after it is sent as text, as after any other history. Before, it ran.
+
 ## 1.19.0 - 2026-12-30
 
 If you use `@runcell/postgres-credentials`, `@runcell/postgres-concurrency` or
