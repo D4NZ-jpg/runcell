@@ -58,17 +58,23 @@ parts with their `input`, `output`, and state. `message.metadata` carries
 the run's `usage` (token counts, `costUsd`, `costMeasured`) and `sessionId`
 from the finish chunk.
 
+The output of the built-in `readPdfPages` tool has a short text in place of
+each page image. To send the images, set `sendTools: { readPdfPages: true }`;
+`sendTools: true` alone does not send them.
+
 ## Controlling what crosses the wire
 
 `toUIMessageStreamResponse` accepts the same option names as the AI SDK's,
 plus tool redaction:
 
 ```ts
-return agent.stream({ messages }).toUIMessageStreamResponse({
-  sendReasoning: false, // keep thinking server-side
-  sendTools: 'names-only', // tool names without payloads
-  onError: error => 'Something went wrong.', // masked by default
-});
+return agent
+  .stream({ messages, signal: req.signal })
+  .toUIMessageStreamResponse({
+    sendReasoning: false, // keep thinking server-side
+    sendTools: 'names-only', // tool names without payloads
+    onError: error => 'Something went wrong.', // masked by default
+  });
 ```
 
 See [wire-level controls](../streaming.md#wire-level-controls) for the full

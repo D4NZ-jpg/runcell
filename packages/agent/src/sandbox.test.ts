@@ -18,6 +18,7 @@ import { InvalidOptionError } from './errors.js';
 import { createSandbox } from './sandbox-handle.js';
 import {
   createSandboxProvider,
+  fileCallLimitsFor,
   readProcParents,
   resolveSandboxConfig,
   type HostSandboxOption,
@@ -198,6 +199,33 @@ describe('resolveSandboxConfig', () => {
     expect(() => resolveSandboxConfig({ type: 'vercel', sandbox: {} })).toThrow(
       InvalidOptionError,
     );
+  });
+
+  it('limits concurrent file calls by sandbox type', () => {
+    const provider = createSandboxProvider({ type: 'virtual' });
+    const limitsFor = (option: unknown) =>
+      fileCallLimitsFor(resolveSandboxConfig(option));
+    expect(limitsFor('virtual')).toEqual({ reads: 1, writes: 1 });
+    expect(
+      limitsFor({ type: 'host', rootDir: '/work', isolation: 'external' }),
+    ).toEqual({ reads: 1, writes: 1 });
+    expect(limitsFor({ type: 'vercel' })).toEqual({ reads: 16, writes: 4 });
+    expect(limitsFor({ type: 'custom', provider })).toEqual({
+      reads: 1,
+      writes: 1,
+    });
+    expect(
+      limitsFor({ type: 'custom', provider, maxConcurrentFileCalls: 8 }),
+    ).toEqual({ reads: 8, writes: 8 });
+    for (const maxConcurrentFileCalls of [0, -1, 1.5, Infinity, '4', null]) {
+      expect(() =>
+        resolveSandboxConfig({
+          type: 'custom',
+          provider,
+          maxConcurrentFileCalls,
+        }),
+      ).toThrow(/maxConcurrentFileCalls/);
+    }
   });
 
   it('rejects invalid custom providers', () => {
@@ -994,6 +1022,33 @@ describe('vercel sandbox provider', () => {
     expect(resumeVercelNetworkSandboxSession).toHaveBeenCalledWith({
       sandboxId: 'ai-sdk-harness-session-test-session',
     });
+  });
+
+  it('warns once when it creates missing sandboxes again', async () => {
+    const notFound = Object.assign(new Error('not found'), {
+      response: { status: 404 },
+    });
+    vi.doMock('@ai-sdk/sandbox-vercel', () => ({
+      createVercelNetworkSandboxSession: vi.fn().mockResolvedValue({}),
+      resumeVercelNetworkSandboxSession: vi.fn().mockRejectedValue(notFound),
+    }));
+    const emitWarning = vi
+      .spyOn(process, 'emitWarning')
+      .mockImplementation(() => undefined);
+    // The warning is once per process, so this test needs its own module.
+    vi.resetModules();
+    const fresh = await import('./sandbox.js');
+    const provider = fresh.createSandboxProvider({ type: 'vercel' });
+    await provider.resumeSession?.({ sessionId: 'user-1' });
+    await provider.resumeSession?.({ sessionId: 'user-2' });
+
+    expect(emitWarning).toHaveBeenCalledOnce();
+    expect(emitWarning).toHaveBeenCalledWith(
+      expect.stringContaining('created an empty one'),
+      { code: 'RUNCELL_SANDBOX_RECREATED' },
+    );
+    // The id can name a user or a conversation, so it stays out of the logs.
+    expect(emitWarning.mock.calls[0]?.[0]).not.toContain('user-1');
   });
 });
 

@@ -1,5 +1,6 @@
 import type { PiPriorTurns } from '@local/harness-pi-raw';
 import { getRunUsage, InvalidOptionError } from './errors.js';
+import { READ_PDF_PAGES_TOOL_NAME } from './pdf-pages.js';
 import type {
   RunResult,
   UIChatMessage,
@@ -397,6 +398,37 @@ function resolveToolPolicy(
 }
 
 /**
+ * The output as the client gets it. Chat clients store tool outputs and post
+ * them back on every later turn, where runcell never reads them, so page
+ * images stay on the server unless the caller lists the tool as `true`.
+ */
+function outputForClient(
+  options: UIMessageStreamOptions,
+  toolName: string,
+  output: unknown,
+): unknown {
+  const { sendTools } = options;
+  if (
+    toolName !== READ_PDF_PAGES_TOOL_NAME ||
+    !Array.isArray(output) ||
+    (typeof sendTools === 'object' && sendTools[toolName] === true)
+  ) {
+    return output;
+  }
+  return output.map(
+    (part: { type: string; data?: string; mediaType?: string }) =>
+      part.type === 'image'
+        ? {
+            type: 'text',
+            text:
+              `Page image not sent [${part.mediaType}] ` +
+              `(${Buffer.byteLength(part.data ?? '', 'base64')} bytes)`,
+          }
+        : part,
+  );
+}
+
+/**
  * Stateful converter from the runtime's normalized stream parts to UI
  * Message Stream chunks. One instance per run: it opens the message on the
  * first part, maps repair turns onto step boundaries, and closes any block
@@ -564,7 +596,10 @@ export function createUIMessageChunkConverter(
           chunks.push({
             type: 'tool-output-available',
             toolCallId: readToolCallId(part),
-            output: policy === 'names-only' ? null : part['output'],
+            output:
+              policy === 'names-only'
+                ? null
+                : outputForClient(options, toolName, part['output']),
           });
           return chunks;
         }

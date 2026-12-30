@@ -1,7 +1,8 @@
-import type {
-  ExtensionFactory,
-  PiThinkingLevel,
-  PiTransport,
+import {
+  FifoQueue,
+  type ExtensionFactory,
+  type PiThinkingLevel,
+  type PiTransport,
 } from '@local/harness-pi-raw';
 import { normalizeCredentials, type CredentialPlan } from './credentials.js';
 import type { ConcurrencyOptions } from './concurrency.js';
@@ -64,6 +65,8 @@ export interface ResolvedAgentConfig {
   thinkingLevel: PiThinkingLevel | undefined;
   transport: PiTransport | undefined;
   httpIdleTimeoutMs: number | undefined;
+  /** Only `false` removes old tool results. */
+  keepCompactedToolResults: boolean | undefined;
 }
 
 const THINKING_LEVELS: readonly PiThinkingLevel[] = [
@@ -166,6 +169,18 @@ export function resolveAgentConfig(
     );
   }
 
+  const keepCompactedToolResults = options.pi?.keepCompactedToolResults;
+  if (
+    keepCompactedToolResults !== undefined &&
+    typeof keepCompactedToolResults !== 'boolean'
+  ) {
+    throw new InvalidOptionError(
+      `"pi.keepCompactedToolResults" must be a boolean, received: ${describeReceived(
+        keepCompactedToolResults,
+      )}`,
+    );
+  }
+
   validateConcurrencyOptions(options.concurrency);
 
   return {
@@ -179,6 +194,8 @@ export function resolveAgentConfig(
     thinkingLevel,
     transport,
     httpIdleTimeoutMs,
+    // Removing old tool results is permanent, so it has to be asked for.
+    keepCompactedToolResults: keepCompactedToolResults ?? true,
   };
 }
 
@@ -494,7 +511,7 @@ function createAsyncQueue<T>(): {
   close: () => void;
   iterable: AsyncIterable<T>;
 } {
-  const buffer: T[] = [];
+  const buffer = new FifoQueue<T>();
   const pending: ((result: IteratorResult<T>) => void)[] = [];
   let done = false;
 
@@ -506,7 +523,7 @@ function createAsyncQueue<T>(): {
     if (resolve) {
       resolve({ value, done: false });
     } else {
-      buffer.push(value);
+      buffer.enqueue(value);
     }
   };
 
@@ -523,7 +540,7 @@ function createAsyncQueue<T>(): {
   const iterable: AsyncIterable<T> = {
     [Symbol.asyncIterator]: () => ({
       next: (): Promise<IteratorResult<T>> => {
-        const next = buffer.shift();
+        const next = buffer.dequeue();
         if (next !== undefined) {
           return Promise.resolve({ value: next, done: false });
         }

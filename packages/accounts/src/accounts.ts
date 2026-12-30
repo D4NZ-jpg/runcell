@@ -32,6 +32,7 @@ import {
 import {
   createAccountLimiter,
   limitsOf,
+  slotStatsOf,
   validateLimits,
   type AccountLimits,
 } from './limits.js';
@@ -91,6 +92,11 @@ const URGENT_REFRESH_MS = 10 * 60_000;
 const REFRESH_INTERVAL_MS = 12 * 60 * 60_000;
 const REFRESH_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * Accounts of one provider whose quotas `check()` reads at the same time,
+ * often from one address. Everything else it does one at a time.
+ */
+const CHECKS_AT_ONCE = 4;
 /** Longer than one poll, so two requests never poll the same login. */
 const POLL_CLAIM_MS = 60_000;
 
@@ -182,11 +188,13 @@ export interface Accounts<W extends string = string> {
    */
   credentials(options?: { workload?: W }): CredentialSource;
   list(): Promise<AccountsSnapshot>;
-  /** The requests of each account now. Cheap: one short query per account. */
+  /** The requests of each account now. Cheap: two queries for all accounts. */
   stats(): Promise<AccountStats[]>;
   /**
    * Refresh logins that expire soon, read quotas, and send events. Run it on
    * a schedule, for example every 15 minutes, and only from the deployment.
+   * Reads the quotas of up to four accounts of a provider at once. Logins are
+   * refreshed, results saved, and events sent one at a time.
    */
   check(): Promise<CheckResult>;
   disable(
@@ -577,8 +585,7 @@ export function createAccounts<W extends string = string>(
   };
 
   /**
-   * Runs on each account now: known in this process, or in all of them. One
-   * query for all accounts, instead of one `stats()` transaction per account.
+   * Runs on each account now: known in this process, or in all of them.
    */
   const demandsOf = async (
     rows: readonly AccountRow[],
@@ -690,7 +697,16 @@ export function createAccounts<W extends string = string>(
     let writes: Promise<unknown> = Promise.resolve();
     /** `onResponse` saw a `429`, so a failure of the run for it is the same one. */
     let isRejected = false;
+    const readShared = store.readShared?.bind(store);
     const observed: CredentialStore = {
+      ...(readShared && {
+        readShared: async lockKey => {
+          const current = await readShared(lockKey);
+          // Without a login, runcell asks again with `withLock`, which throws.
+          if (current) accessToken = oauthOf(current, provider.id)?.access;
+          return current;
+        },
+      }),
       withLock: (lockKey, fn) =>
         store.withLock(lockKey, async current => {
           // Removed during the run. Throwing rolls the row's recreation back.
@@ -855,24 +871,22 @@ export function createAccounts<W extends string = string>(
 
   const checkAccount = async (
     row: AccountRow,
-    announcing?: AnnounceOptions,
+    options: CheckAccountOptions = {},
   ): Promise<void> => {
+    const { inTurn = runNow, loginInTurn = runNow, onRequestError } = options;
     const provider = providerOf(row.provider);
+    const seen: { refresh?: string | undefined } = {};
+    const login = (refusedAccess?: string) =>
+      loginInTurn(() => currentLogin(row, provider, seen, refusedAccess));
     const readQuota = (credential: OAuthCredential) =>
       provider.readQuota(credential, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
-    const seen: { refresh?: string | undefined } = {};
     let reading: QuotaReading | undefined;
     try {
-      const credential = await currentLogin(row, provider, seen);
+      const credential = await login();
       reading = await readQuota(credential).catch(async (error: unknown) => {
         if (!(error instanceof LoginRejectedError)) throw error;
         // Only a refused refresh proves that the login is lost.
-        const renewed = await currentLogin(
-          row,
-          provider,
-          seen,
-          credential.access,
-        );
+        const renewed = await login(credential.access);
         return readQuota(renewed).catch((cause: unknown) => {
           throw new Error('The provider refuses a login it just renewed.', {
             cause,
@@ -880,25 +894,80 @@ export function createAccounts<W extends string = string>(
         });
       });
     } catch (error) {
-      if (error instanceof LoginRejectedError) {
-        await db.setCheckFailed(row.id, 'refused');
-        await loseLogin(row.id, seen.refresh, announcing);
-        return;
-      }
-      if (error instanceof CredentialDecryptError) {
-        await db.setUnreadable(row.id);
-        await announce(row.id, announcing);
-        return;
-      }
-      // The error itself is reported; a failed note must not replace it.
-      await db
-        .setCheckFailed(row.id, checkFailureOf(error))
-        .catch(() => undefined);
-      throw error;
+      onRequestError?.(error);
+      await inTurn(() => recordFailure(row, error, seen.refresh, options));
+      return;
     }
-    await db.setChecked(row.id);
-    if (reading) await recordQuota(row.id, reading, announcing);
-    else await announce(row.id, announcing);
+    await inTurn(async () => {
+      await db.setChecked(row.id);
+      if (reading) await recordQuota(row.id, reading, options);
+      else await announce(row.id, options);
+    });
+  };
+
+  /** Saves why a check failed. Throws `error` unless it is a state to show. */
+  const recordFailure = async (
+    row: AccountRow,
+    error: unknown,
+    refused: string | undefined,
+    announcing: AnnounceOptions,
+  ): Promise<void> => {
+    if (error instanceof LoginRejectedError) {
+      await db.setCheckFailed(row.id, 'refused');
+      await loseLogin(row.id, refused, announcing);
+      return;
+    }
+    if (error instanceof CredentialDecryptError) {
+      await db.setUnreadable(row.id);
+      await announce(row.id, announcing);
+      return;
+    }
+    // The error itself is reported; a failed note must not replace it.
+    await db
+      .setCheckFailed(row.id, checkFailureOf(error))
+      .catch(() => undefined);
+    throw error;
+  };
+
+  /**
+   * Check the accounts of one provider, a few at once. When the provider asks
+   * to slow down, the rest goes one at a time: skipping them could let their
+   * logins expire. `turns` keeps `check()` at one connection of the pool: a
+   * refresh holds one until the provider answers. Each check has its own, so
+   * a login that never answers does not block the next check.
+   */
+  const checkPool = async (
+    pool: readonly AccountRow[],
+    errors: Map<string, unknown>,
+    turns: Turns,
+  ): Promise<void> => {
+    const waiting = [...pool];
+    let running = 0;
+    let isSlowedDown = false;
+    const options: CheckAccountOptions = {
+      withPool: false,
+      inTurn: turns.save,
+      loginInTurn: turns.login,
+      onRequestError: error => {
+        isSlowedDown ||= isSlowDownError(error);
+      },
+    };
+    const work = async () => {
+      while (!isSlowedDown || running === 0) {
+        const row = waiting.shift();
+        if (!row) return;
+        running += 1;
+        try {
+          if (row.loginLostAt)
+            await turns.save(() => announce(row.id, options));
+          else await checkAccount(row, options);
+        } catch (error) {
+          errors.set(row.id, error);
+        }
+        running -= 1;
+      }
+    };
+    await Promise.all(Array.from({ length: CHECKS_AT_ONCE }, work));
   };
 
   const list = async (): Promise<AccountsSnapshot> => {
@@ -919,45 +988,52 @@ export function createAccounts<W extends string = string>(
 
   const stats = async (): Promise<AccountStats[]> => {
     const rows = await db.accounts();
-    return Promise.all(
-      rows.map(async row => {
-        const slots = await limiterOf(row)?.stats();
-        const inForce = limits && limitsInForce(limits, row);
-        return {
-          id: row.id,
-          name: row.name,
-          active: slots?.active ?? null,
-          queued: slots?.queued ?? null,
-          workloads: slots?.workloads ?? null,
-          maxConcurrent: inForce?.maxConcurrent ?? null,
-          requestsPerMinute: inForce?.requestsPerMinute ?? null,
-          startedLastMinute: limits
-            ? recentCount(row.starts, STARTS_WINDOW_SECONDS)
-            : null,
-          rejectedLast5Minutes: recentCount(
-            row.rejections,
-            REJECTIONS_WINDOW_SECONDS,
-          ),
-        };
-      }),
-    );
+    const counts =
+      limits && rows.length > 0
+        ? await db.slotCounts(rows.map(row => keyOf(row.id)))
+        : undefined;
+    return rows.map(row => {
+      const limiter = limiterOf(row);
+      const slots =
+        limiter &&
+        slotStatsOf(limiter.workloads ?? [], counts?.get(keyOf(row.id)) ?? []);
+      const inForce = limits && limitsInForce(limits, row);
+      return {
+        id: row.id,
+        name: row.name,
+        active: slots?.active ?? null,
+        queued: slots?.queued ?? null,
+        workloads: slots?.workloads ?? null,
+        maxConcurrent: inForce?.maxConcurrent ?? null,
+        requestsPerMinute: inForce?.requestsPerMinute ?? null,
+        startedLastMinute: limits
+          ? recentCount(row.starts, STARTS_WINDOW_SECONDS)
+          : null,
+        rejectedLast5Minutes: recentCount(
+          row.rejections,
+          REJECTIONS_WINDOW_SECONDS,
+        ),
+      };
+    });
   };
 
   const check = async (): Promise<CheckResult> => {
-    const failures: CheckResult['failures'] = [];
     const rows = await db.accounts();
-    /** The last enabled account of each provider. */
-    const lastOfPool = new Map<string, string>();
+    /** The enabled accounts of each provider. */
+    const pools = new Map<string, AccountRow[]>();
     for (const row of rows) {
       if (row.disabledAt) continue;
-      lastOfPool.set(row.provider, row.id);
-      try {
-        if (row.loginLostAt) await announce(row.id, { withPool: false });
-        else await checkAccount(row, { withPool: false });
-      } catch (error) {
-        failures.push({ accountId: row.id, error });
-      }
+      pools.set(row.provider, [...(pools.get(row.provider) ?? []), row]);
     }
+    const errors = new Map<string, unknown>();
+    const turns = createTurns();
+    await Promise.all(
+      [...pools.values()].map(pool => checkPool(pool, errors, turns)),
+    );
+    // In the order of the list, not in the order of the answers.
+    const failures: CheckResult['failures'] = rows
+      .filter(row => errors.has(row.id))
+      .map(row => ({ accountId: row.id, error: errors.get(row.id) }));
     // Each pool once, after its accounts: `announcePool` reads all accounts,
     // so announcing it for every account would read N² rows. Pools whose
     // accounts are all disabled or removed are announced too.
@@ -969,8 +1045,11 @@ export function createAccounts<W extends string = string>(
       try {
         await announcePool(provider);
       } catch (error) {
-        const accountId = lastOfPool.get(provider);
+        // A failure names an enabled account; a pool without one has no entry.
+        const accountId = pools.get(provider)?.at(-1)?.id;
         if (accountId) failures.push({ accountId, error });
+        // Once more, so that a listener that failed once still gets it now.
+        await announcePool(provider).catch(() => undefined);
       }
     }
     await db.finishCheck();
@@ -1369,6 +1448,16 @@ interface AnnounceOptions {
   withPool?: boolean;
 }
 
+/** How `check()` runs the parts of an account's check. */
+interface CheckAccountOptions extends AnnounceOptions {
+  /** Runs the part that saves the result and sends the events. */
+  inTurn?: RunInTurn;
+  /** Runs the part that reads the login and refreshes it when it is due. */
+  loginInTurn?: RunInTurn;
+  /** Receives the error of a failed `refresh` or `readQuota`. */
+  onRequestError?: (error: unknown) => void;
+}
+
 interface PendingLogin {
   target: LoginTarget;
   actor: string;
@@ -1563,6 +1652,54 @@ function toAccount(row: AccountRow): Account {
       ? row.adminPausedUntil.toISOString()
       : null,
   };
+}
+
+/** Whether a provider asks for fewer requests. See `AccountProvider`. */
+function isSlowDownError(error: unknown): boolean {
+  return causesOf(error).some(cause => {
+    const { status, statusCode, response } = cause as {
+      status?: unknown;
+      statusCode?: unknown;
+      response?: { status?: unknown } | null;
+    };
+    return [status, statusCode, response?.status].some(
+      code => code === 429 || code === 503,
+    );
+  });
+}
+
+/** Runs a task, now or after others. */
+type RunInTurn = <T>(task: () => Promise<T>) => Promise<T>;
+
+const runNow: RunInTurn = task => task();
+
+interface Turns {
+  save: RunInTurn;
+  login: RunInTurn;
+}
+
+/**
+ * Runs the tasks it receives one at a time. Waiting saves go before waiting
+ * logins: a login can take long, and what a check read gets outdated.
+ */
+function createTurns(): Turns {
+  const saves: (() => Promise<void>)[] = [];
+  const logins: (() => Promise<void>)[] = [];
+  let isRunning = false;
+  const runNext = () => {
+    const task = saves.shift() ?? logins.shift();
+    isRunning = task !== undefined;
+    // Not at once: a failed login first adds the save of its failure.
+    void task?.().then(() => setImmediate(runNext));
+  };
+  const addTo =
+    (queue: (() => Promise<void>)[]): RunInTurn =>
+    task =>
+      new Promise((resolve, reject) => {
+        queue.push(() => task().then(resolve, reject));
+        if (!isRunning) runNext();
+      });
+  return { save: addTo(saves), login: addTo(logins) };
 }
 
 /** `fetch` throws a `TypeError`; `AbortSignal.timeout()` a `TimeoutError`. */

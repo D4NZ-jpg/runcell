@@ -5,6 +5,7 @@ import {
   ExternalIdConflictError,
   NoAccountAvailableError,
   RemoveRefusedError,
+  type Accounts,
 } from './accounts.js';
 import { accountsSql } from './database.js';
 import type { AccountsEvent } from './events.js';
@@ -12,6 +13,7 @@ import { LoginRejectedError, type QuotaReading } from './provider.js';
 import {
   accountsSql010,
   createDatabase,
+  createProvider,
   faultyPool,
   HOUR,
   poolOf,
@@ -717,6 +719,289 @@ describe('check', () => {
     ]);
   });
 
+  describe('announces the pool', () => {
+    const HARD_LIMIT = () => ({
+      usedPercent: 100,
+      resetsAt: new Date(Date.now() + HOUR),
+    });
+    const FREE = () => ({ usedPercent: 5, resetsAt: null });
+
+    /** Accounts `a` and `b`, both exhausted when `isEmpty`. */
+    const twoAccounts = async ({ isEmpty = false } = {}) => {
+      const context = setup();
+      const { accounts, add, events, fake } = context;
+      const ids = { a: (await add('a')).id, b: (await add('b')).id };
+      if (isEmpty) {
+        fake.quota.set('a', HARD_LIMIT()).set('b', HARD_LIMIT());
+        await accounts.check();
+      }
+      events.splice(0);
+      const readQuota = fake.provider.readQuota.bind(fake.provider);
+      return {
+        ...context,
+        ids,
+        /** Run `body` while the quota of `identity` is read. */
+        during: (identity: string, body: () => Promise<unknown>) => {
+          fake.provider.readQuota = async (credential, signal) => {
+            if (credential.accountId === identity) await body();
+            return readQuota(credential, signal);
+          };
+        },
+        poolEvents: () =>
+          events
+            .splice(0)
+            .map(({ type }) => type)
+            .filter(type => type.startsWith('pool.')),
+      };
+    };
+    const unreachable = () => Promise.reject(new Error('503'));
+    const exhaust = async (accounts: Accounts, accountId: string) => {
+      const pool = poolOf(accounts);
+      const lease = await pool.acquire(request());
+      expect(lease.key).toBe(`account:${accountId}`);
+      await lease.release({ error: new Error('usage limit') });
+    };
+
+    it.each([
+      ['first', 'a', 'b'],
+      ['last', 'b', 'a'],
+    ])(
+      'when the check of the %s account fails',
+      async (_, failing, working) => {
+        const { accounts, during, fake, ids, poolEvents, sql, tables } =
+          await twoAccounts();
+        await sql.query(
+          `UPDATE ${tables.table} SET exhausted_until = now() + interval '1 hour'
+           WHERE id = $1`,
+          [failing === 'a' ? ids.a : ids.b],
+        );
+        during(failing, unreachable);
+
+        fake.quota.set(working, HARD_LIMIT());
+        const { failures } = await accounts.check();
+        expect(failures).toHaveLength(1);
+        expect(poolEvents()).toEqual(['pool.empty']);
+
+        fake.quota.set(working, FREE());
+        await accounts.check();
+        expect(poolEvents()).toEqual(['pool.recovered']);
+      },
+    );
+
+    it('when no account of it could be checked', async () => {
+      const { accounts, fake, poolEvents, sql, tables } = await twoAccounts({
+        isEmpty: true,
+      });
+      await sql.query(
+        `UPDATE ${tables.table} SET exhausted_until = now() - interval '1 hour'`,
+      );
+      fake.provider.readQuota = unreachable;
+      const { failures } = await accounts.check();
+      expect(failures).toHaveLength(2);
+      expect(poolEvents()).toEqual(['pool.recovered']);
+    });
+
+    it('not when all of its accounts are disabled', async () => {
+      const { accounts, actor, eventTypes, ids, poolEvents } =
+        await twoAccounts();
+      await accounts.disable(ids.a, { actor, reason: 'maintenance' });
+      await accounts.disable(ids.b, { actor, reason: 'maintenance' });
+      expect(poolEvents()).toEqual(['pool.empty']);
+
+      await expect(accounts.check()).resolves.toMatchObject({ failures: [] });
+      expect(eventTypes()).toEqual([]);
+      await accounts.enable(ids.a, { actor });
+      expect(poolEvents()).toEqual(['pool.recovered']);
+    });
+
+    it('once when its accounts are disabled during the check', async () => {
+      const { accounts, actor, during, ids, poolEvents } = await twoAccounts();
+      during('b', async () => {
+        await accounts.disable(ids.a, { actor, reason: 'maintenance' });
+        await accounts.disable(ids.b, { actor, reason: 'maintenance' });
+      });
+      await accounts.check();
+      expect(poolEvents()).toEqual(['pool.empty']);
+    });
+
+    it.each([
+      ['empty', HARD_LIMIT, ['pool.empty']],
+      ['usable', FREE, []],
+    ])(
+      'as %s after a run exhausts a checked account',
+      async (_, quota, expected) => {
+        const { accounts, during, fake, ids, poolEvents, another, actor } =
+          await twoAccounts();
+        await accounts.disable(ids.b, { actor, reason: 'not for the run' });
+        const lease = await poolOf(another()).acquire(request());
+        expect(lease.key).toBe(`account:${ids.a}`);
+        await accounts.enable(ids.b, { actor });
+        poolEvents();
+
+        fake.quota.set('b', quota());
+        during('b', () =>
+          lease.release({ error: new Error('usage limit') }).then(() => {
+            during('b', () => Promise.resolve());
+          }),
+        );
+        await accounts.check();
+        expect(poolEvents()).toEqual(expected);
+      },
+    );
+
+    it('of each provider, also when a run empties one that is done', async () => {
+      const { accounts: _, another, events, fake, actor } = setup();
+      const other = createProvider('other');
+      const accounts = another({ providers: [fake.provider, other.provider] });
+      const importOf = async (name: string, from: typeof fake) =>
+        (
+          await accounts.importAccount(
+            {
+              name,
+              provider: from.provider.id,
+              credential: from.issue(name),
+              externalId: name,
+            },
+            { actor },
+          )
+        ).account.id;
+      const first = await importOf('a', fake);
+      await importOf('b', other);
+      await importOf('c', other);
+      events.splice(0);
+      const pools = () =>
+        events
+          .splice(0)
+          .flatMap(event =>
+            event.type.startsWith('pool.')
+              ? [`${event.type} ${'provider' in event ? event.provider : ''}`]
+              : [],
+          );
+      const readQuota = other.provider.readQuota.bind(other.provider);
+      let isDone = false;
+      other.provider.readQuota = async (credential, signal) => {
+        if (!isDone && credential.accountId === 'c') {
+          isDone = true;
+          // Every account of `fake` is checked by now.
+          await exhaust(accounts, first);
+        }
+        return readQuota(credential, signal);
+      };
+      other.quota.set('b', HARD_LIMIT()).set('c', HARD_LIMIT());
+
+      await accounts.check();
+      expect(pools()).toEqual(['pool.empty fake', 'pool.empty other']);
+      fake.quota.set('a', FREE());
+      other.quota.set('b', FREE());
+      await accounts.check();
+      expect(pools()).toEqual(['pool.recovered fake', 'pool.recovered other']);
+    });
+
+    it('when a short window of every account is full', async () => {
+      const { accounts, events, fake, poolEvents } = await twoAccounts();
+      const weekly = {
+        usedPercent: 10,
+        resetsAt: new Date(Date.now() + 90 * HOUR),
+      };
+      const resets = [2, 3].map(hours => new Date(Date.now() + hours * HOUR));
+      for (const [index, name] of ['a', 'b'].entries()) {
+        fake.quota.set(
+          name,
+          twoWindows(
+            { usedPercent: 100, resetsAt: resets[index] ?? null },
+            weekly,
+          ),
+        );
+      }
+      await accounts.check();
+      expect(events.at(-1)).toMatchObject({
+        type: 'pool.empty',
+        nextResetAt: resets[0]?.toISOString(),
+      });
+      poolEvents();
+
+      fake.quota.set(
+        'b',
+        twoWindows({ usedPercent: 0, resetsAt: null }, weekly),
+      );
+      await accounts.check();
+      expect(poolEvents()).toEqual(['pool.recovered']);
+    });
+
+    it('in the same check when its listener failed once', async () => {
+      const seen: string[] = [];
+      const { accounts, add, fake } = setup({
+        onEvent: ({ type }) => {
+          seen.push(type);
+          const tries = seen.filter(name => name === 'pool.empty').length;
+          if (type === 'pool.empty' && tries === 1) throw new Error('down');
+        },
+      });
+      await add('a');
+      const { id } = await add('b');
+      seen.splice(0);
+      fake.quota.set('a', HARD_LIMIT()).set('b', HARD_LIMIT());
+
+      const { failures } = await accounts.check();
+      expect(failures).toMatchObject([
+        { accountId: id, error: { message: 'down' } },
+      ]);
+      expect(seen).toEqual([
+        'account.exhausted',
+        'account.exhausted',
+        'pool.empty',
+        'pool.empty',
+      ]);
+    });
+
+    it('in the same check when all of its accounts are disabled', async () => {
+      const seen: string[] = [];
+      const { accounts, actor, add } = setup({
+        onEvent: ({ type }) => {
+          seen.push(type);
+          const tries = seen.filter(name => name === 'pool.empty').length;
+          if (type === 'pool.empty' && tries <= 2) throw new Error('down');
+        },
+      });
+      const { id } = await add('a');
+      await expect(
+        accounts.disable(id, { actor, reason: 'maintenance' }),
+      ).rejects.toThrow('down');
+      seen.splice(0, seen.length, 'pool.empty');
+
+      // A failure names an enabled account, and this pool has none.
+      await expect(accounts.check()).resolves.toMatchObject({ failures: [] });
+      expect(seen).toEqual(['pool.empty', 'pool.empty', 'pool.empty']);
+      await accounts.check();
+      expect(seen).toHaveLength(3);
+    });
+
+    it('again when its listener failed', async () => {
+      const seen: string[] = [];
+      let isDown = true;
+      const { accounts, add, fake } = setup({
+        onEvent: ({ type }) => {
+          if (type === 'pool.empty' && isDown) throw new Error('down');
+          seen.push(type);
+        },
+      });
+      await add('a');
+      await add('b');
+      seen.splice(0);
+      fake.quota.set('a', HARD_LIMIT()).set('b', HARD_LIMIT());
+
+      const { failures } = await accounts.check();
+      expect(failures).toMatchObject([{ error: { message: 'down' } }]);
+      isDown = false;
+      await accounts.check();
+      expect(seen).toEqual([
+        'account.exhausted',
+        'account.exhausted',
+        'pool.empty',
+      ]);
+    });
+  });
+
   it('reads all accounts once per pool, not once per account', async () => {
     const rowsPerAccount = async (count: number) => {
       const { accounts, counts, seed } = setup();
@@ -1208,17 +1493,24 @@ describe('credentials', () => {
     await expect(statuses()).resolves.toEqual({ a: 'ready' });
   });
 
-  it('marks a refused login as lost', async () => {
-    const { accounts, add, fake, statuses } = setup();
-    await add('a');
-    fake.revoke('a');
-    const lease = await poolOf(accounts).acquire(request());
-    await lease.store.withLock(lease.key, () =>
-      Promise.resolve({ result: undefined }),
-    );
-    await lease.release({ error: new Error('refused') });
-    await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
-  });
+  it.each(['withLock', 'readShared'] as const)(
+    'marks a refused login that the run got from %s as lost',
+    async method => {
+      const { accounts, add, fake, statuses } = setup();
+      await add('a');
+      fake.revoke('a');
+      const lease = await poolOf(accounts).acquire(request());
+      if (method === 'readShared') {
+        await lease.store.readShared?.(lease.key);
+      } else {
+        await lease.store.withLock(lease.key, () =>
+          Promise.resolve({ result: undefined }),
+        );
+      }
+      await lease.release({ error: new Error('refused') });
+      await expect(statuses()).resolves.toEqual({ a: 'login_lost' });
+    },
+  );
 
   it('keeps an account that was reconnected during the run', async () => {
     const { accounts, actor, add, fake, statuses } = setup();
@@ -1558,6 +1850,7 @@ describe('admin', () => {
     ]);
 
     // The run can neither read the login nor write it back.
+    await expect(lease.store.readShared?.(lease.key)).resolves.toBeUndefined();
     await expect(
       lease.store.withLock(lease.key, () =>
         Promise.resolve({
@@ -1958,6 +2251,54 @@ describe('quota windows', () => {
     const { id } = await add('b');
     const lease = await poolOf(accounts).acquire(request());
     expect(lease.key).toBe(`account:${id}`);
+  });
+});
+
+describe('database client', () => {
+  it('goes back to the pool with the error that broke it, and only then', async () => {
+    const lost = new Error('Connection terminated unexpectedly');
+    const released: unknown[] = [];
+    const listeners = new Set<(error: Error) => void>();
+    let answer = () => Promise.resolve({ rows: [] });
+    let rollback = answer;
+    const accounts = createAccounts({
+      pool: {
+        connect: () =>
+          Promise.resolve({
+            query: (sql: string) =>
+              sql === 'ROLLBACK' ? rollback() : answer(),
+            release: (error?: Error | boolean) => released.push(error),
+            on: (_event: 'error', listener: (error: Error) => void) =>
+              listeners.add(listener),
+            removeListener: (
+              _event: 'error',
+              listener: (error: Error) => void,
+            ) => listeners.delete(listener),
+          }),
+      },
+      encryptionKey: 'secret',
+      ensureSchema: false,
+    });
+
+    answer = () => Promise.reject(new Error('bad query'));
+    await expect(accounts.stats()).rejects.toThrow('bad query');
+    expect(new Set(released)).toEqual(new Set([undefined]));
+
+    rollback = () => Promise.reject(lost);
+    released.length = 0;
+    await expect(accounts.stats()).rejects.toThrow('bad query');
+    expect(new Set(released)).toEqual(new Set([lost]));
+
+    // The client reports the lost connection after the answer.
+    released.length = 0;
+    rollback = () => Promise.resolve({ rows: [] });
+    answer = () => {
+      for (const listener of listeners) listener(lost);
+      return Promise.resolve({ rows: [] });
+    };
+    await accounts.stats();
+    expect(new Set(released)).toEqual(new Set([lost]));
+    expect(listeners.size).toBe(0);
   });
 });
 

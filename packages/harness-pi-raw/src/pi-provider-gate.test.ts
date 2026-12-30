@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { countArrayMoves } from './array-moves.fixture';
 import {
   installProviderRequestCheck,
   installProviderRequestDefaults,
@@ -278,6 +279,72 @@ describe('installProviderRequestGate', () => {
     expect(outcomes).toEqual(['completed']);
     await expect(stream.result()).resolves.toMatchObject({
       stopReason: 'stop',
+    });
+  });
+
+  describe('when the caller reads more slowly than the provider sends', () => {
+    /** A gated stream whose provider has already sent `count` deltas and ended. */
+    async function backloggedStream(
+      count: number,
+      stopReason: 'stop' | 'error' = 'stop',
+    ) {
+      const { gate, outcomes } = recordingGate();
+      const source = createAssistantMessageEventStream();
+      const stream = gatedRuntime(() => source, gate).streamSimple(model, {});
+      for (let index = 0; index < count; index++) {
+        source.push({ type: 'text_delta', delta: String(index) } as never);
+      }
+      source.push(
+        (stopReason === 'stop'
+          ? { type: 'done', reason: 'stop', message: assistantMessage() }
+          : {
+              type: 'error',
+              reason: 'error',
+              error: assistantMessage('error'),
+            }) as never,
+      );
+      await stream.result();
+      return { stream, outcomes };
+    }
+
+    async function readAll(stream: Stream): Promise<string[]> {
+      const seen: string[] = [];
+      for await (const event of stream) {
+        seen.push((event as { delta?: string }).delta ?? event.type);
+      }
+      return seen;
+    }
+
+    it.each(['stop', 'error'] as const)(
+      'delivers every waiting event in order, then the %s event',
+      async stopReason => {
+        const { stream, outcomes } = await backloggedStream(5, stopReason);
+        await expect(readAll(stream)).resolves.toEqual([
+          ...['0', '1', '2', '3', '4'],
+          stopReason === 'stop' ? 'done' : 'error',
+        ]);
+        expect(outcomes).toEqual([
+          stopReason === 'stop' ? 'completed' : 'failed',
+        ]);
+      },
+    );
+
+    it('keeps the unread events when a reader returns early', async () => {
+      const { stream } = await backloggedStream(4);
+      for await (const event of stream) {
+        if ((event as { delta?: string }).delta === '1') break;
+      }
+      await expect(readAll(stream)).resolves.toEqual(['2', '3', 'done']);
+    });
+
+    it('moves each waiting event a constant number of times', async () => {
+      const { stream } = await backloggedStream(2000);
+      let seen: string[] = [];
+      const moves = await countArrayMoves(async () => {
+        seen = await readAll(stream);
+      });
+      expect(seen).toHaveLength(2001);
+      expect(moves).toBeLessThan(10 * 2000);
     });
   });
 

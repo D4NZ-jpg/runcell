@@ -1,9 +1,12 @@
+export { FifoQueue } from './fifo-queue';
+export { createConcurrentCalls, forEachConcurrent } from './concurrent-calls';
 export { createPi } from './pi-harness';
 export { HARNESS_ID } from './pi-harness-id';
 export type { PiHarnessSettings } from './pi-harness';
 export {
   PI_SILENT_TURN_ABORT_REASON,
   getPiSessionUsageTotals,
+  getUnfinishedPiTurn,
   loadPiCodingAgent,
 } from './pi-session';
 export type {
