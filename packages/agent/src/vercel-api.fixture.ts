@@ -17,6 +17,21 @@ interface FakeSandbox {
   sessionId: string;
   cwd: string;
   session: VirtualSession;
+  status: 'running' | 'stopping' | 'stopped';
+  persistent: boolean;
+  createdAt: number;
+  timeout: number;
+  endedSessionIds: string[];
+  /** The snapshot it was created from. */
+  sourceSnapshotId: string | undefined;
+}
+
+export interface FakeSnapshot {
+  id: string;
+  /** Name of the sandbox it was taken from. */
+  sandbox: string;
+  sourceSessionId: string;
+  creationMethod: 'automatic' | 'manual';
 }
 
 export interface VercelApiBehavior {
@@ -30,6 +45,10 @@ export interface VercelApiBehavior {
   hold?: ((call: string) => Promise<unknown> | undefined) | undefined;
   /** Answer the creation with this error. */
   failCreate?: { status: number; message: string } | undefined;
+  /** How long a session takes to shut down. */
+  stopMs: number;
+  /** Answer a call with this response instead. */
+  respond?: ((call: string) => Response | undefined) | undefined;
   /** Drop the connection of calls for which this returns true. */
   dropConnection?: ((call: string) => boolean) | undefined;
 }
@@ -40,6 +59,12 @@ export interface FakeVercelApi {
   calls: string[];
   /** Names of the sandboxes that exist now. */
   sandboxes: Map<string, FakeSandbox>;
+  /** Snapshots that exist now, by id. They outlive their sandbox. */
+  snapshots: Map<string, FakeSnapshot>;
+  /** Query strings of the deletions of sandboxes. */
+  deleteQueries: URLSearchParams[];
+  /** End every running session as its timeout does. The clock stays as it is. */
+  expireSessions: () => void;
   createdCount: () => number;
   option: { type: 'vercel'; [key: string]: unknown };
 }
@@ -82,8 +107,10 @@ const ndjson = (lines: unknown[]) =>
     headers: { 'content-type': 'application/x-ndjson' },
   });
 
-const notFound = () =>
-  json({ error: { code: 'not_found', message: 'Sandbox not found' } }, 404);
+const failure = (status: number, code: string, message: string) =>
+  json({ error: { code, message } }, status);
+
+const notFound = () => failure(404, 'not_found', 'Sandbox not found');
 
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
@@ -93,6 +120,7 @@ export function createFakeVercelApi(
   const behavior: VercelApiBehavior = {
     createMs: 0,
     callMs: 0,
+    stopMs: 0,
     cwd: '/vercel/sandbox',
     ...initial,
   };
@@ -102,25 +130,60 @@ export function createFakeVercelApi(
     string,
     { finished: unknown; logs: unknown[] }
   >();
+  const snapshots = new Map<string, FakeSnapshot>();
+  const deleteQueries: URLSearchParams[] = [];
   let created = 0;
+  let sessions = 0;
+  let snapshotCount = 0;
   let commands = 0;
+
+  const addSnapshot = (
+    sandbox: FakeSandbox,
+    creationMethod: FakeSnapshot['creationMethod'],
+  ): FakeSnapshot => {
+    snapshotCount += 1;
+    const snapshot = {
+      id: `snap_${snapshotCount}`,
+      sandbox: sandbox.name,
+      sourceSessionId: sandbox.sessionId,
+      creationMethod,
+    };
+    snapshots.set(snapshot.id, snapshot);
+    return snapshot;
+  };
+
+  /** A stop and a timeout of a persistent sandbox both write a snapshot. */
+  const endSession = (sandbox: FakeSandbox) => {
+    if (sandbox.status === 'stopped') return;
+    sandbox.status = 'stopped';
+    if (sandbox.persistent) addSnapshot(sandbox, 'automatic');
+  };
+
+  const describeSnapshot = ({ sandbox: _, ...snapshot }: FakeSnapshot) => ({
+    ...snapshot,
+    region: 'iad1',
+    status: 'created',
+    sizeBytes: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  });
 
   const describeSandbox = (sandbox: FakeSandbox) => ({
     sandbox: {
       name: sandbox.name,
-      persistent: false,
-      createdAt: 1,
-      updatedAt: 1,
+      persistent: sandbox.persistent,
+      createdAt: sandbox.createdAt,
+      updatedAt: sandbox.createdAt,
       currentSessionId: sandbox.sessionId,
-      status: 'running',
+      status: sandbox.status,
     },
     session: {
       id: sandbox.sessionId,
       memory: 1,
       vcpus: 1,
       region: 'iad1',
-      timeout: 1_000_000,
-      status: 'running',
+      timeout: sandbox.timeout,
+      status: sandbox.status,
       requestedAt: 1,
       startedAt: 1,
       createdAt: 1,
@@ -136,16 +199,33 @@ export function createFakeVercelApi(
       return json({ error: { code: 'failed', message } }, status);
     }
     created += 1;
-    const { name = `sandbox-${created}` } = JSON.parse(body) as {
+    sessions += 1;
+    // Taken before the first `await`: parallel creations change the counters.
+    const sessionId = `session${sessions}`;
+    const {
+      name = `sandbox-${created}`,
+      persistent = true,
+      timeout = 300_000,
+      source,
+    } = JSON.parse(body) as {
       name?: string;
+      persistent?: boolean;
+      timeout?: number;
+      source?: { type: string; snapshotId?: string };
     };
     const session = await createVirtualSandboxProvider().createSession();
     await session.run({ command: `mkdir -p ${quote(behavior.cwd)}` });
     const sandbox: FakeSandbox = {
       name,
-      sessionId: `session${created}`,
+      sessionId,
       cwd: behavior.cwd,
       session,
+      status: 'running',
+      persistent,
+      createdAt: Date.now(),
+      timeout,
+      endedSessionIds: [],
+      sourceSnapshotId: source?.snapshotId,
     };
     sandboxes.set(name, sandbox);
     return json(describeSandbox(sandbox));
@@ -201,23 +281,92 @@ export function createFakeVercelApi(
   async function answer(
     method: string,
     route: string,
+    query: URLSearchParams,
     init: RequestInit,
   ): Promise<Response> {
     const body = typeof init.body === 'string' ? init.body : '{}';
     if (route === '/v3/sandboxes' && method === 'POST') {
       return createSandbox(body);
     }
+    if (route === '/v2/sandboxes/snapshots' && method === 'GET') {
+      const listed = [...snapshots.values()].filter(
+        snapshot => snapshot.sandbox === query.get('name'),
+      );
+      return json({
+        snapshots: listed.map(describeSnapshot),
+        pagination: { count: listed.length, next: null },
+      });
+    }
     const sessionId = /session\d+/.exec(route)?.[0];
     const name = /\/v\d\/sandboxes\/([^/]+)/.exec(route)?.[1];
     const sandbox = [...sandboxes.values()].find(candidate =>
       sessionId
-        ? candidate.sessionId === sessionId
+        ? candidate.sessionId === sessionId ||
+          candidate.endedSessionIds.includes(sessionId)
         : candidate.name === decodeURIComponent(name ?? ''),
     );
     if (!sandbox) return notFound();
     if (method === 'DELETE') {
+      // The SDK documents that a deletion shuts a running session down without
+      // a snapshot.
+      if (sandbox.status !== 'stopped') {
+        sandbox.status = 'stopping';
+        await sleep(behavior.stopMs);
+        sandbox.status = 'stopped';
+      }
       sandboxes.delete(sandbox.name);
+      if (query.get('deleteOrphanSnapshots') === 'true') {
+        const used = new Set(
+          [...sandboxes.values()].map(other => other.sourceSnapshotId),
+        );
+        for (const snapshot of snapshots.values()) {
+          if (snapshot.sandbox === sandbox.name && !used.has(snapshot.id)) {
+            snapshots.delete(snapshot.id);
+          }
+        }
+      }
       return json(describeSandbox(sandbox));
+    }
+    if (route.endsWith('/stop') && method === 'POST') {
+      if (sandbox.status === 'running') {
+        sandbox.status = 'stopping';
+        await sleep(behavior.stopMs);
+        endSession(sandbox);
+      }
+      return json(describeSandbox(sandbox));
+    }
+    if (!sessionId && method === 'GET') {
+      if (query.get('resume') !== 'true' || sandbox.status === 'running') {
+        return json(describeSandbox(sandbox));
+      }
+      if (!sandbox.persistent) {
+        return failure(410, 'snapshot_not_found', 'No snapshot to resume');
+      }
+      sessions += 1;
+      sandbox.endedSessionIds.push(sandbox.sessionId);
+      sandbox.sessionId = `session${sessions}`;
+      sandbox.status = 'running';
+      return json({ ...describeSandbox(sandbox), resumed: true });
+    }
+    // Vercel answered so to a command during a stop on 2026-12-29, and the SDK
+    // did not start the sandbox again.
+    if (sandbox.status === 'stopping') {
+      return failure(
+        422,
+        'unprocessable',
+        'Sandbox is stopping and no longer accepts commands.',
+      );
+    }
+    if (sandbox.status === 'stopped' || sessionId !== sandbox.sessionId) {
+      return failure(410, 'sandbox_stopped', 'Sandbox has stopped');
+    }
+    if (route.endsWith('/snapshot') && method === 'POST') {
+      const snapshot = addSnapshot(sandbox, 'manual');
+      sandbox.status = 'stopped';
+      return json({
+        ...describeSandbox(sandbox),
+        snapshot: describeSnapshot(snapshot),
+      });
     }
     if (route.endsWith('/cmd') && method === 'POST') {
       return runCommand(sandbox, body, init.signal ?? undefined);
@@ -256,7 +405,8 @@ export function createFakeVercelApi(
     init: RequestInit = {},
   ): Promise<Response> => {
     const url = input instanceof Request ? input.url : String(input);
-    const route = new URL(url).pathname.replace(/^\/api/, '');
+    const { pathname, searchParams } = new URL(url);
+    const route = pathname.replace(/^\/api/, '');
     const method = init.method ?? 'GET';
     const isCreation = route === '/v3/sandboxes' && method === 'POST';
     const call = `${method} ${route
@@ -264,6 +414,7 @@ export function createFakeVercelApi(
       .replace(/cmd\d+/, '*')
       .replace(/ai-sdk-harness-session-[^/]+/, '*')}`;
     calls.push(call);
+    if (method === 'DELETE') deleteQueries.push(searchParams);
     const { signal } = init;
     await sleep(isCreation ? behavior.createMs : behavior.callMs, undefined, {
       ...(signal ? { signal } : {}),
@@ -282,13 +433,22 @@ export function createFakeVercelApi(
         cause: new Error('read ECONNRESET'),
       });
     }
-    return answer(method, route, init);
+    return (
+      behavior.respond?.(call) ?? answer(method, route, searchParams, init)
+    );
   };
 
   return {
     behavior,
     calls,
     sandboxes,
+    snapshots,
+    deleteQueries,
+    expireSessions: () => {
+      for (const sandbox of sandboxes.values()) {
+        endSession(sandbox);
+      }
+    },
     createdCount: () => created,
     option: {
       type: 'vercel',

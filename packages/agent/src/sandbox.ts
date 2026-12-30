@@ -535,13 +535,18 @@ class LazyVercelSandboxProvider implements SandboxProvider {
     // `name` only named the bootstrap template in the legacy provider; runcell
     // has no bootstrap, so it never reaches the live sandbox.
     const { type: _type, name: _name, ...createSettings } = this.settings;
-    return vercel.createVercelNetworkSandboxSession({
+    const session = await vercel.createVercelNetworkSandboxSession({
       ...createSettings,
       ...(options?.sessionId
         ? { sandboxId: vercelSandboxName(options.sessionId) }
         : {}),
       ...(options?.abortSignal ? { abortSignal: options.abortSignal } : {}),
     });
+    // The snapshot that a sandbox started from is not for runcell to delete.
+    const startsFromOwnFiles =
+      this.settings['source'] === undefined &&
+      this.settings['template'] === undefined;
+    return this.deletingSession(session, startsFromOwnFiles);
   };
 
   resumeSession = async (options: {
@@ -559,11 +564,12 @@ class LazyVercelSandboxProvider implements SandboxProvider {
       }
     }
     try {
-      return await vercel.resumeVercelNetworkSandboxSession({
+      const session = await vercel.resumeVercelNetworkSandboxSession({
         ...lookup,
         sandboxId: vercelSandboxName(options.sessionId),
         ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
       });
+      return this.deletingSession(session, false);
     } catch (error) {
       if (!isVercelNotFoundError(error)) throw error;
     }
@@ -574,10 +580,136 @@ class LazyVercelSandboxProvider implements SandboxProvider {
     return session;
   };
 
+  private deletingSession(
+    session: HarnessV1NetworkSandboxSession,
+    ownsSnapshots: boolean,
+  ): HarnessV1NetworkSandboxSession {
+    return keepsSnapshotOnStop(this.settings)
+      ? session
+      : destroyWithoutSnapshot(session, ownsSnapshots);
+  }
+
   private module(): Promise<VercelSandboxModule> {
     this.modulePromise ??= loadVercelSandboxModule();
     return this.modulePromise;
   }
+}
+
+/**
+ * Whether the caller asked for the snapshot that Vercel writes when a sandbox
+ * stops. Vercel also writes it when none of these settings is there.
+ */
+function keepsSnapshotOnStop(settings: VercelSandboxOption): boolean {
+  const { persistent, snapshotExpiration, keepLastSnapshots } = settings;
+  if (persistent === false) return false;
+  return (
+    persistent !== undefined ||
+    snapshotExpiration !== undefined ||
+    keepLastSnapshots !== undefined
+  );
+}
+
+/** What runcell uses of the `Sandbox` class of `@vercel/sandbox`. */
+interface NativeVercelSandbox {
+  readonly createdAt: Date;
+  currentSession(): { readonly timeout: number };
+  listSnapshots(): Promise<AsyncIterable<{ readonly creationMethod?: string }>>;
+  stop(): Promise<unknown>;
+  delete(options?: { deleteOrphanSnapshots: true }): Promise<void>;
+}
+
+/**
+ * Make `destroy` delete the sandbox while it runs. The adapter stops it first,
+ * and Vercel then writes a snapshot that outlives the sandbox and is billed.
+ *
+ * `sandbox` is a protected member of the adapter's session. If another adapter
+ * version has none, `destroy` stays as it is.
+ */
+function destroyWithoutSnapshot(
+  session: HarnessV1NetworkSandboxSession,
+  ownsSnapshots: boolean,
+): HarnessV1NetworkSandboxSession {
+  const { sandbox } = session as { sandbox?: unknown };
+  if (!isNativeVercelSandbox(sandbox)) return session;
+
+  const remove = async (mayHaveSnapshots: boolean) => {
+    const deletesSnapshots =
+      ownsSnapshots &&
+      mayHaveSnapshots &&
+      (await hasOnlyAutomaticSnapshots(sandbox));
+    await sandbox.delete(
+      deletesSnapshots ? { deleteOrphanSnapshots: true } : undefined,
+    );
+  };
+  const destroy = async () => {
+    try {
+      await remove(hasReachedTimeout(sandbox));
+    } catch (error) {
+      // A sandbox that keeps running is billed until its timeout.
+      await sandbox.stop().catch(() => undefined);
+      if (!isVercelRefusal(error)) throw error;
+      await remove(true);
+    }
+  };
+  // Returns false, instead of throwing, for a read-only `destroy`.
+  Reflect.set(session, 'destroy', destroy);
+  return session;
+}
+
+function isNativeVercelSandbox(value: unknown): value is NativeVercelSandbox {
+  return (
+    isRecord(value) &&
+    typeof value['delete'] === 'function' &&
+    typeof value['stop'] === 'function'
+  );
+}
+
+/** Then Vercel wrote a snapshot, and the SDK resumed the sandbox from it. */
+function hasReachedTimeout(sandbox: NativeVercelSandbox): boolean {
+  try {
+    const age = Date.now() - sandbox.createdAt.getTime();
+    return age >= sandbox.currentSession().timeout;
+  } catch {
+    return false;
+  }
+}
+
+/** False if the caller took a snapshot of the sandbox, or if that is unknown. */
+async function hasOnlyAutomaticSnapshots(
+  sandbox: NativeVercelSandbox,
+): Promise<boolean> {
+  try {
+    for await (const { creationMethod } of await sandbox.listSnapshots()) {
+      if (creationMethod === undefined || creationMethod === 'manual') {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether Vercel refused this request, so that another one after a stop can
+ * succeed. The SDK has already repeated the request after the other errors.
+ */
+function isVercelRefusal(error: unknown): boolean {
+  const status = vercelErrorStatus(error);
+  return (
+    status !== undefined &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 404 &&
+    status !== 429
+  );
+}
+
+function vercelErrorStatus(error: unknown): number | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const status = (error as { response?: { status?: unknown } }).response
+    ?.status;
+  return typeof status === 'number' ? status : undefined;
 }
 
 function vercelSandboxName(sessionId: string): string {
@@ -586,10 +718,7 @@ function vercelSandboxName(sessionId: string): string {
 
 /** The same test as in `Sandbox.getOrCreate` of `@vercel/sandbox`. */
 function isVercelNotFoundError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error as { response?: { status?: unknown } }).response?.status === 404
-  );
+  return vercelErrorStatus(error) === 404;
 }
 
 let warnedSandboxRecreated = false;
