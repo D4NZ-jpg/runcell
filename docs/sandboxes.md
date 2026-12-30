@@ -320,6 +320,9 @@ sandbox: { type: 'vercel', eagerStart: true },
 runcell then creates the sandbox at the start of each run, while the model
 answers. The first tool waits less, but every run pays for a sandbox.
 
+runcell uploads `files` in requests of at most 1000 files and 4 MiB. A larger
+file gets a request of its own.
+
 In all runs that do not wait before the first request:
 
 - If the sandbox does not start, runcell stops the turn and the run rejects with

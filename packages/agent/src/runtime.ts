@@ -114,6 +114,7 @@ import type {
   ToolDefinition,
   ToolExecuteContext,
 } from './types.js';
+import { vercelWriteFiles } from './vercel-files.js';
 import { leaseThreadWorkDir, leaseWorkDir } from './workdir-lease.js';
 
 // `createAgent` validates and normalizes before calling the runtime, so a
@@ -951,7 +952,7 @@ async function runAttemptInWorkDir({
             session,
             workDir: sessionWorkDir,
             files,
-            maxConcurrentWrites: fileCallLimits.writes,
+            limits: fileCallLimits,
             abortSignal,
           });
           abortSignal?.throwIfAborted();
@@ -2302,13 +2303,13 @@ async function seedFiles({
   session,
   workDir,
   files,
-  maxConcurrentWrites,
+  limits,
   abortSignal,
 }: {
   session: SandboxContext['session'];
   workDir: string;
   files: NormalizedFile[];
-  maxConcurrentWrites: number;
+  limits: FileCallLimits;
   abortSignal?: AbortSignal;
 }): Promise<void> {
   // Every `session.run` is a shell spawn (host) or an HTTP round trip
@@ -2322,14 +2323,16 @@ async function seedFiles({
       ),
     ),
   ];
+  let madeParentDirs = true;
   for (let i = 0; i < parentDirs.length; i += SEED_MKDIR_BATCH_SIZE) {
     // Checked here too, because not every session honours the signal.
     abortSignal?.throwIfAborted();
     const batch = parentDirs.slice(i, i + SEED_MKDIR_BATCH_SIZE);
-    await session.run({
+    const { exitCode } = await session.run({
       command: `mkdir -p ${batch.map(shellQuote).join(' ')}`,
       ...(abortSignal ? { abortSignal } : {}),
     });
+    if (exitCode !== 0) madeParentDirs = false;
   }
 
   const writeSeedFile = async (file: NormalizedFile): Promise<void> => {
@@ -2349,10 +2352,60 @@ async function seedFiles({
       });
     }
   };
+  // The call for a single file makes its parent directory again, so it is also
+  // the way to write if a directory is missing.
+  const { batch: batchLimits, writes: maxConcurrentWrites } = limits;
+  const writeFiles =
+    batchLimits && madeParentDirs ? vercelWriteFiles(session) : undefined;
   const rounds = maxConcurrentWrites === 1 ? [files] : toSeedRounds(files);
   for (const round of rounds) {
-    await forEachConcurrent(round, maxConcurrentWrites, writeSeedFile);
+    if (!batchLimits || !writeFiles) {
+      await forEachConcurrent(round, maxConcurrentWrites, writeSeedFile);
+      continue;
+    }
+    await forEachConcurrent(
+      toSeedBatches(round, batchLimits),
+      maxConcurrentWrites,
+      async batch => {
+        abortSignal?.throwIfAborted();
+        await writeFiles(
+          batch.map(file => ({
+            path: path.posix.join(workDir, file.path),
+            content: file.kind === 'text' ? Buffer.from(file.text) : file.bytes,
+          })),
+          abortSignal ? { signal: abortSignal } : undefined,
+        );
+      },
+    );
   }
+}
+
+/** A file above the byte limit gets a batch of its own. */
+function toSeedBatches(
+  files: NormalizedFile[],
+  limits: { files: number; bytes: number },
+): NormalizedFile[][] {
+  const batches: NormalizedFile[][] = [];
+  let batch: NormalizedFile[] = [];
+  let batchBytes = 0;
+  for (const file of files) {
+    const bytes =
+      file.kind === 'text'
+        ? Buffer.byteLength(file.text)
+        : file.bytes.byteLength;
+    if (
+      batch.length === 0 ||
+      batch.length === limits.files ||
+      batchBytes + bytes > limits.bytes
+    ) {
+      batch = [];
+      batchBytes = 0;
+      batches.push(batch);
+    }
+    batch.push(file);
+    batchBytes += bytes;
+  }
+  return batches;
 }
 
 /**
