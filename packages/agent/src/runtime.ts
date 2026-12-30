@@ -872,6 +872,9 @@ async function runAttemptInWorkDir({
    */
   const seenToolCalls = new Set<string>();
   const repeatableToolCalls = new Set<string>();
+  const filesByPath = new Map(files.map(file => [file.path, file]));
+  /** The files whose bytes are a copy, because a read got them on the host. */
+  const hostReadFiles = new Set<NormalizedFile>();
   const pi = createPi({
     ...(await createPiSettings(
       { ...config, credentials, maxConcurrentReads: fileCallLimits.reads },
@@ -911,10 +914,21 @@ async function runAttemptInWorkDir({
               repeatableToolCalls.add(toolCallId);
               await startingSandbox?.settled(abortSignal);
             },
-            claimHostRead: toolCallId => {
-              if (!startingSandbox || startingSandbox.isStarted) return false;
+            claimHostRead: (toolCallId, filePath) => {
+              if (!startingSandbox || startingSandbox.isStarted) {
+                return undefined;
+              }
+              const file = filesByPath.get(filePath);
+              if (!file) return undefined;
               repeatableToolCalls.add(toolCallId);
-              return true;
+              if (file.kind === 'text') return file.text;
+              if (!hostReadFiles.has(file)) {
+                // The caller can change its array. Later reads, and a sandbox
+                // that starts after this one, must have the same content.
+                file.bytes = new Uint8Array(file.bytes);
+                hostReadFiles.add(file);
+              }
+              return file.bytes;
             },
             expectSandbox: () => {
               startingSandbox?.start();

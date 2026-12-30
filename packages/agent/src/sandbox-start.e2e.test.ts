@@ -953,6 +953,80 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       expect(api.calls).toEqual([]);
     });
 
+    it('keeps the content of the first read when the caller changes it', async () => {
+      const seen: string[][] = [];
+      for (const eager of [false, true]) {
+        useNewSettings();
+        if (eager) startEagerly();
+        await warmUp();
+        const bytes = Buffer.from('before');
+        provider.script.answers = [
+          [read('b.bin')],
+          [read('b.bin')],
+          bash('cat b.bin'),
+          'done',
+        ];
+        provider.script.onRequest = () => {
+          if (provider.requests.length === 2) bytes.write('after!');
+        };
+        await createTestAgent().run({
+          prompt: 'go',
+          files: [{ path: 'b.bin', bytes }],
+        });
+        provider.script.onRequest = undefined;
+        seen.push(toolMessages());
+      }
+
+      expect(seen[0]?.join()).not.toContain('after!');
+      expect(seen[0]).toEqual(seen[1]);
+    });
+
+    it('does not answer a read once the run is aborted', async () => {
+      for (const eager of [false, true]) {
+        useNewSettings();
+        if (eager) startEagerly();
+        await warmUp();
+        provider.script.answers = [[read('a.txt')], 'done'];
+        const controller = new AbortController();
+        const abortBeforeTheCall: ExtensionFactory = pi => {
+          pi.on('tool_call', () => {
+            controller.abort();
+          });
+        };
+        const results: unknown[] = [];
+        const { error } = await observe(
+          createTestAgent({
+            pi: { extensions: [abortBeforeTheCall] },
+            events: { onToolResult: result => results.push(result) },
+          }),
+          { prompt: 'go', files, signal: controller.signal },
+        );
+
+        expect(error).toBeInstanceOf(TurnError);
+        expect(JSON.stringify(results)).not.toContain('seeded');
+        expect(api.sandboxes.size).toBe(0);
+      }
+    });
+
+    it('is created when it cannot hold the files', async () => {
+      for (const eager of [false, true]) {
+        useNewSettings();
+        if (eager) startEagerly();
+        await warmUp();
+        provider.script.answers = [[read('a')], [read('a/b.txt')], 'done'];
+        const { error } = await observe(createTestAgent(), {
+          prompt: 'go',
+          files: [
+            { path: 'a', text: 'file' },
+            { path: 'a/b.txt', text: 'child' },
+          ],
+        });
+
+        expect(String(error)).toContain('The sandbox did not start');
+        expect(api.sandboxes.size).toBe(0);
+      }
+    });
+
     it('is not created for any turn of a thread that only reads', async () => {
       await warmUp();
       const agent = createTestAgent();

@@ -65,22 +65,17 @@ it('mirrors the seeded files as a sync from the sandbox does', async () => {
 });
 
 describe('createPiSeededFiles', () => {
-  const bytes = new Uint8Array([0, 255]);
   const files = createPiSeededFiles(
-    [
-      { path: 'data/a.csv', content: 'a,b' },
-      { path: 'empty.txt', content: '' },
-      { path: 'x.bin', content: bytes },
-    ],
+    [{ path: 'data/a.csv' }, { path: 'data.csv' }, { path: 'x.bin' }],
     '/vercel/sandbox/pi_workspace',
   );
 
   it('finds a file by its path and by its absolute path', () => {
     expect(files.isEmpty).toBe(false);
     for (const prefix of ['', '/vercel/sandbox/pi_workspace/']) {
-      expect(files.find(`${prefix}data/a.csv`)).toBe('a,b');
-      expect(files.find(`${prefix}empty.txt`)).toBe('');
-      expect(files.find(`${prefix}x.bin`)).toBe(bytes);
+      for (const path of ['data/a.csv', 'data.csv', 'x.bin']) {
+        expect(files.find(`${prefix}${path}`)).toBe(path);
+      }
     }
   });
 
@@ -90,15 +85,15 @@ describe('createPiSeededFiles', () => {
     'data/',
     './data/a.csv',
     'data//a.csv',
-    'data/../empty.txt',
+    'data/../x.bin',
     'DATA/a.csv',
     '~/data/a.csv',
     '/data/a.csv',
     '/vercel/sandbox/data/a.csv',
     '/vercel/sandbox/pi_workspace',
-    '/vercel/sandbox/pi_workspace//empty.txt',
-    '/vercel/sandbox/pi_workspace/../pi_workspace/empty.txt',
-    '/vercel/sandbox/pi_workspace2/empty.txt',
+    '/vercel/sandbox/pi_workspace//x.bin',
+    '/vercel/sandbox/pi_workspace/../pi_workspace/x.bin',
+    '/vercel/sandbox/pi_workspace2/x.bin',
     '',
     undefined,
     7,
@@ -106,7 +101,13 @@ describe('createPiSeededFiles', () => {
     expect(files.find(inputPath)).toBeUndefined();
   });
 
-  it('is empty without files', () => {
+  it('is empty without files, and when one is below another', () => {
     expect(createPiSeededFiles([], '/w').isEmpty).toBe(true);
+    for (const path of ['a/b', 'a/b/c']) {
+      const conflict = [{ path }, { path: 'a' }, { path: 'x' }];
+      const { isEmpty, find } = createPiSeededFiles(conflict, '/w');
+      expect(isEmpty).toBe(true);
+      expect(find('x')).toBeUndefined();
+    }
   });
 });

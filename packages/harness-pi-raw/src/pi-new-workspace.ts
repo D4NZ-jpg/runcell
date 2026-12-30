@@ -24,11 +24,15 @@ export interface PiNewWorkspace {
     abortSignal: AbortSignal | undefined,
   ) => Promise<void>;
   /**
-   * Called before a `read` of one of `files`. Returns true as long as nothing
-   * has started the sandbox: the workspace then holds exactly `files`, so the
-   * read takes the bytes from there and does not call `waitForSandbox`.
+   * Called before a `read` of the file at `path` of `files`. Returns its content
+   * as long as nothing has started the sandbox: the workspace then holds exactly
+   * `files`, and the read does not call `waitForSandbox`. The sandbox gets the
+   * same content if it starts later.
    */
-  readonly claimHostRead: (toolCallId: string) => boolean;
+  readonly claimHostRead: (
+    toolCallId: string,
+    path: string,
+  ) => string | Uint8Array | undefined;
   /**
    * Called when the model begins to write a call to a builtin tool, so that the
    * sandbox can start before the call is complete. For a `read` that `files`
@@ -43,32 +47,38 @@ export interface PiNewWorkspace {
 export interface PiSeededFiles {
   readonly isEmpty: boolean;
   /**
-   * The content of the file that a tool calls `inputPath`. Knows only the path
-   * in `files` and the same path below the working directory: what another
+   * The path in `files` of the file that a tool calls `inputPath`. Knows only
+   * that path and the same one below the working directory: what another
    * spelling names is for the sandbox to say.
    */
-  find(inputPath: unknown): string | Uint8Array | undefined;
+  find(inputPath: unknown): string | undefined;
 }
 
 export function createPiSeededFiles(
-  files: PiNewWorkspace['files'],
+  files: Iterable<{ readonly path: string }>,
   sandboxWorkDir: string,
 ): PiSeededFiles {
-  const contents = new Map(
-    Array.from(files, file => [file.path, file.content] as const),
-  );
+  const paths = new Set(Array.from(files, file => file.path));
+  // No sandbox can hold a file below another file, so it has to refuse them.
+  if ([...paths].some(path => isBelowAny(path, paths))) paths.clear();
   const prefix = `${sandboxWorkDir}/`;
   return {
-    isEmpty: contents.size === 0,
+    isEmpty: paths.size === 0,
     find(inputPath) {
       if (typeof inputPath !== 'string') return undefined;
-      return contents.get(
-        inputPath.startsWith(prefix)
-          ? inputPath.slice(prefix.length)
-          : inputPath,
-      );
+      const path = inputPath.startsWith(prefix)
+        ? inputPath.slice(prefix.length)
+        : inputPath;
+      return paths.has(path) ? path : undefined;
     },
   };
+}
+
+function isBelowAny(path: string, files: ReadonlySet<string>): boolean {
+  for (let at = path.indexOf('/'); at !== -1; at = path.indexOf('/', at + 1)) {
+    if (files.has(path.slice(0, at))) return true;
+  }
+  return false;
 }
 
 /** Do for a new workspace what the first mirror sync does for a live one. */

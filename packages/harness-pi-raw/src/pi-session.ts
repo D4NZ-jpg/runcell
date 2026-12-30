@@ -2233,8 +2233,12 @@ function readSeededFilesFirst(
     ...definition,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       const input = params as ReadToolInput;
-      const content = seededFiles.find(input.file_path);
-      if (content === undefined || !newWorkspace.claimHostRead(toolCallId)) {
+      const path = seededFiles.find(input.file_path);
+      const content =
+        path === undefined
+          ? undefined
+          : newWorkspace.claimHostRead(toolCallId, path);
+      if (content === undefined) {
         return definition.execute(toolCallId, params, signal, onUpdate, ctx);
       }
       const buffer =
