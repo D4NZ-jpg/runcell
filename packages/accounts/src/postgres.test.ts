@@ -3,7 +3,7 @@ import {
   createPostgresCredentialStore,
   type PostgresPool,
 } from '@runcell/postgres-credentials';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createAccounts, type AccountsOptions } from './accounts.js';
 import { accountsSql } from './database.js';
 import type { AccountsEvent } from './events.js';
@@ -636,6 +636,146 @@ describe.runIf(Boolean(connectionString))('on a real Postgres', () => {
       await Promise.all(pools.map(pool => pool.end()));
     }
   }, 60_000);
+
+  // Nobody listens for errors of the pool or of its clients here. An `error`
+  // event without a listener would end the process, and fails the test run.
+  it('rejects a call whose connection breaks and discards the client', async () => {
+    const { default: pg } = await import('pg');
+    const table = `accounts_break_${Date.now()}`;
+    const admin = new pg.Pool({ connectionString, max: 2 });
+    // `list()` uses two connections at once, and the test breaks only one.
+    const pool = new pg.Pool({
+      connectionString,
+      max: 1,
+      application_name: table,
+    });
+    const fake = createProvider();
+    const accounts = createAccounts({
+      pool,
+      encryptionKey: 'secret',
+      providers: [fake.provider],
+      table,
+      credentialsTable: `${table}_c`,
+    });
+    const actor = 'dan';
+    const breakWhileWaiting = async (
+      lockSql: string,
+      call: () => Promise<unknown>,
+    ) => {
+      const blocker = await admin.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(lockSql);
+        const outcome = expect(call()).rejects.toMatchObject({ code: '57P01' });
+        await vi.waitFor(
+          async () => {
+            const { rowCount } = await admin.query(
+              `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+               WHERE application_name = $1 AND wait_event_type = 'Lock'`,
+              [table],
+            );
+            expect(rowCount).toBe(1);
+          },
+          { timeout: 5000 },
+        );
+        await outcome;
+      } finally {
+        await blocker.query('ROLLBACK');
+        blocker.release();
+      }
+    };
+
+    try {
+      await breakWhileWaiting(
+        `SELECT pg_advisory_xact_lock(hashtext('runcell-accounts-schema:${table}'))`,
+        () => accounts.stats(),
+      );
+      const { account } = await accounts.importAccount(
+        { name: 'a', credential: fake.issue('a') },
+        { actor },
+      );
+      const lockTable = `LOCK TABLE "${table}" IN ACCESS EXCLUSIVE MODE`;
+      const lockRow = `SELECT 1 FROM "${table}" FOR UPDATE`;
+      await breakWhileWaiting(lockTable, () => accounts.stats());
+      await breakWhileWaiting(lockTable, () => accounts.check());
+      await breakWhileWaiting(lockRow, () =>
+        accounts.rename(account.id, { name: 'b', actor }),
+      );
+      await breakWhileWaiting(lockRow, () =>
+        accounts.remove(account.id, { confirm: 'a', actor }),
+      );
+      await breakWhileWaiting(lockRow, () =>
+        poolOf(accounts).acquire({
+          provider: 'fake',
+          runId: 'run',
+          triedKeys: [],
+        }),
+      );
+      await expect(accounts.list()).resolves.toMatchObject({
+        accounts: [{ name: 'a' }],
+      });
+      expect(pool.totalCount).toBe(1);
+    } finally {
+      await admin.query(
+        `DROP TABLE IF EXISTS "${table}", "${table}_c", "${table}_state"`,
+      );
+      await pool.end();
+      await admin.end();
+    }
+  }, 30_000);
+
+  it('discards a client whose query timed out', async () => {
+    const { default: pg } = await import('pg');
+    const table = `accounts_query_timeout_${Date.now()}`;
+    const admin = new pg.Pool({ connectionString, max: 1 });
+    const pool = new pg.Pool({ connectionString, max: 1, query_timeout: 300 });
+    const accounts = createAccounts({
+      pool,
+      encryptionKey: 'secret',
+      table,
+      ensureSchema: false,
+    });
+    const blocker = await admin.connect();
+    try {
+      await blocker.query(`CREATE TABLE "${table}" ()`);
+      await blocker.query('BEGIN');
+      await blocker.query(`LOCK TABLE "${table}" IN ACCESS EXCLUSIVE MODE`);
+      await expect(accounts.stats()).rejects.toThrow('Query read timeout');
+      // It still waits for the lock, so the next call must not get it.
+      expect(pool.totalCount).toBe(0);
+    } finally {
+      await blocker.query('ROLLBACK');
+      await blocker.query(`DROP TABLE IF EXISTS "${table}"`);
+      blocker.release();
+      await pool.end();
+      await admin.end();
+    }
+  });
+
+  it('keeps a client whose query failed, and leaves no listener on it', async () => {
+    const { default: pg } = await import('pg');
+    const table = `accounts_failed_query_${Date.now()}`;
+    const pool = new pg.Pool({ connectionString, max: 1 });
+    const accounts = createAccounts({
+      pool,
+      encryptionKey: 'secret',
+      table,
+      ensureSchema: false,
+    });
+    try {
+      const client = await pool.connect();
+      client.release();
+      for (let call = 0; call < 12; call += 1) {
+        await expect(accounts.stats()).rejects.toMatchObject({ code: '42P01' });
+      }
+      // The listener of the pool, for as long as the client is idle.
+      expect(client.listenerCount('error')).toBe(1);
+      expect(await pool.connect()).toBe(client);
+      client.release();
+    } finally {
+      await pool.end();
+    }
+  });
 
   it.each([1, 2])(
     'checks every account when logins take longer to refresh than a pool of %i waits',

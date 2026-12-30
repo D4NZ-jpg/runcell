@@ -220,15 +220,20 @@ a lockable store. The official Postgres implementation is
 import pg from 'pg';
 import { createPostgresCredentialStore } from '@runcell/postgres-credentials';
 
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+pool.on('error', error => console.error(error));
 const store = createPostgresCredentialStore({
-  pool: new pg.Pool({ connectionString: process.env.DATABASE_URL }),
+  pool,
   encryptionKey: process.env.CREDENTIAL_STORE_SECRET, // optional, at-rest encryption
 });
 ```
 
-It serializes concurrent refreshes across deployments on a Postgres row lock,
-so a rotated token is never clobbered. When the database is unreachable, it
-serves the last blob that the process read (`cacheFallback`, on by default).
+Keep the `error` listener on the pool: `pg` reports a lost idle connection
+there, and without a listener Node.js ends the process.
+
+The store serializes concurrent refreshes across deployments on a Postgres row
+lock, so a rotated token is never clobbered. When the database is unreachable,
+it serves the last blob that the process read (`cacheFallback`, on by default).
 If a rotated token fails to save, the store keeps it and saves it later. To
 store a new login, call `store.replace(key, blob)`.
 For all options (`table`, `ensureTable`, `lockTimeoutMs`, `cacheFallback`,
