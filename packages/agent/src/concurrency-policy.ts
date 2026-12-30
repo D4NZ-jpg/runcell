@@ -264,14 +264,66 @@ export interface ConcurrencyWaiter {
 const MAX_STARTED_IN_A_ROW = 9;
 
 /**
+ * The waiting requests in the order in which they get slots: by priority, then
+ * by age. With started requests, a new run of a workload goes after as many
+ * started requests of its priority as are left of the nine in a row, and the
+ * next new run after nine more.
+ */
+function inGrantOrder(
+  limits: ResolvedConcurrencyLimits,
+  waiters: readonly ConcurrencyWaiter[],
+  startedInARow: ReadonlyMap<string, number>,
+): ConcurrencyWaiter[] {
+  const startedOf = new Map<number, number>();
+  const newOf = new Map<string, number>();
+  const placed: {
+    waiter: ConcurrencyWaiter;
+    priority: number;
+    isStarted: boolean;
+    /** How many started requests of the same priority go first. */
+    place: number;
+  }[] = [];
+  for (const waiter of [...waiters].sort((a, b) => a.seq - b.seq)) {
+    const { workload, isStarted = false } = waiter;
+    if (!Object.hasOwn(limits.workloads, workload)) continue;
+    const { priority } = resolveWorkload(limits, workload).settings;
+    let place: number;
+    if (isStarted) {
+      place = (startedOf.get(priority) ?? 0) + 1;
+      startedOf.set(priority, place);
+    } else {
+      const before = newOf.get(workload) ?? 0;
+      const left = MAX_STARTED_IN_A_ROW - (startedInARow.get(workload) ?? 0);
+      place = Math.max(0, left) + before * MAX_STARTED_IN_A_ROW;
+      newOf.set(workload, before + 1);
+    }
+    placed.push({ waiter, priority, isStarted, place });
+  }
+  for (const entry of placed) {
+    // After the last started request, new runs keep the order of their age.
+    entry.place = Math.min(entry.place, startedOf.get(entry.priority) ?? 0);
+  }
+  return placed
+    .sort(
+      (a, b) =>
+        b.priority - a.priority ||
+        a.place - b.place ||
+        Number(b.isStarted) - Number(a.isStarted) ||
+        a.waiter.seq - b.waiter.seq,
+    )
+    .map(({ waiter }) => waiter);
+}
+
+/**
  * Choose which waiting requests to grant now. Deterministic: callers run it
  * inside their atomic section with the valid active slot counts (expired
  * leases already removed) and live waiters.
  *
  * `startedInARow` holds, by workload, how many slots started runs got since
  * the workload last started a new run. A limiter that sets `isStarted` keeps
- * one map and passes it to each call, which updates it. Then started runs
- * cannot hold back new ones forever.
+ * one map with its slots and passes it to each call, which updates it. All
+ * workers that share the slots must share it. Then started runs cannot hold
+ * back new ones forever.
  *
  * - Total active never exceeds `maxConcurrent`; a workload's active never
  *   exceeds its `maxConcurrent`.
@@ -281,7 +333,7 @@ const MAX_STARTED_IN_A_ROW = 9;
  * - Higher priority first among workloads with room; ties go to the oldest
  *   head of queue; FIFO within a workload.
  * - Waiters with `isStarted` go before the others of the same priority, except
- *   that a new run gets a slot after nine in a row for started runs.
+ *   that a new run gets a slot after at most nine in a row for started runs.
  * - A workload blocked by its own ceiling or by reservations never blocks
  *   another workload.
  */
@@ -297,33 +349,6 @@ export function selectConcurrencyGrants(
     active.set(workload, count);
     total += count;
   }
-  interface Queue {
-    started: ConcurrencyWaiter[];
-    fresh: ConcurrencyWaiter[];
-  }
-  const queues = new Map<string, Queue>();
-  for (const waiter of [...waiters].sort((a, b) => a.seq - b.seq)) {
-    if (!Object.hasOwn(limits.workloads, waiter.workload)) {
-      continue;
-    }
-    let queue = queues.get(waiter.workload);
-    if (!queue) {
-      queue = { started: [], fresh: [] };
-      queues.set(waiter.workload, queue);
-    }
-    (waiter.isStarted ? queue.started : queue.fresh).push(waiter);
-  }
-
-  /** The next waiter of a workload. A lower `rank` goes first. */
-  const headOf = (workload: string, { started, fresh }: Queue) => {
-    const isNewRunNext =
-      (startedInARow.get(workload) ?? 0) >= MAX_STARTED_IN_A_ROW;
-    if (fresh[0] && isNewRunNext) {
-      return { waiter: fresh[0], rank: 0, from: fresh };
-    }
-    if (started[0]) return { waiter: started[0], rank: 1, from: started };
-    return fresh[0] && { waiter: fresh[0], rank: 2, from: fresh };
-  };
 
   const unmetReservations = (except: string): number => {
     let sum = 0;
@@ -336,50 +361,35 @@ export function selectConcurrencyGrants(
   };
 
   const grants: string[] = [];
-  while (total < limits.maxConcurrent) {
-    let best:
-      | {
-          workload: string;
-          head: NonNullable<ReturnType<typeof headOf>>;
-          priority: number;
-        }
-      | undefined;
-    for (const [workload, queue] of queues) {
-      const head = headOf(workload, queue);
-      const settings = limits.workloads[workload];
-      if (!head || !settings) {
-        continue;
-      }
-      if ((active.get(workload) ?? 0) >= settings.maxConcurrent) {
-        continue;
-      }
-      if (total + 1 + unmetReservations(workload) > limits.maxConcurrent) {
-        continue;
-      }
-      if (
-        !best ||
-        settings.priority > best.priority ||
-        (settings.priority === best.priority &&
-          (head.rank - best.head.rank ||
-            head.waiter.seq - best.head.waiter.seq) < 0)
-      ) {
-        best = { workload, head, priority: settings.priority };
-      }
+  // A grant never makes room for a workload that had none, so one pass is
+  // enough, and a blocked workload stays blocked.
+  const blocked = new Set<string>();
+  for (const { id, workload, isStarted } of inGrantOrder(
+    limits,
+    waiters,
+    startedInARow,
+  )) {
+    if (total >= limits.maxConcurrent) break;
+    if (blocked.has(workload)) continue;
+    const { maxConcurrent } = resolveWorkload(limits, workload).settings;
+    if (
+      (active.get(workload) ?? 0) >= maxConcurrent ||
+      total + 1 + unmetReservations(workload) > limits.maxConcurrent
+    ) {
+      blocked.add(workload);
+      continue;
     }
-    if (!best) {
-      break;
-    }
-    best.head.from.shift();
-    if (best.head.waiter.isStarted) {
+    active.set(workload, (active.get(workload) ?? 0) + 1);
+    total += 1;
+    grants.push(id);
+    if (isStarted) {
       for (const name of Object.keys(limits.workloads)) {
-        startedInARow.set(name, (startedInARow.get(name) ?? 0) + 1);
+        const count = (startedInARow.get(name) ?? 0) + 1;
+        startedInARow.set(name, Math.min(count, MAX_STARTED_IN_A_ROW));
       }
     } else {
-      startedInARow.set(best.workload, 0);
+      startedInARow.set(workload, 0);
     }
-    active.set(best.workload, (active.get(best.workload) ?? 0) + 1);
-    total += 1;
-    grants.push(best.head.waiter.id);
   }
   return grants;
 }

@@ -12,7 +12,7 @@ export interface ConcurrencyConformanceSetup {
   /** Lease validity without renewal, in milliseconds. */
   leaseTtlMs: number;
   /** The `queueOrder` option of the suite. */
-  queueOrder: ConcurrencyQueueOrder | undefined;
+  queueOrder?: ConcurrencyQueueOrder;
 }
 
 export interface ConcurrencyConformanceOptions {
@@ -114,7 +114,7 @@ export function concurrencyConformanceCases(
       const limiter = await options.createLimiter({
         capacity,
         leaseTtlMs,
-        queueOrder: options.queueOrder,
+        ...(options.queueOrder ? { queueOrder: options.queueOrder } : {}),
       });
       try {
         await body(limiter);
@@ -187,33 +187,60 @@ export function concurrencyConformanceCases(
         name: 'started runs cannot hold back a new run forever',
         run: withLimiter(1, longTtl, async limiter => {
           const holder = await acquire(limiter);
-          let isNewRunServed = false;
-          let before = 0;
+          const served: string[] = [];
           // At each release, two requests of started runs are waiting.
           const started = Array.from({ length: 3 }, async () => {
-            while (!isNewRunServed && before < 100) {
+            while (!served.includes('n') && served.length < 100) {
               const lease = await acquire(limiter, undefined, true);
-              before += 1;
+              served.push('s');
               await sleep(1);
               await limiter.release(lease);
             }
           });
           const newRun = acquire(limiter).then(async lease => {
-            isNewRunServed = true;
+            served.push('n');
             await limiter.release(lease);
           });
           await sleep(settle);
           await limiter.release(holder);
           await Promise.all([...started, newRun]);
+          const before = served.indexOf('n');
           check(
-            before < 100,
-            'a new run got no slot while started runs waited',
+            before === 9,
+            `${before} slots in a row went to started runs, not 9`,
           );
-          check(before > 1, 'a new run went before started runs');
         }),
       },
     ],
   };
+  orderCases['started-first'].push({
+    name: 'keeps a slot for a new run when many slots are free at once',
+    run: withLimiter(12, ttl, async limiter => {
+      // Never renewed or released, so the slots expire together.
+      await Promise.all(Array.from({ length: 12 }, () => acquire(limiter)));
+      const stop = new AbortController();
+      const served: string[] = [];
+      const queued = ['n', ...Array.from({ length: 14 }, () => 's')].map(
+        async label => {
+          const lease = await acquire(limiter, stop.signal, label === 's');
+          served.push(label);
+          return lease;
+        },
+      );
+      const end = Date.now() + ttl * 20;
+      while (served.length < 12 && Date.now() < end) await sleep(1);
+      const first = served.slice(0, 12);
+      stop.abort(new Error('The case has ended.'));
+      for (const result of await Promise.allSettled(queued)) {
+        if (result.status === 'fulfilled') await limiter.release(result.value);
+      }
+      check(first.length === 12, 'the expired slots were not granted');
+      check(
+        first.includes('n'),
+        'started runs got all slots of one allocation',
+      );
+    }),
+  });
 
   return [
     ...(options.queueOrder ? orderCases[options.queueOrder] : []),

@@ -6,10 +6,17 @@
  */
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import { z } from 'zod';
+import type { ConcurrencyConformanceSetup } from './concurrency-kit.js';
 import type { Agent, ConcurrencyLimiter, ConcurrencyStats } from './index.js';
 import { createAgent, createConcurrencyLimiter } from './index.js';
 
 function typeChecks() {
+  // Written before the suite had a `queueOrder`.
+  expectTypeOf<{
+    capacity: number;
+    leaseTtlMs: number;
+  }>().toExtend<ConcurrencyConformanceSetup>();
+
   const claude = createConcurrencyLimiter({
     maxConcurrent: 8,
     workloads: {

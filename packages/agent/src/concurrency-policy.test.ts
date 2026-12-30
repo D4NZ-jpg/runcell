@@ -279,6 +279,28 @@ describe('selectConcurrencyGrants with started runs', () => {
     expect(servedUntilNew(one, 'default', ['n1', 'default'])).toBe(9);
   });
 
+  it('applies the limit of nine inside one allocation', () => {
+    const waiting = queue(
+      ['n1', 'default'],
+      ['n2', 'default'],
+      ...Array.from(
+        { length: 20 },
+        (_, i) => [`s${i}`, 'default'] as [string, string],
+      ),
+    );
+    const grant = (maxConcurrent: number, startedInARow: Map<string, number>) =>
+      selectConcurrencyGrants(
+        resolveConcurrencyLimits({ maxConcurrent }),
+        new Map(),
+        waiting,
+        startedInARow,
+      ).join(' ');
+    expect(grant(12, new Map())).toBe('s0 s1 s2 s3 s4 s5 s6 s7 s8 n1 s9 s10');
+    const count = new Map([['default', 8]]);
+    expect(grant(2, count)).toBe('s0 n1');
+    expect(count.get('default')).toBe(0);
+  });
+
   it('counts the slots that started runs of another workload got', () => {
     expect(servedUntilNew(two, 'a', ['n1', 'b'])).toBe(9);
   });
