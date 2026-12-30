@@ -4,10 +4,29 @@ This file records all notable changes to `@runcell/postgres-concurrency`. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.1.2 - 2026-12-30
+
+**Replace all workers quickly.** While workers of 0.1.1 or earlier still run,
+slots can expire early, also those of new workers. Keep `leaseTtlMs` and
+`queueEntryTtlMs` at 5000 or more during the deploy. If you need a shorter value
+for one of them, stop the old workers before the new ones start.
 
 ### Changed
 
+- Each operation is one message to the database. Before, taking a slot needed 11
+  round trips and a release 10 or 11, most of them while the limiter's row lock
+  was held. With a slow database or many runs on one pool, runs now get their
+  slots instead of losing them. A pool that cannot send several statements in one
+  `query()` call still works, but slower.
+- Requests, releases and cancellations of one limiter object that arrive together
+  share one transaction. Renewals have their own.
+- Acquires, releases and renewals run a second time if their connection breaks or
+  does not answer. The first answer counts.
+- A worker that waits for the row lock returns its connection after a short time
+  and asks again, so renewals can use it. A shorter `lock_timeout` of your
+  database role stays in force. Use the same one for all connections of the pool.
+- A worker that starts no longer creates the existing index again. That locked the
+  table and could block the renewals of all workers.
 - One check now covers all requests that wait on a limiter object. Before,
   each waiting request ran its own transaction every `pollIntervalMs`, so the
   database load increased with the queue.
@@ -20,13 +39,15 @@ the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   `queueEntryTtlMs`.
 - A check that grants no slot does not wait for the database's disk. Thus, a
   slow disk does not extend its locks.
-- During a rolling deploy from 0.1.1 or earlier, keep `leaseTtlMs` and
-  `queueEntryTtlMs` at 5000 or more. With a `leaseTtlMs` of 1500, more waiting
-  requests failed while old and new workers ran together. If you need a shorter
-  value for one of them, stop the old workers before the new ones start.
 
 ### Fixed
 
+- A database connection that breaks while the package uses it no longer ends the
+  process. This happened when the database restarted or switched to a standby.
+  Only the call that used the connection fails, and the next one works. Your pool
+  still needs `pool.on('error', ...)` for idle connections; see the README.
+- A lease is no longer reported longer than it is if your application returned the
+  client in an open transaction. Two workers could then use one slot.
 - A request that is already in the queue ends when it is cancelled or when its
   wait limit passes, also if the database does not answer. Until the database
   answers, each request can use up to two connections, including its
