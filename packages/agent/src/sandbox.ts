@@ -376,7 +376,10 @@ export function resolveSandboxConfig(sandbox: unknown): SandboxConfig {
 export interface FileCallLimits {
   reads: number;
   writes: number;
-  /** Set if one write call may take many files: the most that it takes. */
+  /**
+   * Set if one write call may take many files: the most that it takes. `bytes`
+   * counts their content. The archive also has their paths, and is compressed.
+   */
   batch?: { files: number; bytes: number };
 }
 
@@ -390,9 +393,9 @@ export function fileCallLimitsFor(config: SandboxConfig): FileCallLimits {
     // `@ai-sdk/sandbox-vercel` sends two requests per write, and the first of
     // them is not retried when the service answers 429. Reads are retried.
     //
-    // Vercel documents no size limit for an upload. 4 MiB stays below the 4.5 MB
-    // that its functions accept, and bounds what the parallel uploads hold in
-    // memory. The number of files bounds the work of one request.
+    // Vercel documents no size limit for an upload. 4 MiB bounds what the
+    // parallel uploads hold in memory, and the number of files bounds the work
+    // of one request. After a 413 the files are sent one by one.
     case 'vercel':
       return {
         reads: 16,

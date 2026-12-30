@@ -3,6 +3,7 @@
  * real provider client and real Vercel adapter; the model and the Vercel API
  * are fakes on this machine.
  */
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -1805,6 +1806,37 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       expect(listing.stdout.trim()).toBe('50');
       expect(sizes).toHaveLength(3);
       expect(new Set(sizes).size).toBe(1);
+    });
+
+    it('gets the files of a request that is too large one by one', async () => {
+      const sizes: number[] = [];
+      answerCalls((path, body) => {
+        if (!path.endsWith('/fs/write')) return undefined;
+        const { byteLength } = body as Uint8Array;
+        sizes.push(byteLength);
+        return byteLength > 10_000
+          ? new Response('{}', { status: 413 })
+          : undefined;
+      });
+      // Random bytes, which the archive cannot make smaller.
+      const files = Array.from({ length: 20 }, (_, i) => ({
+        path: `data/${i}.bin`,
+        bytes: Uint8Array.from(randomBytes(2_000)),
+      }));
+      const handle = await seed(files);
+
+      for (const { path, bytes } of files) {
+        expect(await handle.readFile(path), path).toEqual(bytes);
+      }
+      expect(sizes).toHaveLength(21);
+    });
+
+    it.each([400, 403])('fails when a request gets a %i', async status => {
+      answerCalls(path =>
+        path.endsWith('/fs/write') ? new Response('{}', { status }) : undefined,
+      );
+      await expect(seed(smallFiles(3))).rejects.toThrow(`${status}`);
+      expect(uploads()).toHaveLength(0);
     });
 
     it('sends no more of them after an abort', async () => {

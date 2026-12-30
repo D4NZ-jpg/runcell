@@ -27,3 +27,11 @@ export function vercelWriteFiles(
     ? (sandbox.writeFiles.bind(sandbox) as WriteFiles)
     : undefined;
 }
+
+/** Vercel refused a request for its size. It documents no limit for uploads. */
+export function isTooLargeError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as { response?: { status?: unknown } }).response?.status === 413
+  );
+}

@@ -114,7 +114,7 @@ import type {
   ToolDefinition,
   ToolExecuteContext,
 } from './types.js';
-import { vercelWriteFiles } from './vercel-files.js';
+import { isTooLargeError, vercelWriteFiles } from './vercel-files.js';
 import { leaseThreadWorkDir, leaseWorkDir } from './workdir-lease.js';
 
 // `createAgent` validates and normalizes before calling the runtime, so a
@@ -2368,13 +2368,19 @@ async function seedFiles({
       maxConcurrentWrites,
       async batch => {
         abortSignal?.throwIfAborted();
-        await writeFiles(
-          batch.map(file => ({
-            path: path.posix.join(workDir, file.path),
-            content: file.kind === 'text' ? Buffer.from(file.text) : file.bytes,
-          })),
-          abortSignal ? { signal: abortSignal } : undefined,
-        );
+        try {
+          await writeFiles(
+            batch.map(file => ({
+              path: path.posix.join(workDir, file.path),
+              content:
+                file.kind === 'text' ? Buffer.from(file.text) : file.bytes,
+            })),
+            abortSignal ? { signal: abortSignal } : undefined,
+          );
+        } catch (error) {
+          if (!isTooLargeError(error)) throw error;
+          for (const file of batch) await writeSeedFile(file);
+        }
       },
     );
   }
