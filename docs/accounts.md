@@ -20,8 +20,11 @@ npm install runcell @runcell/accounts
 import pg from 'pg';
 import { createAccounts } from '@runcell/accounts';
 
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+pool.on('error', error => console.error(error));
+
 export const accounts = createAccounts({
-  pool: new pg.Pool({ connectionString: process.env.DATABASE_URL }),
+  pool,
   encryptionKey: process.env.ACCOUNTS_SECRET!,
   onEvent: async event => {
     if (event.type === 'account.login_lost') {
@@ -30,6 +33,9 @@ export const accounts = createAccounts({
   },
 });
 ```
+
+Keep the `error` listener on the pool: `pg` reports a lost idle connection
+there, and without a listener Node.js ends the process.
 
 1. Use the accounts in your agents:
 

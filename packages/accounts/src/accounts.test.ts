@@ -2254,6 +2254,54 @@ describe('quota windows', () => {
   });
 });
 
+describe('database client', () => {
+  it('goes back to the pool with the error that broke it, and only then', async () => {
+    const lost = new Error('Connection terminated unexpectedly');
+    const released: unknown[] = [];
+    const listeners = new Set<(error: Error) => void>();
+    let answer = () => Promise.resolve({ rows: [] });
+    let rollback = answer;
+    const accounts = createAccounts({
+      pool: {
+        connect: () =>
+          Promise.resolve({
+            query: (sql: string) =>
+              sql === 'ROLLBACK' ? rollback() : answer(),
+            release: (error?: Error | boolean) => released.push(error),
+            on: (_event: 'error', listener: (error: Error) => void) =>
+              listeners.add(listener),
+            removeListener: (
+              _event: 'error',
+              listener: (error: Error) => void,
+            ) => listeners.delete(listener),
+          }),
+      },
+      encryptionKey: 'secret',
+      ensureSchema: false,
+    });
+
+    answer = () => Promise.reject(new Error('bad query'));
+    await expect(accounts.stats()).rejects.toThrow('bad query');
+    expect(new Set(released)).toEqual(new Set([undefined]));
+
+    rollback = () => Promise.reject(lost);
+    released.length = 0;
+    await expect(accounts.stats()).rejects.toThrow('bad query');
+    expect(new Set(released)).toEqual(new Set([lost]));
+
+    // The client reports the lost connection after the answer.
+    released.length = 0;
+    rollback = () => Promise.resolve({ rows: [] });
+    answer = () => {
+      for (const listener of listeners) listener(lost);
+      return Promise.resolve({ rows: [] });
+    };
+    await accounts.stats();
+    expect(new Set(released)).toEqual(new Set([lost]));
+    expect(listeners.size).toBe(0);
+  });
+});
+
 describe('schema upgrade', () => {
   it('lends accounts before accountsSql() added the count of runs', async () => {
     const { accounts, actor, add, sql, tables } = setup({

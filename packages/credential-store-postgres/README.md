@@ -13,6 +13,7 @@ import { createAgent } from 'runcell';
 import { createPostgresCredentialStore } from '@runcell/postgres-credentials';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+pool.on('error', error => console.error(error));
 const store = createPostgresCredentialStore({ pool });
 
 const agent = createAgent({
@@ -23,6 +24,9 @@ const agent = createAgent({
 
 The pool is typed structurally, so any pg-compatible pool works and `pg`
 itself is not a dependency of this package.
+
+Keep the `error` listener on the pool: `pg` reports a lost idle connection
+there, and without a listener Node.js ends the process.
 
 ## How it works
 

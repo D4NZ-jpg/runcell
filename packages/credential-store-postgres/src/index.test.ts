@@ -34,7 +34,7 @@ interface FakeDb {
    * with `applied` keeps the write, like a lost acknowledgement.
    */
   failure?: {
-    at: 'UPDATE' | 'COMMIT' | 'WITH';
+    at: 'INSERT' | 'UPDATE' | 'COMMIT' | 'WITH';
     code: string;
     times: number;
     applied?: boolean;
@@ -416,6 +416,7 @@ describe('createPostgresCredentialStore', () => {
           code: 'ECONNREFUSED',
         });
       };
+      const connect = vi.spyOn(db.pool, 'connect');
       if (outage === 'before') goDown();
       const failed = store.withLock('agent-1', provider.refresh);
       await new Promise(resolve => setTimeout(resolve, 10));
@@ -424,6 +425,8 @@ describe('createPostgresCredentialStore', () => {
 
       await Promise.all([healthy, failed]);
       expect(provider.sent).toEqual(['r0', 'r1']);
+      // A call that gets no connection does not wait for a second one.
+      expect(connect).toHaveBeenCalledTimes(outage === 'before' ? 1 : 2);
     },
   );
 
@@ -546,6 +549,76 @@ describe('createPostgresCredentialStore', () => {
       'provider reset',
     );
     expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { times: 1, sees: 'the row', expected: blobB },
+    { times: 2, sees: 'the cached blob', expected: blobA },
+  ])(
+    'sees $sees after losing $times connections before the callback',
+    async ({ times, expected }) => {
+      const db = createFakeDb();
+      const store = createPostgresCredentialStore({ pool: db.pool });
+      await store.withLock('agent-1', async () => ({ result: 0, next: blobA }));
+      // Another process saved a new login.
+      db.rows.set('agent-1', blobB);
+
+      db.failure = { at: 'INSERT', code: '57P01', times: Infinity };
+      await expect(store.replace('agent-1', blobA)).rejects.toThrow(
+        'connection lost',
+      );
+
+      db.failure.times = times;
+      const fn = vi.fn(async (current: AuthBlob | undefined) => ({
+        result: current,
+      }));
+      expect(await store.withLock('agent-1', fn)).toEqual(expected);
+      expect(fn).toHaveBeenCalledTimes(1);
+      expect(db.checkedOut).toBe(0);
+    },
+  );
+
+  it('releases a client with the error that broke it, and only then', async () => {
+    const db = createFakeDb();
+    const lost = new Error('Connection terminated unexpectedly');
+    const released: unknown[] = [];
+    const listeners = new Set<(error: Error) => void>();
+    let rollbackFails = false;
+    const store = createPostgresCredentialStore({
+      pool: {
+        connect: async () => {
+          const client = await db.pool.connect();
+          return {
+            query: (sql, params) =>
+              rollbackFails && sql === 'ROLLBACK'
+                ? Promise.reject(lost)
+                : client.query(sql, params),
+            release: error => {
+              released.push(error);
+              client.release();
+            },
+            on: (_event, listener) => listeners.add(listener),
+            removeListener: (_event, listener) => listeners.delete(listener),
+          };
+        },
+      },
+    });
+    const fail = () => Promise.reject(new Error('no login'));
+
+    await expect(store.withLock('k', fail)).rejects.toThrow('no login');
+    expect(released.at(-1)).toBeUndefined();
+
+    await store.withLock('k', async () => {
+      for (const listener of listeners) listener(lost);
+      return { result: 0 };
+    });
+    expect(released.at(-1)).toBe(lost);
+
+    rollbackFails = true;
+    released.length = 0;
+    await expect(store.withLock('k', fail)).rejects.toThrow('no login');
+    expect(released.at(-1)).toBe(lost);
+    expect(listeners.size).toBe(0);
   });
 
   it('replaces the stored blob', async () => {
@@ -1373,8 +1446,6 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
   it('saves a rotated token after the server drops the connection', async () => {
     const { default: pg } = await import('pg');
     const pool = new pg.Pool({ connectionString: pgUrl, max: 10 });
-    pool.on('error', () => undefined);
-    pool.on('connect', client => client.on('error', () => undefined));
     const table = `runcell_credentials_test_drop_${Date.now()}`;
     const options = { pool, table, encryptionKey: 'secret' };
     const store = createPostgresCredentialStore(options);
@@ -1399,6 +1470,162 @@ describe.runIf(Boolean(pgUrl))('postgres integration', () => {
       const other = createPostgresCredentialStore(options);
       await other.withLock('k', provider.refresh);
       expect(provider.sent).toEqual(['r0', 'r1']);
+    } finally {
+      await pool.query(`DROP TABLE IF EXISTS "${table}"`);
+      await pool.end();
+    }
+  });
+
+  // Nobody listens for errors of the pool or of its clients here. An `error`
+  // event without a listener would end the process, and fails the test run.
+  it('rejects a call whose connection breaks and discards the client', async () => {
+    const { default: pg } = await import('pg');
+    const application = `runcell_store_break_${Date.now()}`;
+    const admin = new pg.Pool({ connectionString: pgUrl, max: 2 });
+    const pool = new pg.Pool({
+      connectionString: pgUrl,
+      max: 1,
+      application_name: application,
+    });
+    const table = application;
+    const store = createPostgresCredentialStore({ pool, table });
+    const breakWhileWaiting = async (
+      lockSql: string,
+      call: () => Promise<unknown>,
+    ) => {
+      const blocker = await admin.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(lockSql);
+        const outcome = expect(call()).rejects.toMatchObject({ code: '57P01' });
+        await vi.waitFor(
+          async () => {
+            const { rowCount } = await admin.query(
+              `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+               WHERE application_name = $1 AND wait_event_type = 'Lock'`,
+              [application],
+            );
+            expect(rowCount).toBe(1);
+          },
+          { timeout: 5000 },
+        );
+        await outcome;
+      } finally {
+        await blocker.query('ROLLBACK');
+        blocker.release();
+      }
+      expect(pool.totalCount).toBe(0);
+    };
+
+    try {
+      // While the store creates its table.
+      await breakWhileWaiting(
+        `SELECT pg_advisory_xact_lock(hashtext(
+           'runcell-credentials-schema:' || current_schema() || '.${table}'))`,
+        () => store.withLock('k', async () => ({ result: 0 })),
+      );
+      await store.replace('k', {});
+      // In the transaction of a write.
+      await breakWhileWaiting(`SELECT 1 FROM "${table}" FOR UPDATE`, () =>
+        store.replace('k', {}),
+      );
+      const uncached = createPostgresCredentialStore({
+        pool,
+        table,
+        cacheFallback: false,
+      });
+      await breakWhileWaiting(`SELECT 1 FROM "${table}" FOR UPDATE`, async () =>
+        uncached.readShared?.('k'),
+      );
+      await store.replace('k', {});
+    } finally {
+      await admin.query(`DROP TABLE IF EXISTS "${table}"`);
+      await pool.end();
+      await admin.end();
+    }
+  });
+
+  it('does not reuse a refresh token when only the connection of a waiting call breaks', async () => {
+    const { default: pg } = await import('pg');
+    const table = `runcell_store_waiter_${Date.now()}`;
+    const admin = new pg.Pool({ connectionString: pgUrl, max: 4 });
+    const pool = new pg.Pool({
+      connectionString: pgUrl,
+      max: 2,
+      application_name: table,
+    });
+    const store = createPostgresCredentialStore({ pool, table });
+    const other = createPostgresCredentialStore({ pool: admin, table });
+    const provider = createProvider();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+
+    try {
+      await store.withLock('k', async () => ({
+        result: 0,
+        next: provider.initial,
+      }));
+      let refreshed!: () => void;
+      const sentToken = new Promise<void>(resolve => {
+        refreshed = resolve;
+      });
+      // The other process has used the token and not saved the new one yet.
+      const held = other.withLock('k', async current => {
+        const update = await provider.refresh(current);
+        refreshed();
+        await gate;
+        return update;
+      });
+      await sentToken;
+      const waited = store.withLock('k', provider.refresh);
+      await vi.waitFor(
+        async () => {
+          const { rowCount } = await admin.query(
+            `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE application_name = $1 AND wait_event_type = 'Lock'`,
+            [table],
+          );
+          expect(rowCount).toBe(1);
+        },
+        { timeout: 5000 },
+      );
+      release();
+      await Promise.all([held, waited]);
+      expect(provider.sent).toEqual(['r0', 'r1']);
+    } finally {
+      release();
+      await admin.query(`DROP TABLE IF EXISTS "${table}"`);
+      await pool.end();
+      await admin.end();
+    }
+  });
+
+  it('leaves no listener behind and keeps those of the application', async () => {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString: pgUrl, max: 1 });
+    const table = `runcell_credentials_test_listen_${Date.now()}`;
+    const store = createPostgresCredentialStore({ pool, table });
+    const listener = () => undefined;
+
+    try {
+      const client = await pool.connect();
+      client.on('error', listener);
+      client.release();
+      await store.replace('k', {});
+      const before = client.listeners('error');
+      for (let call = 0; call < 12; call += 1) {
+        await store.withLock('k', async () => ({ result: call }));
+        await expect(
+          store.withLock('k', () => Promise.reject(new Error('no login'))),
+        ).rejects.toThrow('no login');
+      }
+      // One listener is of the pool, for as long as the client is idle.
+      expect(before).toHaveLength(2);
+      expect(client.listeners('error')).toHaveLength(2);
+      expect(client.listeners('error')).toContain(listener);
+      expect(pool.totalCount).toBe(1);
     } finally {
       await pool.query(`DROP TABLE IF EXISTS "${table}"`);
       await pool.end();
