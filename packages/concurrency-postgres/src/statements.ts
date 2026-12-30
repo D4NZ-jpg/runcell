@@ -62,13 +62,21 @@ export interface NewEntry {
 }
 
 /**
- * The `seq` of a started entry. It is negative, so it goes before all others,
- * also for workers of older versions, which only know `ORDER BY seq`. The clock
- * is read under the limiter's row lock, so these entries keep the order of
- * their arrival. In nanoseconds, so that `position` never reaches the next
- * microsecond.
+ * The key of the row in the table of the limiters that counts, by workload, how
+ * many slots started runs got since the workload last started a new run. It is
+ * read and written under the limiter's row lock. No other statement and no
+ * older version uses it.
  */
-const STARTED_SEQ = `(extract(epoch from clock_timestamp()) * 1000000)::bigint * 1000 + position - 4611686018427387904`;
+const countKey = (name: string): string => `runcell:started-in-a-row:${name}`;
+
+/** After how many slots in a row for started runs a new run gets one. */
+const MAX_STARTED_IN_A_ROW = 9;
+
+/**
+ * Below each `seq` that the table gives. Older versions, which only know
+ * `ORDER BY seq`, then also serve started entries first.
+ */
+const STARTED_SEQ_BASE = '-4611686018427387904';
 
 export function limiterStatements(options: {
   /** The tables as SQL identifiers, and the name of the index. */
@@ -78,11 +86,34 @@ export function limiterStatements(options: {
   limits: ResolvedConcurrencyLimits;
   leaseTtlMs: number;
   queueEntryTtlMs: number;
+  /** The order `'started-first'`. Without it, no statement depends on it. */
+  isStartedFirst?: boolean;
 }) {
-  const { limits, leaseTtlMs, queueEntryTtlMs } = options;
+  const { limits, leaseTtlMs, queueEntryTtlMs, isStartedFirst } = options;
   const { limiters, entries, index } = options.tables;
   const name = text(options.name);
   const fingerprint = text(options.fingerprint);
+  const count = text(countKey(options.name));
+
+  /** Add requests. `isStarted` gives them a `seq` before all new runs. */
+  const insert = (added: readonly NewEntry[], isStarted: boolean): string => {
+    const rows = added.map(({ isStarted: _, ...entry }) => entry);
+    // The TTL of an entry starts after the wait for the row lock. The
+    // conflict is a repeated message whose first answer was lost.
+    return `INSERT INTO ${entries}
+             (id, limiter, workload, state, enqueued_at, wait_deadline, heartbeat_expires_at, request_id, run_id, root_run_id${isStarted ? ', seq' : ''})
+           ${isStarted ? 'OVERRIDING SYSTEM VALUE ' : ''}SELECT entry->>'id', ${name}, entry->>'workload', 'waiting', ${NOW},
+             ${NOW} + (entry->>'waitMs')::float8 * interval '1 millisecond',
+             clock_timestamp() + ${interval(queueEntryTtlMs)},
+             entry->>'requestId', entry->>'runId', entry->>'rootRunId'${
+               isStarted
+                 ? `, position + coalesce((SELECT max(seq) FROM ${entries} WHERE limiter = ${name} AND state = 'waiting' AND seq < 0), ${STARTED_SEQ_BASE})`
+                 : ''
+             }
+           FROM jsonb_array_elements(${json(rows)}) WITH ORDINALITY AS added (entry, position)
+           WHERE ${HAS_CURRENT_LIMITS} ORDER BY position
+           ON CONFLICT (id) DO NOTHING`;
+  };
 
   return {
     lockSchema: (prefix: string) =>
@@ -148,14 +179,7 @@ export function limiterStatements(options: {
      */
     allocate(
       added: readonly NewEntry[] = [],
-      {
-        relaxCommit = false,
-        newRunNext = [],
-      }: {
-        relaxCommit?: boolean;
-        /** The workloads whose oldest new run goes before started ones. */
-        newRunNext?: readonly string[];
-      } = {},
+      { relaxCommit = false } = {},
     ): string[] {
       const statements = [
         `DELETE FROM ${entries} WHERE limiter = ${name} AND state = 'granted' AND lease_expires_at <= ${NOW} AND ${HAS_CURRENT_LIMITS}`,
@@ -165,47 +189,23 @@ export function limiterStatements(options: {
         // be earlier than the deadline of a request that has already left.
         `UPDATE ${entries} SET state = 'expired' WHERE limiter = ${name} AND state = 'waiting' AND wait_deadline <= clock_timestamp() AND ${HAS_CURRENT_LIMITS}`,
       ];
-      for (const isStarted of [true, false]) {
-        const group = added.filter(entry => entry.isStarted === isStarted);
-        if (group.length === 0) continue;
-        // The TTL of an entry starts after the wait for the row lock. The
-        // conflict is a repeated message whose first answer was lost.
-        statements.push(
-          `INSERT INTO ${entries}
-             (id, limiter, workload, state, enqueued_at, wait_deadline, heartbeat_expires_at, request_id, run_id, root_run_id${isStarted ? ', seq' : ''})
-           ${isStarted ? 'OVERRIDING SYSTEM VALUE ' : ''}SELECT entry->>'id', ${name}, entry->>'workload', 'waiting', ${NOW},
-             ${NOW} + (entry->>'waitMs')::float8 * interval '1 millisecond',
-             clock_timestamp() + ${interval(queueEntryTtlMs)},
-             entry->>'requestId', entry->>'runId', entry->>'rootRunId'${isStarted ? `, ${STARTED_SEQ}` : ''}
-           FROM jsonb_array_elements(${json(group)}) WITH ORDINALITY AS added (entry, position)
-           WHERE ${HAS_CURRENT_LIMITS} ORDER BY position
-           ON CONFLICT (id) DO NOTHING`,
-        );
+      if (isStartedFirst) {
+        for (const isStarted of [true, false]) {
+          const group = added.filter(entry => entry.isStarted === isStarted);
+          if (group.length > 0) statements.push(insert(group, isStarted));
+        }
+      } else if (added.length > 0) {
+        statements.push(insert(added, false));
       }
 
       const workloads = Object.entries(limits.workloads).map(
         ([workload, { reserved, maxConcurrent, priority }]) =>
           `(${text(workload)}, ${number(reserved)}, ${number(maxConcurrent)}, ${number(priority)})`,
       );
-      // The rules of `selectConcurrencyGrants`. `shared` is the capacity that
-      // no reservation needs. A grant within the workload's own reservation
-      // does not change it, so each workload's first waiting requests get
-      // these grants, and the others compete for `shared` by priority and
-      // age. `shared` is below zero when other limits allowed more slots.
-      // `turn` has the oldest new run of each workload in `newRunNext`.
-      const hasTurn = newRunNext.length > 0;
-      const turn = hasTurn
-        ? `turn AS (
-            SELECT DISTINCT ON (workload) id AS turn_id FROM ${entries}
-            WHERE limiter = ${name} AND state = 'waiting' AND seq > 0 AND workload IN (${list(newRunNext)})
-            ORDER BY workload, seq
-          ), `
-        : '';
-      const order = hasTurn ? 'turn_id IS NULL, seq' : 'seq';
-      const grant = `UPDATE ${entries}
-        SET state = 'granted', lease_expires_at = clock_timestamp() + ${interval(leaseTtlMs)}, wait_deadline = NULL
-        WHERE state = 'waiting' AND id IN (
-          WITH active AS (
+      // The slots that are free, by workload. `shared` is the capacity that no
+      // reservation needs. It is below zero when other limits allowed more
+      // slots.
+      const room = `active AS (
             SELECT workload, count(*)::float8 AS n FROM ${entries}
             WHERE limiter = ${name} AND state = 'granted' GROUP BY workload
           ), room AS (
@@ -216,45 +216,108 @@ export function limiterStatements(options: {
           ), capacity AS (
             SELECT total, ${number(limits.maxConcurrent)} - total - (SELECT sum(reserved) FROM room) AS shared
             FROM (SELECT coalesce(sum(n), 0) AS total FROM active) t
-          ), ${turn}queue AS (
-            SELECT id, workload, seq, ${hasTurn ? 'turn_id, ' : ''}row_number() OVER (PARTITION BY workload ORDER BY ${order}) AS position
-            FROM ${entries}${hasTurn ? ' LEFT JOIN turn ON turn_id = id' : ''}
-            WHERE limiter = ${name} AND state = 'waiting' AND ${HAS_CURRENT_LIMITS}
-              AND (SELECT total FROM capacity) < ${number(limits.maxConcurrent)}
+          )`;
+      const isWaiting = `limiter = ${name} AND state = 'waiting' AND ${HAS_CURRENT_LIMITS}
+              AND (SELECT total FROM capacity) < ${number(limits.maxConcurrent)}`;
+      const lease = `state = 'granted', lease_expires_at = clock_timestamp() + ${interval(leaseTtlMs)}, wait_deadline = NULL`;
+      // The rules of `selectConcurrencyGrants`. A grant within the workload's
+      // own reservation does not change `shared`, so each workload's first
+      // waiting requests get these grants, and the others compete for `shared`
+      // by priority and age.
+      const byArrival = `UPDATE ${entries}
+        SET ${lease}
+        WHERE state = 'waiting' AND id IN (
+          WITH ${room}, queue AS (
+            SELECT id, workload, seq, row_number() OVER (PARTITION BY workload ORDER BY seq) AS position
+            FROM ${entries}
+            WHERE ${isWaiting}
           ), candidate AS (
-            SELECT q.id, q.seq, ${hasTurn ? 'q.turn_id, ' : ''}r.priority, q.position <= r.reserved + least(c.shared, 0) AS is_reserved
+            SELECT q.id, q.seq, r.priority, q.position <= r.reserved + least(c.shared, 0) AS is_reserved
             FROM queue q JOIN room r ON r.workload = q.workload CROSS JOIN capacity c
             WHERE q.position <= r.free
           )
           SELECT id FROM (
-            SELECT id, is_reserved, row_number() OVER (PARTITION BY is_reserved ORDER BY priority DESC, ${order}) AS position
+            SELECT id, is_reserved, row_number() OVER (PARTITION BY is_reserved ORDER BY priority DESC, seq) AS position
             FROM candidate
           ) ranked WHERE is_reserved OR position <= (SELECT shared FROM capacity)
         )
-        RETURNING id, workload, seq < 0 AS is_started, ${LEFT_MS} AS ttl_ms`;
+        RETURNING id, ${LEFT_MS} AS ttl_ms`;
+      // The same, but `rank` has the order of `inGrantOrder` instead of the
+      // age, and `counted` stores the slots in a row after these grants.
+      const placement = `${room}, series AS (
+            SELECT workload, priority, coalesce(((
+              SELECT fingerprint::jsonb FROM ${limiters} WHERE limiter = ${count}
+            )->>workload)::int, 0) AS in_a_row FROM room
+          ), waiting AS (
+            SELECT e.id, e.workload, e.seq, e.seq < 0 AS is_started, s.priority, s.in_a_row
+            FROM ${entries} e JOIN series s ON s.workload = e.workload
+            WHERE ${isWaiting}
+          ), placed AS (
+            SELECT *, CASE WHEN is_started
+              THEN row_number() OVER (PARTITION BY priority, is_started ORDER BY seq)
+              ELSE least(
+                greatest(${MAX_STARTED_IN_A_ROW} - in_a_row, 0) + ${MAX_STARTED_IN_A_ROW} * (row_number() OVER (PARTITION BY workload, is_started ORDER BY seq) - 1),
+                count(*) FILTER (WHERE is_started) OVER (PARTITION BY priority)
+              ) END AS place
+            FROM waiting
+          ), ranked AS (
+            SELECT *, row_number() OVER (ORDER BY priority DESC, place, is_started DESC, seq) AS rank FROM placed
+          ), queue AS (
+            SELECT *, row_number() OVER (PARTITION BY workload ORDER BY rank) AS position FROM ranked
+          ), candidate AS (
+            SELECT q.id, q.workload, q.is_started, q.rank, q.position <= r.reserved + least(c.shared, 0) AS is_reserved
+            FROM queue q JOIN room r ON r.workload = q.workload CROSS JOIN capacity c
+            WHERE q.position <= r.free
+          ), chosen AS (
+            SELECT * FROM (
+              SELECT *, row_number() OVER (PARTITION BY is_reserved ORDER BY rank) AS position FROM candidate
+            ) c WHERE is_reserved OR position <= (SELECT shared FROM capacity)
+          ), counted AS (
+            INSERT INTO ${limiters} AS stored (limiter, fingerprint)
+            SELECT ${count}, jsonb_object_agg(workload, least(in_a_row + started, ${MAX_STARTED_IN_A_ROW}))::text FROM (
+              SELECT s.workload, CASE WHEN n.rank IS NULL THEN s.in_a_row ELSE 0 END AS in_a_row,
+                (SELECT count(*) FROM chosen WHERE is_started AND rank > coalesce(n.rank, 0)) AS started
+              FROM series s LEFT JOIN (
+                SELECT workload, max(rank) AS rank FROM chosen WHERE NOT is_started GROUP BY workload
+              ) n ON n.workload = s.workload
+            ) rows WHERE EXISTS (SELECT 1 FROM chosen)
+            HAVING count(*) > 0
+            ON CONFLICT (limiter) DO UPDATE SET fingerprint = excluded.fingerprint, updated_at = ${NOW}
+            WHERE stored.fingerprint <> excluded.fingerprint
+          )`;
+      const byStart = `UPDATE ${entries} SET ${lease}
+        WHERE state = 'waiting' AND id IN (SELECT id FROM chosen)
+        RETURNING id, ${LEFT_MS} AS ttl_ms`;
+      // PostgreSQL takes a write in a WITH clause only at the top level.
+      const top = isStartedFirst ? `${placement}, ` : '';
+      const grant = isStartedFirst ? byStart : byArrival;
       statements.push(
         // Only a grant must survive a database crash. All other checks commit
         // without a wait for the disk (`synchronous_commit`), so a slow disk
         // does not extend their locks, which other workers wait for.
         relaxCommit
-          ? `WITH granted AS (${grant}), commit_mode AS (
+          ? `WITH ${top}granted AS (${grant}), commit_mode AS (
                SELECT set_config('synchronous_commit',
                  CASE WHEN EXISTS (SELECT 1 FROM granted) THEN current_setting('synchronous_commit') ELSE 'off' END, true)
              )
-             SELECT id, workload, is_started, ttl_ms FROM commit_mode LEFT JOIN granted ON true`
-          : grant,
+             SELECT id, ttl_ms FROM commit_mode LEFT JOIN granted ON true`
+          : `${isStartedFirst ? `WITH ${placement} ` : ''}${grant}`,
       );
       return statements;
     },
 
     /**
-     * Remove the last of the requests in `ids` that the queue has no room for.
-     * Not by `seq`, which does not tell when a started entry arrived.
+     * Remove the newest of the requests in `ids` that the queue has no room for.
+     * The `seq` of started entries does not tell when they arrived, but `ids` is
+     * in the order of arrival.
      */
     enforceMaxQueued: (ids: readonly string[], maxQueued: number) =>
       `DELETE FROM ${entries} WHERE id IN (
-         SELECT id FROM ${entries} JOIN jsonb_array_elements_text(${json(ids)}) WITH ORDINALITY AS added (added_id, position) ON added_id = id
-         WHERE state = 'waiting' ORDER BY position DESC
+         SELECT id FROM ${entries} ${
+           isStartedFirst
+             ? `JOIN jsonb_array_elements_text(${json(ids)}) WITH ORDINALITY AS added (added_id, position) ON added_id = id WHERE state = 'waiting' ORDER BY position DESC`
+             : `WHERE id IN (${list(ids)}) AND state = 'waiting' ORDER BY seq DESC`
+         }
          LIMIT greatest(0, (SELECT count(*) FROM ${entries} WHERE limiter = ${name} AND state = 'waiting') - ${maxQueued})
        )`,
 

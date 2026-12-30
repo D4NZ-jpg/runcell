@@ -260,6 +260,81 @@ describe('createPostgresConcurrencyLimiter', () => {
     expect(await worker.stats()).toMatchObject({ active: 0, queued: 0 });
   });
 
+  it('counts the slots of started runs across workers that each serve one request', async () => {
+    const tablePrefix = freshPrefix();
+    const worker = () =>
+      limiter(
+        { maxConcurrent: 1, queueOrder: 'started-first' },
+        { tablePrefix },
+      );
+    let slot = await worker().acquire(request(undefined));
+    const newRun = worker()
+      .acquire(request(undefined))
+      .then(lease => ({ lease, isNewRun: true }));
+    await expect.poll(async () => (await worker().stats()).queued).toBe(1);
+    let served = 0;
+    while (served < 25) {
+      const next = worker()
+        .acquire(request(undefined, { rootRunStarted: true }))
+        .then(lease => ({ lease, isNewRun: false }));
+      await expect.poll(async () => (await worker().stats()).queued).toBe(2);
+      await worker().release(slot);
+      const { lease, isNewRun } = await Promise.race([next, newRun]);
+      if (isNewRun) {
+        await worker().release(lease);
+        await worker().release((await next).lease);
+        break;
+      }
+      slot = lease;
+      served += 1;
+    }
+    expect(served).toBe(9);
+    const { rows } = await pg.query(
+      `SELECT limiter, fingerprint FROM "${tablePrefix}_limiters" WHERE limiter <> 'shared'`,
+    );
+    expect(rows).toEqual([
+      {
+        limiter: 'runcell:started-in-a-row:shared',
+        fingerprint: '{"default": 1}',
+      },
+    ]);
+  }, 60_000);
+
+  it('keeps the arrival order of started runs when the database clock goes back', async () => {
+    const worker = limiter(
+      { maxConcurrent: 1, queueOrder: 'started-first' },
+      { tablePrefix: freshPrefix(), leaseTtlMs: 7_200_000 },
+    );
+    const holder = await worker.acquire(request(undefined));
+    const order: string[] = [];
+    const track = async (label: string) => {
+      const lease = await worker.acquire(
+        request(undefined, { rootRunStarted: true }),
+      );
+      order.push(label);
+      await worker.release(lease);
+    };
+    const queued = async () => (await worker.stats()).queued;
+    const pending = [track('first')];
+    await expect.poll(queued).toBe(1);
+    // As after a failover to a server whose clock is a minute behind.
+    await pg.exec(`CREATE SCHEMA late;
+      CREATE FUNCTION late.clock_timestamp() RETURNS timestamptz LANGUAGE sql
+        AS $$ SELECT pg_catalog.clock_timestamp() - interval '1 minute' $$;
+      CREATE FUNCTION late.statement_timestamp() RETURNS timestamptz LANGUAGE sql
+        AS $$ SELECT pg_catalog.statement_timestamp() - interval '1 minute' $$;
+      SET search_path = late, pg_catalog, public;`);
+    try {
+      pending.push(track('second'));
+      await expect.poll(queued).toBe(2);
+      await worker.release(holder);
+      await Promise.all(pending);
+    } finally {
+      await pg.exec('SET search_path TO DEFAULT; DROP SCHEMA late CASCADE');
+    }
+    expect(order).toEqual(['first', 'second']);
+  }, 30_000);
+
   it('drops the last arrival of a batch, also when it is a started run', async () => {
     const worker = limiter(
       { maxConcurrent: 1, maxQueued: 2, queueOrder: 'started-first' },

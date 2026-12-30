@@ -167,9 +167,6 @@ const CANCEL_LOCK_TIMEOUT_MS = 250;
 /** Node.js runs a longer timer at once. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-/** After how many slots in a row for started runs a new run gets one. */
-const MAX_STARTED_IN_A_ROW = 9;
-
 /** How many operations one transaction holds the row lock for. */
 const MAX_BATCH_SIZE = 500;
 
@@ -303,7 +300,6 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
   // transaction takes several round trips. Give the connection back after this
   // time and ask again, so that a renewal gets it even if it is the only one.
   const maxLockWaitMs = Math.max(1, Math.floor(hangMs / 2));
-  const isStartedFirst = options.queueOrder === 'started-first';
   const onConflict = options.onConflict ?? 'reject';
   const fingerprint = concurrencyLimitsFingerprint(limits);
   const { db } = options;
@@ -315,6 +311,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     limits,
     leaseTtlMs,
     queueEntryTtlMs,
+    isStartedFirst: options.queueOrder === 'started-first',
   });
 
   type Rows = Record<string, unknown>[];
@@ -507,27 +504,6 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     return waiter;
   };
 
-  // How many slots started runs got since the workload last started a new run,
-  // of the slots that this object granted. With one count for each worker, no
-  // allocation needs a value of an earlier one.
-  const startedInARow = new Map<string, number>();
-  const newRunNext = (): string[] =>
-    workloadNames.filter(
-      workload => (startedInARow.get(workload) ?? 0) >= MAX_STARTED_IN_A_ROW,
-    );
-
-  const countGrants = (granted: Rows): void => {
-    if (!isStartedFirst) return;
-    const count = granted.filter(row => row.is_started).length;
-    for (const workload of workloadNames) {
-      const before = startedInARow.get(workload) ?? 0;
-      startedInARow.set(workload, before + count);
-    }
-    for (const row of granted) {
-      if (!row.is_started) startedInARow.set(String(row.workload), 0);
-    }
-  };
-
   /** Give the slots that a transaction granted to the requests that wait. */
   const settleGrants = (started: number, granted: Rows): void => {
     for (const row of granted) {
@@ -547,13 +523,12 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     });
     const { started, results } = await transaction([
       ...lock,
-      ...sql.allocate([], { relaxCommit: true, newRunNext: newRunNext() }),
+      ...sql.allocate([], { relaxCommit: true }),
       sql.check(ids),
     ]);
     if (results[1]?.[0]?.limits === 'other') {
       throw limitsError();
     }
-    countGrants((results.at(-2) ?? []).filter(row => row.id !== null));
     const byId = new Map(
       (results.at(-1) ?? []).map(row => [String(row.id), row]),
     );
@@ -749,7 +724,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     add(...sql.lock({ replace: added.length > 0 && onConflict === 'replace' }));
     if (released.length > 0) add(sql.release(released));
     if (cancelled.length > 0) add(sql.cancel(cancelled));
-    const grants = add(...sql.allocate(entries, { newRunNext: newRunNext() }));
+    const grants = add(...sql.allocate(entries));
     if (added.length > 0 && limits.maxQueued !== undefined) {
       add(sql.enforceMaxQueued(addedIds, limits.maxQueued));
     }
@@ -758,10 +733,8 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
     const { started, results } = await whileSending(added, () =>
       transaction(statements),
     );
-    const granted = results[grants] ?? [];
-    countGrants(granted);
     // Requests of this limiter object need not wait for the next check.
-    settleGrants(started, granted);
+    settleGrants(started, results[grants] ?? []);
     const hasOtherLimits = results[lock]?.[0]?.limits !== 'current';
     const rows = read === undefined ? [] : (results[read] ?? []);
     const byId = new Map(rows.map(row => [String(row.id), row]));
@@ -934,7 +907,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
         requestId: request.requestId,
         runId: request.runId,
         rootRunId: request.rootRunId,
-        isStarted: isStartedFirst && request.rootRunStarted === true,
+        isStarted: request.rootRunStarted === true,
       },
       messages: 0,
       hasLeft: false,
