@@ -866,9 +866,12 @@ async function runAttemptInWorkDir({
 
   let startingSandbox: StartingSandbox | undefined;
   let savedJournal: Uint8Array | undefined;
-  /** Calls the caller saw, and those that got to wait for the sandbox. */
+  /**
+   * Calls the caller saw, and those that changed nothing if the sandbox fails:
+   * they waited for it, or read a seeded file on the host before it started.
+   */
   const seenToolCalls = new Set<string>();
-  const waitingToolCalls = new Set<string>();
+  const repeatableToolCalls = new Set<string>();
   const pi = createPi({
     ...(await createPiSettings(
       { ...config, credentials, maxConcurrentReads: fileCallLimits.reads },
@@ -905,8 +908,13 @@ async function runAttemptInWorkDir({
             })),
             ...(continuation ? { journal: continuation.journal } : {}),
             waitForSandbox: async (toolCallId, abortSignal) => {
-              waitingToolCalls.add(toolCallId);
+              repeatableToolCalls.add(toolCallId);
               await startingSandbox?.settled(abortSignal);
+            },
+            claimHostRead: toolCallId => {
+              if (!startingSandbox || startingSandbox.isStarted) return false;
+              repeatableToolCalls.add(toolCallId);
+              return true;
             },
             expectSandbox: () => {
               startingSandbox?.start();
@@ -1036,9 +1044,9 @@ async function runAttemptInWorkDir({
     progress.sandboxFailed = true;
     if (
       isInstance(error, WorkingDirectoryChangedError) &&
-      [...seenToolCalls].every(id => waitingToolCalls.has(id))
+      [...seenToolCalls].every(id => repeatableToolCalls.has(id))
     ) {
-      // The run never got this sandbox, so a call that waited for it did not run.
+      // The run never got this sandbox, so these calls can happen again.
       progress.toolExecuted = false;
     }
     ownFailure = new TurnError(

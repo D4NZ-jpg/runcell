@@ -296,12 +296,22 @@ which preserves the previous environment.
 
 runcell creates the Vercel sandbox when a tool first needs it, once per run. A
 run that only answers with text, submits a result, or uses your own `tools`
-creates none, and Vercel bills nothing for it. The first tool that uses the
-sandbox (`bash`, `read`, `write`, `edit`, `grep`, `find` or `ls`) waits until it
-is created and your `files` are written. The creation already starts when the
-model begins to write the call, unless a Pi extension has a `tool_call` hook,
-which could block it. The `timeout` of a `bash` call starts
-after that wait; `timeoutMs` of the run includes it.
+creates none, and Vercel bills nothing for it. The same is true for a run that
+only uses `read` on your `files`: until something starts the sandbox, runcell
+answers these reads from the content that you passed. The model gets the same
+result as from the sandbox. This covers the path as you passed it, and the same
+path below the working directory. Any other path starts the sandbox, also
+another spelling such as `./data.csv`, a directory or a missing file. So does
+every other tool: `bash cat data.csv` needs the sandbox. Once the sandbox
+starts, all reads go to it.
+
+The first tool that uses the sandbox (`bash`, `read`, `write`, `edit`, `grep`,
+`find` or `ls`) waits until it is created and your `files` are written. The
+creation already starts when the model begins to write the call, unless a Pi
+extension has a `tool_call` hook, which could block it. For a `read` in a run
+with `files` it starts when the call is complete, because only then the path is
+known. The `timeout` of a `bash` call starts after that wait; `timeoutMs` of the
+run includes it.
 
 This needs the default working directory of the sandbox, which only Vercel
 knows. Two kinds of runs therefore create a sandbox before the first model
@@ -346,10 +356,12 @@ In all runs that do not wait before the first request:
 - If a sandbox reports another working directory than the one before it, runcell
   starts the run again in a new sandbox. Tool calls that waited for the first
   sandbox did not run, but `onToolCall` has reported them and `tool_call` hooks
-  of Pi extensions have seen them. Both can happen again after the restart, so a
-  hook with side effects must expect two calls. If the run already
-  produced text or ran another tool, it rejects with a `TurnError` instead. The
-  next run uses the new directory.
+  of Pi extensions have seen them. Reads that runcell answered from your `files`
+  before that also have results, which `onToolResult` and `tool_result` hooks have
+  seen. All of this can happen again after the restart, so a hook with side
+  effects must expect two calls. If the run already produced text or ran another
+  tool, it rejects with a `TurnError` instead. The next run uses the new
+  directory.
 
 ### Custom
 

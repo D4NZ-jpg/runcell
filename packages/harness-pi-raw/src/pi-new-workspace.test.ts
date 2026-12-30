@@ -2,8 +2,8 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createJustBashNetworkSandboxSession } from '@ai-sdk/sandbox-just-bash';
-import { expect, it } from 'vitest';
-import { mirrorNewWorkspace } from './pi-new-workspace';
+import { describe, expect, it } from 'vitest';
+import { createPiSeededFiles, mirrorNewWorkspace } from './pi-new-workspace';
 import { syncHostWorkspaceFromSandbox } from './pi-workspace-mirror';
 
 async function readTree(root: string): Promise<Record<string, string>> {
@@ -62,4 +62,51 @@ it('mirrors the seeded files as a sync from the sandbox does', async () => {
     await rm(root, { recursive: true, force: true });
     await sandbox.destroy();
   }
+});
+
+describe('createPiSeededFiles', () => {
+  const bytes = new Uint8Array([0, 255]);
+  const files = createPiSeededFiles(
+    [
+      { path: 'data/a.csv', content: 'a,b' },
+      { path: 'empty.txt', content: '' },
+      { path: 'x.bin', content: bytes },
+    ],
+    '/vercel/sandbox/pi_workspace',
+  );
+
+  it('finds a file by its path and by its absolute path', () => {
+    expect(files.isEmpty).toBe(false);
+    for (const prefix of ['', '/vercel/sandbox/pi_workspace/']) {
+      expect(files.find(`${prefix}data/a.csv`)).toBe('a,b');
+      expect(files.find(`${prefix}empty.txt`)).toBe('');
+      expect(files.find(`${prefix}x.bin`)).toBe(bytes);
+    }
+  });
+
+  it.each([
+    'none.txt',
+    'data',
+    'data/',
+    './data/a.csv',
+    'data//a.csv',
+    'data/../empty.txt',
+    'DATA/a.csv',
+    '~/data/a.csv',
+    '/data/a.csv',
+    '/vercel/sandbox/data/a.csv',
+    '/vercel/sandbox/pi_workspace',
+    '/vercel/sandbox/pi_workspace//empty.txt',
+    '/vercel/sandbox/pi_workspace/../pi_workspace/empty.txt',
+    '/vercel/sandbox/pi_workspace2/empty.txt',
+    '',
+    undefined,
+    7,
+  ])('leaves %j to the sandbox', inputPath => {
+    expect(files.find(inputPath)).toBeUndefined();
+  });
+
+  it('is empty without files', () => {
+    expect(createPiSeededFiles([], '/w').isEmpty).toBe(true);
+  });
 });
