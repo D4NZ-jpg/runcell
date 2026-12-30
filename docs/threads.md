@@ -95,7 +95,9 @@ On `custom` and other `vercel` sandboxes, a run without a `sessionId` or a
 sandbox handle gets a new workspace directory. runcell states its path at the
 end of the prompt that it sends to the model, not in the system prompt, so these
 runs share the prompt cache too. `thread.messages` keeps your text as it is.
-Three kinds of Pi extension lose this gain:
+If a tool result or a later message quotes a `<cwd>` block, requests state the
+path in the system prompt until the next turn, so that the model cannot take the
+quote for its directory. Three kinds of Pi extension lose this gain:
 
 - One that returns `systemPrompt` from `before_agent_start`, also if it only
   appends to it. Add an entry to `systemPromptOptions.sections` instead.

@@ -26,20 +26,24 @@ const PI_CWD_SECTION = /^<cwd>\n(\/[^\n]*)\n<\/cwd>$/;
  * relative; other text can come from an extension and stays as it is. Only the
  * request changes; the journal and the session's messages stay the same. A
  * prompt an extension replaced has no sections and is sent as it is, and so is
- * a history in which an extension changed the `cwd` section.
+ * a history in which an extension changed the `cwd` section, or in which a
+ * later text quotes a `<cwd>` block that the model could take for the path.
  */
 export function moveCwdToUserMessages(messages: PiMessage[]): PiMessage[] {
   const out: PiMessage[] = [];
   const sent = new Map<string, string | null>();
   let cwd: string | undefined;
   let unstated: string | undefined;
+  let isQuotedLater = false;
 
   for (const message of messages) {
     if (message.role === 'user' && unstated !== undefined) {
       out.push(withCwd(message, unstated));
       unstated = undefined;
+      isQuotedLater = false;
       continue;
     }
+    isQuotedLater ||= quotesCwd(message);
     if (message.role !== 'system' || !message.sections) {
       out.push(message);
       continue;
@@ -55,7 +59,17 @@ export function moveCwdToUserMessages(messages: PiMessage[]): PiMessage[] {
     if (stable) out.push(stable);
   }
   // An extension can remove the prompt that would state the directory.
-  return unstated === undefined ? out : messages;
+  return unstated === undefined && !isQuotedLater ? out : messages;
+}
+
+/** Providers send tool results in user messages too. */
+function quotesCwd(message: PiMessage): boolean {
+  if (message.role !== 'user' && message.role !== 'toolResult') return false;
+  return typeof message.content === 'string'
+    ? message.content.includes('<cwd>')
+    : message.content.some(
+        part => part.type === 'text' && part.text.includes('<cwd>'),
+      );
 }
 
 /** The message without `cwd`, or nothing if it then repeats what was sent. */

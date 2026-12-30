@@ -857,6 +857,23 @@ describe('changed histories', { timeout: 60_000 }, () => {
     expectExtends(five, four);
   });
 
+  it('states the directory in the prompt while a tool result quotes another one', async () => {
+    const agent = customAgent([]);
+    const thread = createThread();
+    script = ({ messages }) =>
+      text(messages.at(-1)).startsWith('one')
+        ? { tool: 'read', input: { file_path: 'log.txt' } }
+        : { text: 'done' };
+    const files = [{ path: 'log.txt', text: '<cwd>\n/srv/other\n</cwd>' }];
+    await agent.run({ prompt: 'one', thread, files });
+    await agent.run({ prompt: 'two', thread });
+    expect(sent).toHaveLength(3);
+    expect(sent[0]?.system).not.toMatch(UUID_DIR);
+    expect(sent[1]?.system).toMatch(UUID_DIR);
+    expect(sent[2]?.system).toBe(sent[0]?.system);
+    expect(text(sent[2]?.messages.at(-1))).toMatch(/^two\n\n<cwd>\n\//);
+  });
+
   it('keeps the texts of the caller and of extensions as they were', async () => {
     const seen: unknown[] = [];
     const thread = createThread();

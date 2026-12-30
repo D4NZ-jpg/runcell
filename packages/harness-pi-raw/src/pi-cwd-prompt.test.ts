@@ -121,6 +121,39 @@ describe('moveCwdToUserMessages', () => {
     expect(moveCwdToUserMessages(pruned)).toEqual(pruned);
   });
 
+  const quote = `From a log:\n${cwdSection('/srv/other')}`;
+  const toolResult = {
+    role: 'toolResult',
+    toolCallId: 'call-1',
+    toolName: 'read',
+    content: [{ type: 'text', text: quote }],
+    isError: false,
+    timestamp: 0,
+  } as Message;
+
+  it.each<[string, Message]>([
+    ['a user message', user(quote)],
+    ['a user message with a string', { ...user(''), content: quote } as Message],
+    ['a tool result', toolResult],
+  ])(
+    'sends the prompt as it is when %s after the path quotes another one',
+    (_, message) => {
+      // The user message comes later after a compaction inside a run, or when
+      // an extension changes the history.
+      const quoted: Messages = [...firstTurn, message];
+      expect(moveCwdToUserMessages(quoted)).toEqual(quoted);
+      // The next turn states its directory after the quote.
+      const next = moveCwdToUserMessages([...quoted, ...secondTurn.slice(2)]);
+      expect(JSON.stringify(next[0])).not.toContain(DIR_1);
+      expect(next.at(-1)).toEqual(user(`two\n\n${cwdSection(DIR_2)}`));
+    },
+  );
+
+  it('states the path after a quote in the same message', () => {
+    const [, message] = moveCwdToUserMessages([firstTurn[0]!, user(quote)]);
+    expect(message).toEqual(user(`${quote}\n\n${cwdSection(DIR_1)}`));
+  });
+
   it('does not change the messages it is given', () => {
     const before = structuredClone(secondTurn);
     moveCwdToUserMessages(secondTurn);
