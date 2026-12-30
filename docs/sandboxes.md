@@ -334,37 +334,37 @@ Vercel sandboxes are
 [persistent by default](https://vercel.com/docs/sandbox/concepts/persistent-sandboxes):
 when one stops, Vercel saves its files in a snapshot. The snapshot outlives the
 sandbox and is billed as storage until it expires, 30 days after its last use by
-default. runcell therefore deletes a sandbox without stopping it first, so that
-no snapshot is written. This applies to the sandbox of a run and to
-`destroy()` of a handle.
+default. runcell therefore deletes a sandbox without stopping it first. The
+Vercel SDK documents that no snapshot is taken then. This applies to the sandbox
+of a run and to `destroy()` of a handle.
 
-A sandbox still survives its `timeout` (30 minutes by default) while you use it:
-Vercel saves a snapshot, and the next command or file operation starts the
-sandbox again with its files. runcell deletes these snapshots together with the
-sandbox.
+A sandbox still survives its `timeout` (30 minutes by default): Vercel saves a
+snapshot, and the next command or file operation starts the sandbox again with
+its files. runcell does not delete these snapshots, because you or another
+sandbox could be using them. Each session that reaches its `timeout` leaves one,
+also when a handle is not used at that time. Set a longer `timeout` for long
+runs, and destroy handles that you no longer need.
 
-To keep the snapshot of a destroyed sandbox, ask for it in the sandbox option:
+To keep the files of a destroyed sandbox in a snapshot, ask for it in the sandbox
+option:
 
-| Setting                           | When runcell destroys the sandbox                                                       |
-| --------------------------------- | --------------------------------------------------------------------------------------- |
-| none of these                     | No snapshot is written.                                                                 |
-| `persistent: true`                | It is stopped first, and its snapshots stay.                                            |
-| `snapshotExpiration`              | The same. The snapshots expire after the time you set.                                  |
-| `keepLastSnapshots`               | The same. Vercel keeps as many as you set.                                              |
-| `persistent: false`, alone or not | No snapshot is written. The sandbox also loses its files when it reaches its `timeout`. |
+| Setting                                       | When runcell destroys the sandbox                                                    |
+| --------------------------------------------- | ------------------------------------------------------------------------------------ |
+| none of these                                 | It is deleted without a stop.                                                        |
+| `persistent: true`                            | It is stopped first, which writes a snapshot.                                        |
+| `snapshotExpiration`                          | The same. The snapshot expires after the time you set.                               |
+| `keepLastSnapshots`                           | The same. Vercel keeps as many as you set.                                           |
+| `persistent: false`, alone or with the others | It is deleted without a stop. It also loses its files when it reaches its `timeout`. |
 
-runcell never deletes a snapshot that you took yourself, that a sandbox started
-from (`source`), or that is its `template`. Some snapshots can therefore stay:
+If Vercel does not delete the sandbox, for example because more than 20 are
+deleted in one second, or does not answer within 15 seconds, runcell stops it so
+that it does not run on. That writes a snapshot, and a sandbox that could not be
+deleted stays, stopped. If the stop fails too, the sandbox runs until its
+`timeout`.
 
-- If you took a snapshot of a sandbox, those that its timeouts wrote stay too.
-- With `source` or `template`, and when a run with a `sessionId` continues a
-  sandbox that an earlier process left, the snapshots of timeouts stay.
-- If Vercel does not delete the sandbox, for example because more than 20 are
-  deleted in one second, runcell stops it so that it does not run on. That
-  writes a snapshot, and the stopped sandbox stays as well.
-
-runcell 1.19.1 and earlier left a snapshot for every Vercel sandbox. They expire
-by themselves. To delete them now, first list what no sandbox uses:
+runcell 1.19.1 and earlier left a snapshot for every Vercel sandbox that they
+destroyed. By default they expire by themselves. To delete them, or those of a
+`timeout`, first list the snapshots that no sandbox uses as its current one:
 
 ```ts
 import { Sandbox, Snapshot } from '@vercel/sandbox';
@@ -384,14 +384,16 @@ for await (const snapshot of await Snapshot.list()) {
 
 The list covers the whole project, and a snapshot does not name its sandbox, so
 it can include snapshots of other programs. Compare the dates with your runs,
-then delete the ones you do not need:
+then delete the ones that nothing needs. A sandbox that started from a deleted
+snapshot may not start again:
 
 ```bash
 sandbox snapshots delete snap_abc123 snap_def456
 ```
 
 Look also for stopped sandboxes whose name starts with `ai-sdk-harness-session-`.
-`sandbox remove <name> --delete-orphan-snapshots` deletes one with its snapshots.
+`sandbox remove <name> --delete-orphan-snapshots` deletes one with its snapshots,
+also those you took yourself, unless another sandbox uses them.
 
 ### Custom
 
