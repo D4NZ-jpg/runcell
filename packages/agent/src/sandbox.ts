@@ -612,8 +612,8 @@ interface NativeVercelSandbox {
 
 /**
  * How long a deletion may take before runcell also stops the sandbox. Stopping
- * and deleting a real sandbox took at most 2.4 s, so three attempts of the SDK
- * with its pauses fit in.
+ * and deleting a real sandbox took at most 2.4 s. A stop writes a snapshot, so
+ * the limit leaves time for the SDK to repeat a request that failed.
  */
 const VERCEL_DELETE_LIMIT_MS = 15_000;
 
@@ -648,8 +648,8 @@ function destroyWithoutSnapshot(
       if (!isVercelRefusal(error)) throw error;
       await sandbox.delete();
     } finally {
+      // A stop that is still open does not matter once the sandbox is deleted.
       clearTimeout(limit);
-      await stopped;
     }
   };
   // Returns false, instead of throwing, for a read-only `destroy`.

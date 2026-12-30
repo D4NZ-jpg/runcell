@@ -246,7 +246,7 @@ describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
     });
 
     describe('in time', () => {
-      /** Hold the answers of the calls, then let the time limit pass. */
+      /** Hold the answers of the calls until just before the time limit. */
       const destroyWithout = async (...unanswered: string[]) => {
         const sandbox = await create();
         let answer!: () => void;
@@ -260,12 +260,12 @@ describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
         destroyed.catch(() => undefined);
         await vi.advanceTimersByTimeAsync(14_900);
         expect(statuses()).toEqual(['running']);
-        await vi.advanceTimersByTimeAsync(100);
         return { answer, destroyed };
       };
 
       it('stops the sandbox, and a late deletion does no harm', async () => {
         const { answer, destroyed } = await destroyWithout(DELETE);
+        await vi.advanceTimersByTimeAsync(100);
         await vi.waitFor(() => {
           expect(statuses()).toEqual(['stopped']);
         });
@@ -278,14 +278,45 @@ describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
 
       it('ends when the deletion overtakes the stop', async () => {
         const { answer, destroyed } = await destroyWithout(DELETE, STOP);
+        await vi.advanceTimersByTimeAsync(100);
         answer();
         await destroyed;
         expect(api.sandboxes.size).toBe(0);
         expect(vi.getTimerCount()).toBe(0);
       });
 
+      it('ends after a late deletion when the stop does not answer', async () => {
+        const { answer, destroyed } = await destroyWithout(DELETE);
+        // The stop has its own signal, which never comes.
+        const stopSent = vi.fn();
+        const holdDelete = api.behavior.hold;
+        api.behavior.hold = call => {
+          if (call !== STOP) return holdDelete?.(call);
+          stopSent();
+          return new Promise(() => undefined);
+        };
+        await vi.advanceTimersByTimeAsync(100);
+        await vi.waitFor(() => {
+          expect(stopSent).toHaveBeenCalled();
+        });
+        answer();
+        const outcome = destroyed.then(() => 'ended');
+        const waited = new Promise(resolve => setImmediate(resolve)).then(
+          async () => {
+            for (let i = 0; i < 200; i += 1) {
+              await new Promise(resolve => setImmediate(resolve));
+            }
+            return 'still waiting';
+          },
+        );
+        await expect(Promise.race([outcome, waited])).resolves.toBe('ended');
+        expect(api.sandboxes.size).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
       it('stops the sandbox once when the late answer is an error', async () => {
         const { answer, destroyed } = await destroyWithout(DELETE);
+        await vi.advanceTimersByTimeAsync(100);
         api.behavior.respond = call =>
           call === DELETE ? refuse(404) : undefined;
         answer();

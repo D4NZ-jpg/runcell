@@ -357,10 +357,12 @@ option:
 | `persistent: false`, alone or with the others | It is deleted without a stop. It also loses its files when it reaches its `timeout`. |
 
 If Vercel does not delete the sandbox, for example because more than 20 are
-deleted in one second, or does not answer within 15 seconds, runcell stops it so
-that it does not run on. That writes a snapshot, and a sandbox that could not be
-deleted stays, stopped. If the stop fails too, the sandbox runs until its
-`timeout`.
+deleted in one second, runcell stops it so that it does not run on. It also asks
+for a stop when Vercel has not answered the deletion after 15 seconds. A stop
+writes a snapshot, and a sandbox that could not be deleted stays. If the stop
+fails or gets no answer, the sandbox runs until its `timeout`. A command that is
+still being sent at that time can start a stopped sandbox again, so wait for your
+own `exec()` calls before you destroy a handle.
 
 runcell 1.19.1 and earlier left a snapshot for every Vercel sandbox that they
 destroyed. By default they expire by themselves. To delete them, or those of a
