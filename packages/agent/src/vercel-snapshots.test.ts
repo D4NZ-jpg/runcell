@@ -6,6 +6,7 @@
  * "A DELETE of a running sandbox writes no snapshot" is an assumption of that
  * fake, taken from the documentation of the SDK. These tests do not prove it.
  */
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Sandbox as NativeSandbox } from '@vercel/sandbox';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSandbox } from './sandbox-handle.js';
@@ -300,16 +301,14 @@ describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
           expect(stopSent).toHaveBeenCalled();
         });
         answer();
-        const outcome = destroyed.then(() => 'ended');
-        const waited = new Promise(resolve => setImmediate(resolve)).then(
-          async () => {
-            for (let i = 0; i < 200; i += 1) {
-              await new Promise(resolve => setImmediate(resolve));
-            }
-            return 'still waiting';
-          },
-        );
-        await expect(Promise.race([outcome, waited])).resolves.toBe('ended');
+        // Real time: only the global timers are fake.
+        const limit = new AbortController();
+        const outcome = await Promise.race([
+          destroyed.then(() => 'ended'),
+          sleep(2_000, 'still waiting', { signal: limit.signal }),
+        ]);
+        limit.abort();
+        expect(outcome).toBe('ended');
         expect(api.sandboxes.size).toBe(0);
         expect(vi.getTimerCount()).toBe(0);
       });
