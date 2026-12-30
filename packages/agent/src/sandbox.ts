@@ -277,6 +277,15 @@ export interface CustomSandboxOption {
    * model are not limited. Default: `1`.
    */
   maxConcurrentFileCalls?: number;
+  /**
+   * The absolute path that every session of `provider` reports as its
+   * `defaultWorkingDirectory`. With it, runcell calls `createSession` only when
+   * a tool first needs the sandbox. Do not set it if callers rely on a call for
+   * every run, or if new sessions already hold files that the model must know
+   * from the start. Runs with a `sessionId` and `createSandbox()` ignore it.
+   * Default: every run creates its sandbox first.
+   */
+  defaultWorkingDirectory?: string;
 }
 
 export type SandboxConfig =
@@ -358,11 +367,23 @@ export function resolveSandboxConfig(sandbox: unknown): SandboxConfig {
           'Custom sandbox "maxConcurrentFileCalls" must be a positive integer.',
         );
       }
+      const defaultWorkingDirectory = sandbox['defaultWorkingDirectory'];
+      if (
+        defaultWorkingDirectory !== undefined &&
+        !isAbsolutePosixPath(defaultWorkingDirectory)
+      ) {
+        throw new InvalidOptionError(
+          'Custom sandbox "defaultWorkingDirectory" must be an absolute POSIX path.',
+        );
+      }
       return {
         type: 'custom',
         provider,
         ...(maxConcurrentFileCalls !== undefined
           ? { maxConcurrentFileCalls }
+          : {}),
+        ...(defaultWorkingDirectory !== undefined
+          ? { defaultWorkingDirectory }
           : {}),
       };
     }
@@ -460,6 +481,10 @@ export function createSandboxProvider(
     case 'custom':
       return config.provider;
   }
+}
+
+function isAbsolutePosixPath(value: unknown): value is string {
+  return typeof value === 'string' && path.posix.isAbsolute(value);
 }
 
 function isPositiveInteger(value: unknown): value is number {

@@ -57,6 +57,7 @@ import {
   defineUsage,
   ExtensionError,
   IncompleteResultError,
+  InvalidOptionError,
   TurnError,
   type ConcurrencyError,
 } from './errors.js';
@@ -830,11 +831,12 @@ async function runAttemptInWorkDir({
     fileCallLimits,
     stopGrepEarly,
     workingDirectoryKey: directoryKey,
+    statedWorkingDirectory,
     eagerStart = false,
   } = resolveRunSandbox({ config, runOptions, workDirName });
   const expectedDirectory =
     directoryKey === undefined
-      ? undefined
+      ? statedWorkingDirectory
       : knownWorkingDirectory(directoryKey);
 
   // A thread carries its own compressed journal, so it can resume the exact
@@ -982,7 +984,7 @@ async function runAttemptInWorkDir({
   let sandboxSession: HarnessV1NetworkSandboxSession | undefined;
   // An earlier attempt of the run can have left its own.
   runContext.sandboxFailure = undefined;
-  if (directoryKey !== undefined && expectedDirectory !== undefined) {
+  if (expectedDirectory !== undefined) {
     const sandboxFailure = new AbortController();
     runContext.sandboxFailure = sandboxFailure.signal;
     startingSandbox = startSandbox({
@@ -992,7 +994,14 @@ async function runAttemptInWorkDir({
       eager: eagerStart,
       abortSignal: runOptions.signal,
       onWorkingDirectory: directory => {
-        rememberWorkingDirectory(directoryKey, directory);
+        if (directoryKey !== undefined) {
+          rememberWorkingDirectory(directoryKey, directory);
+        } else if (directory !== expectedDirectory) {
+          // Another attempt would expect the same directory again.
+          throw new InvalidOptionError(
+            `The custom sandbox reports the default working directory ${directory}, but its option "defaultWorkingDirectory" is ${expectedDirectory}.`,
+          );
+        }
       },
       onFailure: () => {
         // Tools and nested runs see this reason. The error itself could look
@@ -1048,11 +1057,12 @@ async function runAttemptInWorkDir({
     throw ownFailure;
   };
   // Later runs and the caller can see the files of a sandbox that outlives this
-  // run, so the thread's journal is there only while it is handed over.
+  // run, so the thread's journal is there only while it is handed over. A run
+  // that started before its sandbox never writes the journal there.
   const removeJournal = async (
     resume: Promise<HarnessAgentResumeSessionState>,
   ) => {
-    if (!outlivesRun || !sandboxContext) return;
+    if (!outlivesRun || startingSandbox || !sandboxContext) return;
     const { session: sandbox, workDir } = sandboxContext;
     const removal = resume.then(async state => {
       const file = journalPath(workDir, state);
@@ -2013,6 +2023,11 @@ export function resolveRunSandbox({
    * this run, so that its workspace starts empty even with a snapshot.
    */
   workingDirectoryKey?: string | undefined;
+  /**
+   * Set when the run may start before its `custom` sandbox: the directory that
+   * the caller says every session of the provider reports.
+   */
+  statedWorkingDirectory?: string | undefined;
   /** Whether such a sandbox is created before anything needs it. */
   eagerStart?: boolean;
 } {
@@ -2042,6 +2057,9 @@ export function resolveRunSandbox({
           workingDirectoryKey: workingDirectoryKey(sandboxConfig),
           eagerStart: sandboxConfig.eagerStart === true,
         }
+      : {}),
+    ...(sandboxConfig.type === 'custom' && runOptions.sessionId === undefined
+      ? { statedWorkingDirectory: sandboxConfig.defaultWorkingDirectory }
       : {}),
   };
 }
