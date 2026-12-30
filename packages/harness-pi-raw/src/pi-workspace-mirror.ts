@@ -49,6 +49,18 @@ function isWorkspaceExtensionPath(relativePath: string): boolean {
   return configDir === '.pi' && child?.toLowerCase() === 'extensions';
 }
 
+/**
+ * Whether the mirror copies a regular workspace file, by the same rules as the
+ * listing below. `relativePath` is a normalized path with `/` separators.
+ */
+export function isMirroredWorkspaceFile(relativePath: string): boolean {
+  const [first = '', ...rest] = relativePath.split('/');
+  return rest.length === 0
+    ? (PI_CONTEXT_FILENAMES as readonly string[]).includes(first)
+    : (PI_CONFIG_DIRS as readonly string[]).includes(first) &&
+        !isWorkspaceExtensionPath(relativePath.split('/').join(path.sep));
+}
+
 function normalizeRelativePath(inputPath: string): string {
   const normalized = inputPath.split(path.posix.sep).join(path.sep);
   const relative = path.normalize(normalized);

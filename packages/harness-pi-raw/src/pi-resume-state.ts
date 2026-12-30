@@ -59,7 +59,7 @@ export async function persistSessionFileToSandbox(args: {
  * `undefined` if the sandbox copy is missing.
  */
 export async function pullSessionFileFromSandbox(args: {
-  readonly sandbox: Experimental_SandboxSession;
+  readonly sandbox: Pick<Experimental_SandboxSession, 'readBinaryFile'>;
   readonly sessionWorkDir: string;
   readonly hostSessionDir: string;
   readonly sessionFileName: string;

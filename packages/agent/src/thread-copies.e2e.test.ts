@@ -271,9 +271,10 @@ describe('copies of one thread at the same time', { timeout: 60_000 }, () => {
       .run({ prompt: 'a1', thread: a, sandbox, signal: controller.signal })
       .catch((error: unknown) => error);
     const other = agent.run({ prompt: 'b1', thread: b, sandbox });
+    // Slow on a busy machine: both runs start a session first.
     await vi.waitFor(() => {
       expect(server.requests).toHaveLength(2);
-    });
+    }, 20_000);
     controller.abort(new Error('caller stop'));
     expect(await stopped).toBeInstanceOf(TurnError);
     server.release();

@@ -88,6 +88,14 @@ import {
   getSandboxInternals,
 } from './sandbox-handle.js';
 import {
+  knownWorkingDirectory,
+  rememberWorkingDirectory,
+  startSandbox,
+  WorkingDirectoryChangedError,
+  workingDirectoryKey,
+  type StartingSandbox,
+} from './sandbox-start.js';
+import {
   appendThreadMessages,
   getThreadInternals,
   renderThreadContext,
@@ -212,6 +220,8 @@ interface AttemptProgress {
   /** Set once any tool other than submitResult has executed. */
   toolExecuted: boolean;
   textProduced: boolean;
+  /** Whether the attempt failed because of its sandbox, not its login. */
+  sandboxFailed?: boolean;
   /** The attempt's reconciled usage, earlier attempts included, once its session ran. */
   usage?: RunUsage;
 }
@@ -269,6 +279,7 @@ async function runCredentialAttempts(
     const canFallBack = (error: unknown) =>
       next !== undefined &&
       !progress.toolExecuted &&
+      !progress.sandboxFailed &&
       isCredentialFailure(error);
     try {
       if (source.mode === 'pool') {
@@ -376,7 +387,12 @@ async function runPoolAttempts(
       (settled ??= (async () => {
         context.credentialLease = undefined;
         try {
-          const decision = await lease.release({ ...outcome, answered });
+          const decision = await lease.release({
+            // The pool would read an authentication error of the sandbox
+            // service as a lost login.
+            ...(progress.sandboxFailed ? {} : outcome),
+            answered,
+          });
           return (
             decision?.retry === true &&
             !progress.toolExecuted &&
@@ -567,7 +583,7 @@ async function runWithHarness(
 ): Promise<RunResult<unknown>> {
   const isTaken = stableWorkDirCheck(input);
   if (!isTaken) {
-    return runAttemptInWorkDir(input);
+    return runWithExpectedWorkDir(input);
   }
   // Released here, after the attempt has disposed its session and sandbox, so
   // every failure path frees the name. A run can end while an extension tool
@@ -582,7 +598,7 @@ async function runWithHarness(
     : leaseWorkDir(conversationId, isTaken);
   let adapterSession: object | undefined;
   try {
-    return await runAttemptInWorkDir({
+    return await runWithExpectedWorkDir({
       ...input,
       workDirName: lease.name,
       onAdapterSession: session => {
@@ -598,6 +614,55 @@ async function runWithHarness(
       lease.release();
     }
   }
+}
+
+/**
+ * A run that started before its sandbox told the model a directory that the
+ * sandbox may not have. The sandbox's report is remembered by then, so the run
+ * starts again with it, unless it already has visible effects.
+ */
+async function runWithExpectedWorkDir(
+  input: Parameters<typeof runAttemptInWorkDir>[0],
+): Promise<RunResult<unknown>> {
+  try {
+    return await runAttemptInWorkDir({ ...input, mayRestart: true });
+  } catch (error) {
+    const { progress } = input.attempt;
+    if (!canRestart(error, progress)) throw error;
+    const { signal } = input.context;
+    if (signal?.aborted) {
+      // Cancelled after the attempt left the report of its failure to this
+      // restart, which would reject before it reports anything.
+      const failure = new TurnError(failureMessage(signal.reason), {
+        cause: signal.reason,
+        usage: copyUsage(progress.usage),
+      });
+      if (input.attempt.account) withAccount(failure, input.attempt.account);
+      const events = mergeEvents(
+        input.agentOptions.events,
+        input.runOptions.events,
+      );
+      safeEmit(events?.onError, failure);
+      throw failure;
+    }
+    progress.sandboxFailed = false;
+    return runAttemptInWorkDir({
+      ...input,
+      attempt: {
+        ...input.attempt,
+        ...(progress.usage ? { priorUsage: progress.usage } : {}),
+      },
+    });
+  }
+}
+
+function canRestart(error: unknown, progress: AttemptProgress): boolean {
+  return (
+    isInstance(error, TurnError) &&
+    isInstance((error as TurnError).cause, WorkingDirectoryChangedError) &&
+    !progress.textProduced &&
+    !progress.toolExecuted
+  );
 }
 
 /**
@@ -628,11 +693,14 @@ async function runAttemptInWorkDir({
   context: runContext,
   workDirName,
   onAdapterSession,
+  mayRestart = false,
 }: RuntimeRunInput &
   AttemptInput & {
     /** Leased directory name. The harness derives one from the session if unset. */
     workDirName?: string;
     onAdapterSession?: (session: object) => void;
+    /** Whether the caller starts the attempt again when `canRestart` says so. */
+    mayRestart?: boolean;
   }): Promise<RunResult<unknown>> {
   // The run signal also carries parent cancellation and the run deadline.
   const runOptions: RuntimeRunOptions = runContext.signal
@@ -761,7 +829,12 @@ async function runAttemptInWorkDir({
     outlivesRun,
     fileCallLimits,
     stopGrepEarly,
+    workingDirectoryKey: directoryKey,
   } = resolveRunSandbox({ config, runOptions, workDirName });
+  const expectedDirectory =
+    directoryKey === undefined
+      ? undefined
+      : knownWorkingDirectory(directoryKey);
 
   // A thread carries its own compressed journal, so it can resume the exact
   // conversation in any sandbox. Without one, or with one whose bytes no
@@ -790,33 +863,64 @@ async function runAttemptInWorkDir({
   /** Whether the run was aborted while its files were written. */
   const setup = { aborted: false };
 
+  let startingSandbox: StartingSandbox | undefined;
+  let savedJournal: Uint8Array | undefined;
+  /** Calls the caller saw, and those that got to wait for the sandbox. */
+  const seenToolCalls = new Set<string>();
+  const waitingToolCalls = new Set<string>();
+  const pi = createPi({
+    ...(await createPiSettings(
+      { ...config, credentials, maxConcurrentReads: fileCallLimits.reads },
+      providerEnv,
+      runOptions.pi?.thinkingLevel,
+      concurrency?.gate,
+      runOptions.conversationId ?? runOptions.thread?.id,
+      events,
+      runAttempt.onProviderResponse,
+      runAttempt.onAnswered,
+      session => {
+        adapterSession = session;
+        onAdapterSession?.(session);
+      },
+      textIds => {
+        // Text that someone already read cannot be taken back. A schema
+        // run goes on, because its result is the submitted value.
+        if (isTextRead && schema === undefined) return 'fail';
+        for (const id of textIds) droppedTextIds.add(id);
+        return 'replace';
+      },
+      (runOptions as MessagesRunOptions).priorTurns,
+    )),
+    stopGrepEarly,
+    ...(expectedDirectory === undefined
+      ? {}
+      : {
+          newWorkspace: {
+            files: files.map(file => ({
+              path: file.path,
+              content: file.kind === 'text' ? file.text : file.bytes,
+            })),
+            ...(continuation ? { journal: continuation.journal } : {}),
+            waitForSandbox: async (toolCallId, abortSignal) => {
+              waitingToolCalls.add(toolCallId);
+              await startingSandbox?.settled(abortSignal);
+            },
+            saveJournal: journal => {
+              savedJournal = journal;
+            },
+          },
+        }),
+  });
+
   const harnessAgent = new HarnessAgent({
     id: 'runcell',
-    harness: createPi({
-      ...(await createPiSettings(
-        { ...config, credentials, maxConcurrentReads: fileCallLimits.reads },
-        providerEnv,
-        runOptions.pi?.thinkingLevel,
-        concurrency?.gate,
-        runOptions.conversationId ?? runOptions.thread?.id,
-        events,
-        runAttempt.onProviderResponse,
-        runAttempt.onAnswered,
-        session => {
-          adapterSession = session;
-          onAdapterSession?.(session);
-        },
-        textIds => {
-          // Text that someone already read cannot be taken back. A schema
-          // run goes on, because its result is the submitted value.
-          if (isTextRead && schema === undefined) return 'fail';
-          for (const id of textIds) droppedTextIds.add(id);
-          return 'replace';
-        },
-        (runOptions as MessagesRunOptions).priorTurns,
-      )),
-      stopGrepEarly,
-    }),
+    harness: {
+      ...pi,
+      doStart: options => {
+        startingSandbox?.prepare(options.sandboxSession);
+        return pi.doStart(options);
+      },
+    },
     permissionMode: 'allow-all',
     instructions: schema
       ? 'When the task is complete, call submitResult with the structured result.'
@@ -826,12 +930,10 @@ async function runAttemptInWorkDir({
       ...(workDirName !== undefined ? { workDir: workDirName } : {}),
       onSession: async ({ session, sessionWorkDir }) => {
         sandboxContext = { session, workDir: sessionWorkDir };
-        // The harness defers this setup and then calls it without a signal.
-        const abortSignal = runOptions.signal;
-        try {
-          // Re-materialize the journal before Pi starts so a fresh sandbox
-          // resumes.
-          if (continuation) {
+        const write = async (abortSignal: AbortSignal | undefined) => {
+          // Re-materialize the journal so a fresh sandbox resumes. A run that
+          // starts before its sandbox has read the journal already.
+          if (continuation && !startingSandbox) {
             await writeJournal({
               session,
               workDir: sessionWorkDir,
@@ -847,8 +949,17 @@ async function runAttemptInWorkDir({
             abortSignal,
           });
           abortSignal?.throwIfAborted();
+        };
+        if (startingSandbox) {
+          await startingSandbox.setUp(write);
+          return;
+        }
+        try {
+          // The harness defers this setup and then calls it without a signal.
+          await write(runOptions.signal);
         } catch (error) {
-          setup.aborted = abortSignal?.aborted === true;
+          setup.aborted = runOptions.signal?.aborted === true;
+          runAttempt.progress.sandboxFailed = !setup.aborted;
           throw error;
         }
       },
@@ -862,13 +973,73 @@ async function runAttemptInWorkDir({
   // runcell acquires the sandbox and passes it to the harness, so the id is
   // generated here to name both the sandbox and the harness session.
   const sessionId = pinnedSessionId ?? randomUUID();
-  const sandboxSession = await acquireSandboxSession(sandboxProvider, {
-    sessionId,
-    // Only an id from the caller can name a sandbox that already exists. The
-    // thread brings its own journal, so its turns do not need the old sandbox.
-    resume: pinnedSessionId !== undefined && resumeFrom !== undefined,
-    ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
-  });
+  let sandboxSession: HarnessV1NetworkSandboxSession | undefined;
+  // An earlier attempt of the run can have left its own.
+  runContext.sandboxFailure = undefined;
+  if (directoryKey !== undefined && expectedDirectory !== undefined) {
+    const sandboxFailure = new AbortController();
+    runContext.sandboxFailure = sandboxFailure.signal;
+    startingSandbox = startSandbox({
+      provider: sandboxProvider,
+      sessionId,
+      workingDirectory: expectedDirectory,
+      abortSignal: runOptions.signal,
+      onWorkingDirectory: directory => {
+        rememberWorkingDirectory(directoryKey, directory);
+      },
+      onFailure: () => {
+        // Tools and nested runs see this reason. The error itself could look
+        // to a nested run like a failure of its model login.
+        const reason = new DOMException(
+          'The sandbox of the run did not start.',
+          'AbortError',
+        );
+        // Ends the turn before a waiting tool call fails: its error would
+        // otherwise go to the model as the result of the call.
+        activeTurnAbortController?.abort(reason);
+        sandboxFailure.abort(reason);
+      },
+    });
+  } else {
+    try {
+      sandboxSession = await acquireSandboxSession(sandboxProvider, {
+        sessionId,
+        // Only an id from the caller can name a sandbox that already exists. The
+        // thread brings its own journal, so its turns do not need the old one.
+        resume: pinnedSessionId !== undefined && resumeFrom !== undefined,
+        ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
+      });
+    } catch (error) {
+      runAttempt.progress.sandboxFailed = !runOptions.signal?.aborted;
+      throw error;
+    }
+    if (directoryKey !== undefined) {
+      rememberWorkingDirectory(
+        directoryKey,
+        sandboxSession.defaultWorkingDirectory,
+      );
+    }
+  }
+  const throwIfSandboxFailed = () => {
+    if (!startingSandbox?.failure || runOptions.signal?.aborted) return;
+    const { error } = startingSandbox.failure;
+    const { progress } = runAttempt;
+    // Set here and not when the start fails: by then the run can already have
+    // decided to go on with another login.
+    progress.sandboxFailed = true;
+    if (
+      isInstance(error, WorkingDirectoryChangedError) &&
+      [...seenToolCalls].every(id => waitingToolCalls.has(id))
+    ) {
+      // The run never got this sandbox, so a call that waited for it did not run.
+      progress.toolExecuted = false;
+    }
+    ownFailure = new TurnError(
+      `The sandbox did not start: ${failureMessage(error)}`,
+      { cause: error },
+    );
+    throw ownFailure;
+  };
   // Later runs and the caller can see the files of a sandbox that outlives this
   // run, so the thread's journal is there only while it is handed over.
   const removeJournal = async (
@@ -885,9 +1056,12 @@ async function runAttemptInWorkDir({
   // The harness never stops or destroys a sandbox it was handed, so runcell
   // disposes the sandboxes it owns.
   const disposeOwnedSandbox = async () => {
-    if (ownsSandbox) {
-      await bestEffort(() => disposeSandboxSession(sandboxSession));
-    }
+    await bestEffort(async () => {
+      if (startingSandbox) await startingSandbox.dispose();
+      else if (ownsSandbox && sandboxSession) {
+        await disposeSandboxSession(sandboxSession);
+      }
+    });
   };
   /** Report the error that the run rejects with. */
   const reportFailure = async (failure: Error) => {
@@ -903,7 +1077,7 @@ async function runAttemptInWorkDir({
   try {
     session = await harnessAgent.createSession({
       sessionId,
-      sandboxSession,
+      sandboxSession: startingSandbox?.creator ?? sandboxSession,
       ...(resumeFrom ? { resumeFrom } : {}),
       ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
     });
@@ -965,6 +1139,7 @@ async function runAttemptInWorkDir({
   try {
     const maxAttempts = schema ? config.maxRepairs : 0;
     for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
+      throwIfSandboxFailed();
       finishReason = 'stop';
       const turnFinishState = { emitted: false };
 
@@ -1011,7 +1186,7 @@ async function runAttemptInWorkDir({
         endFailedReadBack = resolve;
       }).then(() => fileChanges.settled());
       const fileChanges = createFileChangeReader({
-        sandboxContext,
+        getSandboxContext: () => sandboxContext,
         changedFiles,
         maxConcurrentReads: fileCallLimits.reads,
         abortSignal: readBackAbortController.signal,
@@ -1063,7 +1238,8 @@ async function runAttemptInWorkDir({
             setStreamError(cause) {
               streamError ??= { cause };
             },
-            markToolExecuted() {
+            markToolExecuted(toolCallId) {
+              seenToolCalls.add(toolCallId);
               runAttempt.progress.toolExecuted = true;
             },
           }).catch((error: unknown) => {
@@ -1107,6 +1283,11 @@ async function runAttemptInWorkDir({
           });
         }
         return complete(submission.data);
+      }
+
+      // A finished answer did not need the sandbox.
+      if (didStreamThrow || streamError || !turnFinishState.emitted) {
+        throwIfSandboxFailed();
       }
 
       if (didStreamThrow) {
@@ -1174,7 +1355,14 @@ async function runAttemptInWorkDir({
             usage: failureUsage,
           })
         : toRunFailure(runError, failureUsage, ownFailure);
-    await reportFailure(failure);
+    const { progress } = runAttempt;
+    // The caller starts such a run again and reports nothing.
+    if (!(mayRestart && canRestart(failure, progress))) {
+      // runcell stopped the turn itself, so a thread keeps its tool calls as
+      // after an abort. Without any, it stays as it was before the run.
+      if (progress.sandboxFailed && progress.toolExecuted) interrupted = true;
+      await reportFailure(failure);
+    }
     throw failure;
   } finally {
     await concurrency?.dispose();
@@ -1188,7 +1376,10 @@ async function runAttemptInWorkDir({
       const captured = await bestEffort(() =>
         captureContinuation({
           session,
-          sandboxContext,
+          readJournalBytes: resume =>
+            startingSandbox
+              ? Promise.resolve(savedJournal)
+              : readJournalFromSandbox(sandboxContext, resume),
           interrupted: interrupted || graceEnded,
           // A stored journal that did not decode must not be extended.
           previous: continuation && storedContinuation,
@@ -1348,8 +1539,9 @@ const REMOVE_JOURNAL_TIMEOUT_MS = 5_000;
 const SUBMISSION_GRACE_MS = INTERRUPTED_CAPTURE_TIMEOUT_MS;
 
 /**
- * Flush Pi's journal into the sandbox (leaves it running) and return it as
- * the thread's continuation. The stream loop of an interrupted run can end
+ * Flush Pi's journal into the sandbox (leaves it running), or take it directly
+ * from the harness when no sandbox reads it, and return it as the thread's
+ * continuation. The stream loop of an interrupted run can end
  * before Pi's abort has settled the turn; detaching then would freeze the
  * turn and the stored state would refuse every later prompt, so such a turn
  * is not captured. An interrupted run also stops waiting for a sandbox that
@@ -1357,7 +1549,7 @@ const SUBMISSION_GRACE_MS = INTERRUPTED_CAPTURE_TIMEOUT_MS;
  */
 async function captureContinuation({
   session,
-  sandboxContext,
+  readJournalBytes,
   interrupted,
   previous,
   removeJournal,
@@ -1367,7 +1559,9 @@ async function captureContinuation({
     hasUnfinishedTurn(): boolean;
     detach(): Promise<HarnessAgentResumeSessionState>;
   };
-  sandboxContext: SandboxContext | undefined;
+  readJournalBytes: (
+    resume: HarnessAgentResumeSessionState,
+  ) => Promise<Uint8Array | null | undefined>;
   interrupted: boolean;
   /** The capture this run resumed from; only its new bytes are compressed. */
   previous: PiContinuation | undefined;
@@ -1382,13 +1576,23 @@ async function captureContinuation({
   }
   const detached = session.detach();
   const capture = detached.then(async resume => {
-    const journal = await readJournal(
-      sandboxContext,
+    const bytes = await readJournalBytes(resume);
+    if (!bytes) {
+      return undefined;
+    }
+    // The harness rewrites the journal when a compaction made old tool results
+    // unused, so the previous capture may no longer be a prefix of it.
+    const appendedOnly =
+      previousJournal !== undefined &&
+      Buffer.compare(
+        bytes.subarray(0, previousJournal.length),
+        previousJournal,
+      ) === 0;
+    return {
+      engine: 'pi' as const,
       resume,
-      previous,
-      previousJournal,
-    );
-    return journal ? { engine: 'pi' as const, resume, ...journal } : undefined;
+      ...captureJournal(bytes, appendedOnly ? previous : undefined),
+    };
   });
   try {
     return await (interrupted
@@ -1652,12 +1856,10 @@ async function writeJournal({
   });
 }
 
-async function readJournal(
+async function readJournalFromSandbox(
   sandboxContext: SandboxContext | undefined,
   resume: HarnessAgentResumeSessionState,
-  previous: PiContinuation | undefined,
-  previousJournal: Uint8Array | undefined,
-): Promise<CapturedJournal | undefined> {
+): Promise<Uint8Array | null | undefined> {
   if (!sandboxContext) {
     return undefined;
   }
@@ -1665,19 +1867,7 @@ async function readJournal(
   if (!path) {
     return undefined;
   }
-  const bytes = await sandboxContext.session.readBinaryFile({ path });
-  if (!bytes) {
-    return undefined;
-  }
-  // The harness rewrites the journal when a compaction made old tool results
-  // unused, so the previous capture may no longer be a prefix of it.
-  const appendedOnly =
-    previousJournal !== undefined &&
-    Buffer.compare(
-      bytes.subarray(0, previousJournal.length),
-      previousJournal,
-    ) === 0;
-  return captureJournal(bytes, appendedOnly ? previous : undefined);
+  return sandboxContext.session.readBinaryFile({ path });
 }
 
 /**
@@ -1752,7 +1942,8 @@ export function captureJournal(
  * truncate-then-append changes the trailing window. Only a same-length
  * rewrite confined to the bytes between the two windows would go unnoticed,
  * and nothing in Pi writes the file that way. The harness can shorten old
- * tool results in the sandbox copy after a compaction; `readJournal` compares
+ * tool results in the stored copy after a compaction, both in the sandbox and
+ * in the direct hand-over; `captureContinuation` compares
  * the bytes themselves and drops the previous capture then.
  */
 function hashJournalPrefix(bytes: Uint8Array, length: number): string {
@@ -1810,6 +2001,11 @@ export function resolveRunSandbox({
   outlivesRun: boolean;
   fileCallLimits: FileCallLimits;
   stopGrepEarly: boolean;
+  /**
+   * Set when the run may start before its sandbox: a Vercel sandbox created for
+   * this run, so that its workspace starts empty even with a snapshot.
+   */
+  workingDirectoryKey?: string | undefined;
 } {
   const reused = getSandboxInternals(runOptions.sandbox);
   if (reused) {
@@ -1832,6 +2028,9 @@ export function resolveRunSandbox({
       sandboxConfig.type === 'host' || sandboxConfig.type === 'custom',
     fileCallLimits: fileCallLimitsFor(sandboxConfig),
     stopGrepEarly: sandboxConfig.type === 'virtual',
+    ...(sandboxConfig.type === 'vercel' && runOptions.sessionId === undefined
+      ? { workingDirectoryKey: workingDirectoryKey(sandboxConfig) }
+      : {}),
   };
 }
 
@@ -2322,7 +2521,7 @@ async function handleStreamPart({
   setFinishReason: (reason: string) => void;
   addUsage: (usage: PiSessionUsageTotals) => void;
   setStreamError: (cause: unknown) => void;
-  markToolExecuted: () => void;
+  markToolExecuted: (toolCallId: string) => void;
 }): Promise<void> {
   switch (part.type) {
     case 'text-delta': {
@@ -2338,10 +2537,12 @@ async function handleStreamPart({
         // Any real tool (including fileChange, which reports a sandbox write)
         // means the attempt has side effects; a credentials fallback must
         // not re-run it.
-        markToolExecuted();
+        const id =
+          typeof part['toolCallId'] === 'string' ? part['toolCallId'] : '';
+        markToolExecuted(id);
         const input = part['input'];
         safeEmit(events?.onToolCall, {
-          id: typeof part['toolCallId'] === 'string' ? part['toolCallId'] : '',
+          id,
           name,
           // The harness shares the flat fileChange payload with the result
           // part, so observers get their own copy.
@@ -2409,7 +2610,7 @@ interface FileChangeReader {
  * order of the changes. With a limit above 1 the stream goes on meanwhile.
  */
 function createFileChangeReader({
-  sandboxContext,
+  getSandboxContext,
   changedFiles,
   maxConcurrentReads,
   abortSignal,
@@ -2418,7 +2619,7 @@ function createFileChangeReader({
   onFileChange,
   onFailure,
 }: {
-  sandboxContext: SandboxContext | undefined;
+  getSandboxContext: () => SandboxContext | undefined;
   changedFiles: Map<string, ChangedFile>;
   maxConcurrentReads: number;
   abortSignal?: AbortSignal;
@@ -2433,6 +2634,7 @@ function createFileChangeReader({
     change: FileChangePayload,
   ): Promise<Uint8Array | null> => {
     // `isRunOver`: a queued read must not start on a sandbox that the run left.
+    const sandboxContext = getSandboxContext();
     if (!sandboxContext || change.event === 'delete' || isRunOver()) {
       return null;
     }

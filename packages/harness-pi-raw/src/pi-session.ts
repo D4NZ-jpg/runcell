@@ -8,7 +8,7 @@ import type {
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Type } from 'typebox';
@@ -42,6 +42,8 @@ import { getPiTerminalError, parseNativeEvent } from './pi-events';
 import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
 import type { PiFileMutations } from './pi-file-mutations';
+import { mirrorNewWorkspace, type PiNewWorkspace } from './pi-new-workspace';
+import { trimCompactedToolResults } from './pi-journal-trim';
 import { createPiPathMapper, isInsidePath } from './pi-paths';
 import { createPiRemoteOps, type PiRemoteOps } from './pi-remote-ops';
 import {
@@ -423,6 +425,13 @@ export interface PiSessionSettings {
    */
   readonly maxConcurrentReads?: number;
 
+  /**
+   * Set only when the workspace starts empty and the sandbox setup writes
+   * exactly this. The session then starts without a sandbox operation, and the
+   * first one waits for the sandbox.
+   */
+  readonly newWorkspace?: PiNewWorkspace;
+
   /** Activate every registered Pi tool after the raw SDK session starts. */
   readonly activateAllExtensionTools?: boolean;
 
@@ -692,6 +701,7 @@ export async function createPiSession(
   // `sessionWorkDir` is a sandbox path (e.g. `/vercel/sandbox/...`) that does
   // not exist on the host, so it is a safe, collision-free VFS mount point.
   const sessionWorkDir = input.sessionWorkDir;
+  const { newWorkspace } = input.settings;
 
   const sandbox =
     'restricted' in input.sandboxSession
@@ -730,7 +740,12 @@ export async function createPiSession(
     let resumeSessionFilePath: string | undefined;
     if (input.isResume && input.resumeSessionFileName) {
       resumeSessionFilePath = await pullSessionFileFromSandbox({
-        sandbox,
+        sandbox: newWorkspace
+          ? {
+              readBinaryFile: () =>
+                Promise.resolve(newWorkspace.journal ?? null),
+            }
+          : sandbox,
         sessionWorkDir: input.sessionWorkDir,
         hostSessionDir,
         sessionFileName: input.resumeSessionFileName,
@@ -740,7 +755,8 @@ export async function createPiSession(
 
     // Snapshot sandbox state into the host mirror BEFORE the VFS goes live so
     // Pi sees the workspace as soon as it boots.
-    await syncHostWorkspace();
+    if (newWorkspace) await mirrorNewWorkspace(newWorkspace, hostWorkDir);
+    else await syncHostWorkspace();
     loadedMirrorVersion = hostRootState.mirrorVersion;
 
     // Mount only the workspace: the model's view of the workspace lives at
@@ -1055,6 +1071,15 @@ export async function createPiSession(
 
   async function persistSessionFile(): Promise<void> {
     if (!hostSessionFile || !sessionFileName) return;
+    if (newWorkspace) {
+      const journal = await readFile(hostSessionFile);
+      newWorkspace.saveJournal(
+        input.settings.keepCompactedToolResults === false
+          ? trimCompactedToolResults(journal)
+          : journal,
+      );
+      return;
+    }
     await persistSessionFileToSandbox({
       sandbox,
       sessionWorkDir: input.sessionWorkDir,
@@ -1152,11 +1177,14 @@ export async function createPiSession(
   ): ToolDefinition[] {
     return [
       ...PI_NATIVE_BUILTIN_NAMES.map(native =>
-        buildBuiltinToolDefinition({
-          native,
-          remoteOps,
-          pi,
-        }),
+        waitForSandboxFirst(
+          buildBuiltinToolDefinition({
+            native,
+            remoteOps,
+            pi,
+          }),
+          newWorkspace,
+        ),
       ),
       ...userTools.map(spec =>
         buildUserToolDefinition(spec, {
@@ -2097,6 +2125,21 @@ function readImageToolResult(
       { type: 'image', data: bytes.toString('base64'), mimeType },
     ],
     details: undefined,
+  };
+}
+
+/** Keeps the wait for a starting sandbox out of the tool's own time limit. */
+function waitForSandboxFirst(
+  definition: ToolDefinition,
+  newWorkspace: PiNewWorkspace | undefined,
+): ToolDefinition {
+  if (!newWorkspace) return definition;
+  return {
+    ...definition,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      await newWorkspace.waitForSandbox(toolCallId, signal);
+      return definition.execute(toolCallId, params, signal, onUpdate, ctx);
+    },
   };
 }
 
