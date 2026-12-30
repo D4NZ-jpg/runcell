@@ -2,6 +2,9 @@
  * What is left in a Vercel account after a sandbox is destroyed, through the
  * real `@ai-sdk/sandbox-vercel` and `@vercel/sandbox`. Only the Vercel HTTP API
  * is a fake.
+ *
+ * "A DELETE of a running sandbox writes no snapshot" is an assumption of that
+ * fake, taken from the documentation of the SDK. These tests do not prove it.
  */
 import { Sandbox as NativeSandbox } from '@vercel/sandbox';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,7 +17,6 @@ import {
 
 const DELETE = 'DELETE /v2/sandboxes/*';
 const STOP = 'POST /v2/sandboxes/sessions/*/stop';
-const LIST = 'GET /v2/sandboxes/snapshots';
 
 let api: FakeVercelApi;
 
@@ -23,6 +25,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Vercel would also delete a snapshot that the caller takes meanwhile.
+  expect(
+    api.deleteQueries.filter(query => query.has('deleteOrphanSnapshots')),
+  ).toEqual([]);
   vi.useRealTimers();
   vi.doUnmock('@ai-sdk/sandbox-vercel');
 });
@@ -38,23 +44,29 @@ async function callsOf(action: () => Promise<unknown>): Promise<string[]> {
 }
 
 /** Let the 30 minutes pass that the adapter gives a session by default. */
-function reachTimeout() {
+async function reachTimeout() {
   vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 31 * 60_000 });
-  api.expireSessions();
+  await api.expireSessions();
+}
+
+/** The sandbox of a handle, as a caller gets it from the SDK of Vercel. */
+function getNativeSandbox(name: string) {
+  const { type: _, ...credentials } = api.option;
+  return NativeSandbox.get({ ...credentials, name });
 }
 
 /** What a caller does with the id of a handle and the SDK of Vercel. */
 async function takeOwnSnapshot(name: string): Promise<string> {
-  const { type: _, ...credentials } = api.option;
-  const sandbox = await NativeSandbox.get({ ...credentials, name });
-  return (await sandbox.snapshot()).snapshotId;
+  return (await (await getNativeSandbox(name)).snapshot()).snapshotId;
 }
+
+const statuses = () => [...api.sandboxes.values()].map(({ status }) => status);
+
+const methods = () =>
+  [...api.snapshots.values()].map(({ creationMethod }) => creationMethod);
 
 const refuse = (status: number) =>
   new Response('{"error":{"code":"refused","message":"refused"}}', { status });
-
-const usesOption = () =>
-  api.deleteQueries.map(query => query.get('deleteOrphanSnapshots'));
 
 describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
   it('leaves no snapshot and sends one request', async () => {
@@ -64,17 +76,46 @@ describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
     expect([...api.snapshots.keys()]).toEqual([]);
   });
 
-  it('leaves no snapshot of a sandbox whose session timed out', async () => {
-    const sandbox = await create();
-    await sandbox.writeFile('a.txt', 'kept');
-    reachTimeout();
-    // The SDK starts the sandbox again, with its files.
-    expect(await sandbox.readTextFile('a.txt')).toBe('kept');
-    expect(api.snapshots.size).toBe(1);
+  describe('whose session timed out', () => {
+    it('writes no other snapshot than that of the timeout', async () => {
+      const sandbox = await create();
+      await sandbox.writeFile('a.txt', 'kept');
+      await reachTimeout();
+      // The SDK starts the sandbox again, with the files of the snapshot.
+      expect(await sandbox.readTextFile('a.txt')).toBe('kept');
+      expect(methods()).toEqual(['automatic']);
 
-    expect(await callsOf(() => sandbox.destroy())).toEqual([LIST, DELETE]);
-    expect(api.sandboxes.size).toBe(0);
-    expect([...api.snapshots.keys()]).toEqual([]);
+      expect(await callsOf(() => sandbox.destroy())).toEqual([DELETE]);
+      expect(api.sandboxes.size).toBe(0);
+      expect(methods()).toEqual(['automatic']);
+    });
+
+    it('has no files without that snapshot', async () => {
+      const sandbox = await create();
+      await sandbox.writeFile('a.txt', 'lost');
+      await reachTimeout();
+      api.snapshots.clear();
+      await expect(sandbox.readTextFile('a.txt')).rejects.toThrow('410');
+      await sandbox.destroy();
+      expect(api.sandboxes.size).toBe(0);
+    });
+
+    it('is deleted the same way after a longer timeout', async () => {
+      const sandbox = await create();
+      await reachTimeout();
+      await sandbox.exec('true');
+      await (await getNativeSandbox(sandbox.id)).update({ timeout: 7_200_000 });
+      expect(await callsOf(() => sandbox.destroy())).toEqual([DELETE]);
+      expect(methods()).toEqual(['automatic']);
+    });
+
+    it('is deleted when nothing has started it again', async () => {
+      const sandbox = await create();
+      await reachTimeout();
+      expect(await callsOf(() => sandbox.destroy())).toEqual([DELETE]);
+      expect(api.sandboxes.size).toBe(0);
+      expect(methods()).toEqual(['automatic']);
+    });
   });
 
   it('leaves no snapshot when the workspace cannot be created', async () => {
@@ -96,7 +137,6 @@ describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
     expect(await callsOf(() => sandbox.destroy())).toEqual([STOP, DELETE]);
     expect(api.sandboxes.size).toBe(0);
     expect(api.snapshots.size).toBe(1);
-    expect(usesOption()).toEqual([null]);
   });
 
   it.each([
@@ -118,25 +158,33 @@ describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
       expect([...api.snapshots.keys()]).toEqual([id]);
     });
 
-    it('that the caller took, next to one of a timeout', async () => {
+    it('that the caller takes just before the sandbox is deleted', async () => {
       const sandbox = await create();
-      const id = await takeOwnSnapshot(sandbox.id);
+      await reachTimeout();
       await sandbox.exec('true');
-      reachTimeout();
+      const taken: string[] = [];
+      api.behavior.hold = call =>
+        call === DELETE
+          ? takeOwnSnapshot(sandbox.id).then(id => taken.push(id))
+          : undefined;
       await sandbox.destroy();
       expect(api.sandboxes.size).toBe(0);
-      expect([...api.snapshots.keys()]).toContain(id);
-      expect(usesOption()).toEqual([null]);
+      expect(taken).toHaveLength(1);
+      expect([...api.snapshots.keys()]).toEqual(
+        expect.arrayContaining(taken) as string[],
+      );
     });
 
-    it('when the list of snapshots fails', async () => {
+    it('that another sandbox starts from', async () => {
       const sandbox = await create();
-      reachTimeout();
-      api.behavior.respond = call => (call === LIST ? refuse(403) : undefined);
+      await sandbox.writeFile('a.txt', 'shared');
+      await reachTimeout();
+      const [snapshotId] = api.snapshots.keys();
+      const fork = await create({ source: { type: 'snapshot', snapshotId } });
       await sandbox.destroy();
-      expect(api.sandboxes.size).toBe(0);
-      expect(api.snapshots.size).toBe(1);
-      expect(usesOption()).toEqual([null]);
+      await api.expireSessions();
+      const files = await fork.exec("find /vercel/sandbox -name 'a.txt'");
+      expect(files.stdout).toContain('a.txt');
     });
 
     it('that the sandbox started from', async () => {
@@ -144,15 +192,13 @@ describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
       await source.destroy();
       const [snapshotId] = api.snapshots.keys();
       expect(snapshotId).toBeDefined();
-      api.deleteQueries.length = 0;
 
       const sandbox = await create({
         source: { type: 'snapshot', snapshotId },
       });
-      reachTimeout();
+      await reachTimeout();
       await sandbox.destroy();
       expect(api.snapshots.has(snapshotId ?? '')).toBe(true);
-      expect(usesOption()).toEqual([null]);
     });
 
     it('that is the template of the sandbox', async () => {
@@ -161,21 +207,9 @@ describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
       });
       const [template] = api.snapshots.keys();
       expect(template).toBeDefined();
-      reachTimeout();
+      await reachTimeout();
       await sandbox.destroy();
       expect(api.snapshots.has(template ?? '')).toBe(true);
-      expect(usesOption()).toEqual([null]);
-    });
-
-    it('of a sandbox that an earlier process created', async () => {
-      const provider = createSandboxProvider(api.option);
-      await provider.createSession({ sessionId: 'mine' });
-      reachTimeout();
-      const session = await provider.resumeSession?.({ sessionId: 'mine' });
-      const calls = await callsOf(async () => session?.destroy());
-      expect(calls).toEqual([DELETE]);
-      expect(api.sandboxes.size).toBe(0);
-      expect(usesOption()).toEqual([null]);
     });
   });
 
@@ -189,18 +223,14 @@ describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
       );
       // The SDK repeats the request. Another round would only be a longer wait.
       expect(calls).toEqual([DELETE, DELETE, DELETE, STOP]);
-      expect([...api.sandboxes.values()].map(({ status }) => status)).toEqual([
-        'stopped',
-      ]);
+      expect(statuses()).toEqual(['stopped']);
     });
 
     it('stops the sandbox after a dropped connection', async () => {
       const sandbox = await create();
       api.behavior.dropConnection = call => call === DELETE;
       await expect(sandbox.destroy()).rejects.toThrow('fetch failed');
-      expect([...api.sandboxes.values()].map(({ status }) => status)).toEqual([
-        'stopped',
-      ]);
+      expect(statuses()).toEqual(['stopped']);
     });
 
     it('deletes a sandbox that must be stopped first', async () => {
@@ -210,11 +240,67 @@ describe('destroying a Vercel sandbox', { timeout: 30_000 }, () => {
       expect(await callsOf(() => sandbox.destroy())).toEqual([
         DELETE,
         STOP,
-        LIST,
         DELETE,
       ]);
       expect(api.sandboxes.size).toBe(0);
-      expect([...api.snapshots.keys()]).toEqual([]);
+    });
+
+    describe('in time', () => {
+      /** Hold the answers of the calls, then let the time limit pass. */
+      const destroyWithout = async (...unanswered: string[]) => {
+        const sandbox = await create();
+        let answer!: () => void;
+        const answered = new Promise<void>(resolve => (answer = resolve));
+        api.behavior.hold = call =>
+          unanswered.includes(call) ? answered : undefined;
+        vi.useFakeTimers({
+          toFake: ['Date', 'setTimeout', 'clearTimeout'],
+        });
+        const destroyed = sandbox.destroy();
+        destroyed.catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(14_900);
+        expect(statuses()).toEqual(['running']);
+        await vi.advanceTimersByTimeAsync(100);
+        return { answer, destroyed };
+      };
+
+      it('stops the sandbox, and a late deletion does no harm', async () => {
+        const { answer, destroyed } = await destroyWithout(DELETE);
+        await vi.waitFor(() => {
+          expect(statuses()).toEqual(['stopped']);
+        });
+        answer();
+        await destroyed;
+        expect(api.sandboxes.size).toBe(0);
+        expect(api.calls.filter(call => call === STOP)).toHaveLength(1);
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
+      it('ends when the deletion overtakes the stop', async () => {
+        const { answer, destroyed } = await destroyWithout(DELETE, STOP);
+        answer();
+        await destroyed;
+        expect(api.sandboxes.size).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
+      it('stops the sandbox once when the late answer is an error', async () => {
+        const { answer, destroyed } = await destroyWithout(DELETE);
+        api.behavior.respond = call =>
+          call === DELETE ? refuse(404) : undefined;
+        answer();
+        await expect(destroyed).rejects.toThrow('404');
+        expect(statuses()).toEqual(['stopped']);
+        expect(api.calls.filter(call => call === STOP)).toHaveLength(1);
+        expect(vi.getTimerCount()).toBe(0);
+      });
+    });
+
+    it('leaves no timer behind', async () => {
+      const sandbox = await create();
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      await sandbox.destroy();
+      expect(vi.getTimerCount()).toBe(0);
     });
 
     it('reports a sandbox that is already gone, as before', async () => {

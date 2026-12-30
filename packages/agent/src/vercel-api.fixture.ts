@@ -24,6 +24,8 @@ interface FakeSandbox {
   endedSessionIds: string[];
   /** The snapshot it was created from. */
   sourceSnapshotId: string | undefined;
+  /** The snapshot that the next session starts from. */
+  currentSnapshotId: string | undefined;
 }
 
 export interface FakeSnapshot {
@@ -32,6 +34,9 @@ export interface FakeSnapshot {
   sandbox: string;
   sourceSessionId: string;
   creationMethod: 'automatic' | 'manual';
+  /** What was in the working directory of the sandbox. */
+  directories: string[];
+  files: Map<string, Uint8Array>;
 }
 
 export interface VercelApiBehavior {
@@ -64,7 +69,7 @@ export interface FakeVercelApi {
   /** Query strings of the deletions of sandboxes. */
   deleteQueries: URLSearchParams[];
   /** End every running session as its timeout does. The clock stays as it is. */
-  expireSessions: () => void;
+  expireSessions: () => Promise<void>;
   createdCount: () => number;
   option: { type: 'vercel'; [key: string]: unknown };
 }
@@ -137,30 +142,65 @@ export function createFakeVercelApi(
   let snapshotCount = 0;
   let commands = 0;
 
-  const addSnapshot = (
+  const addSnapshot = async (
     sandbox: FakeSandbox,
     creationMethod: FakeSnapshot['creationMethod'],
-  ): FakeSnapshot => {
+  ): Promise<FakeSnapshot> => {
+    const { cwd, session } = sandbox;
+    const find = async (type: 'd' | 'f') => {
+      const command = `find ${quote(cwd)} -type ${type}`;
+      return (await session.run({ command })).stdout
+        .split('\n')
+        .filter(Boolean);
+    };
+    const directories = await find('d');
+    const files = new Map<string, Uint8Array>();
+    for (const path of await find('f')) {
+      const bytes = await session.readBinaryFile({ path });
+      if (bytes) files.set(path, bytes);
+    }
     snapshotCount += 1;
     const snapshot = {
       id: `snap_${snapshotCount}`,
       sandbox: sandbox.name,
       sourceSessionId: sandbox.sessionId,
       creationMethod,
+      directories,
+      files,
     };
     snapshots.set(snapshot.id, snapshot);
+    sandbox.currentSnapshotId = snapshot.id;
     return snapshot;
   };
 
   /** A stop and a timeout of a persistent sandbox both write a snapshot. */
-  const endSession = (sandbox: FakeSandbox) => {
+  const endSession = async (sandbox: FakeSandbox) => {
     if (sandbox.status === 'stopped') return;
+    sandbox.status = 'stopping';
+    if (sandbox.persistent) await addSnapshot(sandbox, 'automatic');
     sandbox.status = 'stopped';
-    if (sandbox.persistent) addSnapshot(sandbox, 'automatic');
   };
 
-  const describeSnapshot = ({ sandbox: _, ...snapshot }: FakeSnapshot) => ({
-    ...snapshot,
+  /** A new session has the files of the snapshot, and no others. */
+  const startSession = async (
+    cwd: string,
+    snapshot: FakeSnapshot | undefined,
+  ): Promise<VirtualSession> => {
+    const session = await createVirtualSandboxProvider().createSession();
+    const directories = [cwd, ...(snapshot?.directories ?? [])];
+    await session.run({
+      command: `mkdir -p ${directories.map(quote).join(' ')}`,
+    });
+    for (const [path, content] of snapshot?.files ?? []) {
+      await session.writeBinaryFile({ path, content });
+    }
+    return session;
+  };
+
+  const describeSnapshot = (snapshot: FakeSnapshot) => ({
+    id: snapshot.id,
+    sourceSessionId: snapshot.sourceSessionId,
+    creationMethod: snapshot.creationMethod,
     region: 'iad1',
     status: 'created',
     sizeBytes: 1,
@@ -213,19 +253,25 @@ export function createFakeVercelApi(
       timeout?: number;
       source?: { type: string; snapshotId?: string };
     };
-    const session = await createVirtualSandboxProvider().createSession();
-    await session.run({ command: `mkdir -p ${quote(behavior.cwd)}` });
+    const { cwd } = behavior;
+    const sourceSnapshotId = source?.snapshotId;
+    const snapshot = snapshots.get(sourceSnapshotId ?? '');
+    if (sourceSnapshotId !== undefined && !snapshot) {
+      return failure(410, 'snapshot_not_found', 'Snapshot not found');
+    }
+    const session = await startSession(cwd, snapshot);
     const sandbox: FakeSandbox = {
       name,
       sessionId,
-      cwd: behavior.cwd,
+      cwd,
       session,
       status: 'running',
       persistent,
       createdAt: Date.now(),
       timeout,
       endedSessionIds: [],
-      sourceSnapshotId: source?.snapshotId,
+      sourceSnapshotId,
+      currentSnapshotId: sourceSnapshotId,
     };
     sandboxes.set(name, sandbox);
     return json(describeSandbox(sandbox));
@@ -307,8 +353,8 @@ export function createFakeVercelApi(
     );
     if (!sandbox) return notFound();
     if (method === 'DELETE') {
-      // The SDK documents that a deletion shuts a running session down without
-      // a snapshot.
+      // An assumption: the SDK documents that a deletion shuts a running
+      // session down without a snapshot. No real run has confirmed it.
       if (sandbox.status !== 'stopped') {
         sandbox.status = 'stopping';
         await sleep(behavior.stopMs);
@@ -317,7 +363,10 @@ export function createFakeVercelApi(
       sandboxes.delete(sandbox.name);
       if (query.get('deleteOrphanSnapshots') === 'true') {
         const used = new Set(
-          [...sandboxes.values()].map(other => other.sourceSnapshotId),
+          [...sandboxes.values()].flatMap(other => [
+            other.sourceSnapshotId,
+            other.currentSnapshotId,
+          ]),
         );
         for (const snapshot of snapshots.values()) {
           if (snapshot.sandbox === sandbox.name && !used.has(snapshot.id)) {
@@ -331,7 +380,7 @@ export function createFakeVercelApi(
       if (sandbox.status === 'running') {
         sandbox.status = 'stopping';
         await sleep(behavior.stopMs);
-        endSession(sandbox);
+        await endSession(sandbox);
       }
       return json(describeSandbox(sandbox));
     }
@@ -339,14 +388,21 @@ export function createFakeVercelApi(
       if (query.get('resume') !== 'true' || sandbox.status === 'running') {
         return json(describeSandbox(sandbox));
       }
-      if (!sandbox.persistent) {
+      const snapshot = snapshots.get(sandbox.currentSnapshotId ?? '');
+      if (!sandbox.persistent || !snapshot) {
         return failure(410, 'snapshot_not_found', 'No snapshot to resume');
       }
+      sandbox.session = await startSession(sandbox.cwd, snapshot);
       sessions += 1;
       sandbox.endedSessionIds.push(sandbox.sessionId);
       sandbox.sessionId = `session${sessions}`;
       sandbox.status = 'running';
       return json({ ...describeSandbox(sandbox), resumed: true });
+    }
+    if (method === 'PATCH') {
+      const { timeout } = JSON.parse(body) as { timeout?: number };
+      sandbox.timeout = timeout ?? sandbox.timeout;
+      return json(describeSandbox(sandbox));
     }
     // Vercel answered so to a command during a stop on 2026-12-29, and the SDK
     // did not start the sandbox again.
@@ -361,7 +417,7 @@ export function createFakeVercelApi(
       return failure(410, 'sandbox_stopped', 'Sandbox has stopped');
     }
     if (route.endsWith('/snapshot') && method === 'POST') {
-      const snapshot = addSnapshot(sandbox, 'manual');
+      const snapshot = await addSnapshot(sandbox, 'manual');
       sandbox.status = 'stopped';
       return json({
         ...describeSandbox(sandbox),
@@ -444,10 +500,8 @@ export function createFakeVercelApi(
     sandboxes,
     snapshots,
     deleteQueries,
-    expireSessions: () => {
-      for (const sandbox of sandboxes.values()) {
-        endSession(sandbox);
-      }
+    expireSessions: async () => {
+      await Promise.all([...sandboxes.values()].map(endSession));
     },
     createdCount: () => created,
     option: {

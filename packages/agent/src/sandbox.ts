@@ -542,11 +542,7 @@ class LazyVercelSandboxProvider implements SandboxProvider {
         : {}),
       ...(options?.abortSignal ? { abortSignal: options.abortSignal } : {}),
     });
-    // The snapshot that a sandbox started from is not for runcell to delete.
-    const startsFromOwnFiles =
-      this.settings['source'] === undefined &&
-      this.settings['template'] === undefined;
-    return this.deletingSession(session, startsFromOwnFiles);
+    return this.withDestroy(session);
   };
 
   resumeSession = async (options: {
@@ -569,7 +565,7 @@ class LazyVercelSandboxProvider implements SandboxProvider {
         sandboxId: vercelSandboxName(options.sessionId),
         ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
       });
-      return this.deletingSession(session, false);
+      return this.withDestroy(session);
     } catch (error) {
       if (!isVercelNotFoundError(error)) throw error;
     }
@@ -580,13 +576,12 @@ class LazyVercelSandboxProvider implements SandboxProvider {
     return session;
   };
 
-  private deletingSession(
+  private withDestroy(
     session: HarnessV1NetworkSandboxSession,
-    ownsSnapshots: boolean,
   ): HarnessV1NetworkSandboxSession {
     return keepsSnapshotOnStop(this.settings)
       ? session
-      : destroyWithoutSnapshot(session, ownsSnapshots);
+      : destroyWithoutSnapshot(session);
   }
 
   private module(): Promise<VercelSandboxModule> {
@@ -611,44 +606,50 @@ function keepsSnapshotOnStop(settings: VercelSandboxOption): boolean {
 
 /** What runcell uses of the `Sandbox` class of `@vercel/sandbox`. */
 interface NativeVercelSandbox {
-  readonly createdAt: Date;
-  currentSession(): { readonly timeout: number };
-  listSnapshots(): Promise<AsyncIterable<{ readonly creationMethod?: string }>>;
   stop(): Promise<unknown>;
-  delete(options?: { deleteOrphanSnapshots: true }): Promise<void>;
+  delete(): Promise<void>;
 }
+
+/**
+ * How long a deletion may take before runcell also stops the sandbox. Stopping
+ * and deleting a real sandbox took at most 2.4 s, so three attempts of the SDK
+ * with its pauses fit in.
+ */
+const VERCEL_DELETE_LIMIT_MS = 15_000;
 
 /**
  * Make `destroy` delete the sandbox while it runs. The adapter stops it first,
  * and Vercel then writes a snapshot that outlives the sandbox and is billed.
+ *
+ * Snapshots of sessions that reached their timeout stay. The SDK can delete all
+ * snapshots of a sandbox, also one that the caller takes at that moment, or a
+ * single one, also if another sandbox still starts from it.
  *
  * `sandbox` is a protected member of the adapter's session. If another adapter
  * version has none, `destroy` stays as it is.
  */
 function destroyWithoutSnapshot(
   session: HarnessV1NetworkSandboxSession,
-  ownsSnapshots: boolean,
 ): HarnessV1NetworkSandboxSession {
   const { sandbox } = session as { sandbox?: unknown };
   if (!isNativeVercelSandbox(sandbox)) return session;
 
-  const remove = async (mayHaveSnapshots: boolean) => {
-    const deletesSnapshots =
-      ownsSnapshots &&
-      mayHaveSnapshots &&
-      (await hasOnlyAutomaticSnapshots(sandbox));
-    await sandbox.delete(
-      deletesSnapshots ? { deleteOrphanSnapshots: true } : undefined,
-    );
-  };
   const destroy = async () => {
+    // A sandbox that keeps running is billed until its timeout.
+    let stopped: Promise<unknown> | undefined;
+    const stop = () => (stopped ??= sandbox.stop().catch(() => undefined));
+    const limit = setTimeout(() => void stop(), VERCEL_DELETE_LIMIT_MS);
     try {
-      await remove(hasReachedTimeout(sandbox));
+      // Not cancelled at the limit: Vercel could still process the request, and
+      // then delete the next sandbox with this name.
+      await sandbox.delete();
     } catch (error) {
-      // A sandbox that keeps running is billed until its timeout.
-      await sandbox.stop().catch(() => undefined);
+      await stop();
       if (!isVercelRefusal(error)) throw error;
-      await remove(true);
+      await sandbox.delete();
+    } finally {
+      clearTimeout(limit);
+      await stopped;
     }
   };
   // Returns false, instead of throwing, for a read-only `destroy`.
@@ -662,32 +663,6 @@ function isNativeVercelSandbox(value: unknown): value is NativeVercelSandbox {
     typeof value['delete'] === 'function' &&
     typeof value['stop'] === 'function'
   );
-}
-
-/** Then Vercel wrote a snapshot, and the SDK resumed the sandbox from it. */
-function hasReachedTimeout(sandbox: NativeVercelSandbox): boolean {
-  try {
-    const age = Date.now() - sandbox.createdAt.getTime();
-    return age >= sandbox.currentSession().timeout;
-  } catch {
-    return false;
-  }
-}
-
-/** False if the caller took a snapshot of the sandbox, or if that is unknown. */
-async function hasOnlyAutomaticSnapshots(
-  sandbox: NativeVercelSandbox,
-): Promise<boolean> {
-  try {
-    for await (const { creationMethod } of await sandbox.listSnapshots()) {
-      if (creationMethod === undefined || creationMethod === 'manual') {
-        return false;
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
