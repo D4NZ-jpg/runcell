@@ -291,8 +291,8 @@ await agent.run({
 
 With Vercel Sandbox 3, `image` selects an Ubuntu-based Managed Image. Legacy
 `runtime: 'node24'` settings still work; do not pass both `image` and `runtime`.
-When neither is set, the current AI SDK adapter supplies `runtime: 'node24'`,
-which preserves the previous environment.
+When neither is set, Vercel uses its default image,
+`vercel/sandbox/universal`.
 
 runcell creates the Vercel sandbox when a tool first needs it, once per run. A
 run that only answers with text, submits a result, or uses your own `tools`

@@ -34,8 +34,10 @@ import { promisify } from 'node:util';
 import { InvalidOptionError } from './errors.js';
 
 const HOST_VIRTUAL_ROOT = '/workspace';
-/** Default working directory of a Vercel sandbox. */
-const VERCEL_ROOT = '/vercel/sandbox';
+/** The home directory of Vercel's managed images. */
+const VERCEL_HOME = '/vercel';
+/** Where the work directory of a run can be in a Vercel sandbox. */
+const VERCEL_ROOTS = [VERCEL_HOME, '/vercel/sandbox'];
 /** Images with another name come from a registry of the caller. */
 const VERCEL_MANAGED_IMAGES = 'vercel/sandbox/';
 
@@ -424,7 +426,10 @@ export function predictableWorkDirCheck(
 
     case 'vercel':
       return startsEmpty(config)
-        ? name => fs.existsSync(path.posix.join(VERCEL_ROOT, name))
+        ? name =>
+            VERCEL_ROOTS.some(root =>
+              fs.existsSync(path.posix.join(root, name)),
+            )
         : undefined;
 
     case 'custom':
@@ -453,7 +458,7 @@ export function ownWorkingDirectory(
   return startsEmpty(config) &&
     runtime === undefined &&
     VERCEL_HOME_IMAGE.test(image)
-    ? '/vercel'
+    ? VERCEL_HOME
     : undefined;
 }
 
