@@ -37,6 +37,7 @@ function random(seed: number) {
 it('grants the same requests as selectConcurrencyGrants', async () => {
   let granted = 0;
   let overLimit = 0;
+  let turns = 0;
   for (let seed = 1; seed <= 400; seed += 1) {
     const next = random(seed * 7_919);
     const maxConcurrent = 1 + next(9);
@@ -68,22 +69,30 @@ it('grants the same requests as selectConcurrencyGrants', async () => {
       id: `w${i}`,
       workload: all[next(all.length - 1)] ?? 'a',
       seq: i,
+      isStarted: next(1) === 1,
     }));
+    // The workloads whose oldest new run is next. The others are far from it,
+    // because a statement does not count its own grants.
+    const newRunNext = seed % 2 === 0 ? [] : names.filter(() => next(1) === 1);
+    const startedInARow = new Map(
+      names.map(name => [name, newRunNext.includes(name) ? 9 : -100]),
+    );
 
     await pg.query('TRUNCATE grants_entries');
-    const insert = (id: string, workload: string, state: string) =>
+    const insert = (id: string, workload: string, state: string, seq: number) =>
       pg.query(
-        `INSERT INTO grants_entries (id, limiter, workload, state, heartbeat_expires_at, lease_expires_at, request_id, run_id, root_run_id)
-         VALUES ($1, 'n', $2, $3, now() + interval '1 hour', now() + interval '1 hour', 'r', 'r', 'r')`,
-        [id, workload, state],
+        `INSERT INTO grants_entries (id, limiter, workload, state, heartbeat_expires_at, lease_expires_at, request_id, run_id, root_run_id, seq)
+         OVERRIDING SYSTEM VALUE
+         VALUES ($1, 'n', $2, $3, now() + interval '1 hour', now() + interval '1 hour', 'r', 'r', 'r', $4)`,
+        [id, workload, state, seq],
       );
     for (const [name, count] of active) {
       for (let i = 0; i < count; i += 1) {
-        await insert(`g-${name}-${i}`, name, 'granted');
+        await insert(`g-${name}-${i}`, name, 'granted', 1);
       }
     }
-    for (const { id, workload } of waiting) {
-      await insert(id, workload, 'waiting');
+    for (const { id, workload, seq, isStarted } of waiting) {
+      await insert(id, workload, 'waiting', isStarted ? seq - 100 : seq + 1);
     }
 
     const sql = limiterStatements({
@@ -102,20 +111,31 @@ it('grants the same requests as selectConcurrencyGrants', async () => {
       let last: { id: string }[] = [];
       for (const statement of [
         ...sql.lock({ replace: true }),
-        ...sql.allocate(),
+        ...sql.allocate([], { newRunNext }),
       ]) {
         last = (await tx.query<{ id: string }>(statement)).rows;
       }
       return last;
     });
-    const expected = selectConcurrencyGrants(limits, active, waiting);
+    const expected = selectConcurrencyGrants(
+      limits,
+      active,
+      waiting,
+      startedInARow,
+    );
     granted += expected.length;
+    turns += newRunNext.filter(
+      name => (startedInARow.get(name) ?? 9) < 9,
+    ).length;
     expect(
       rows.map(({ id }) => id).sort(),
-      JSON.stringify({ seed, limits, active: [...active], waiting }),
+      JSON.stringify({
+        ...{ seed, limits, active: [...active], waiting, newRunNext },
+      }),
     ).toEqual([...expected].sort());
   }
   // The queues exercise grants and capacity that is already exceeded.
   expect(granted).toBeGreaterThan(400);
   expect(overLimit).toBeGreaterThan(10);
+  expect(turns).toBeGreaterThan(50);
 }, 60_000);

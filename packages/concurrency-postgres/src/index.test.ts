@@ -134,18 +134,22 @@ const sharedModel: ConcurrencyLimits<'interactive' | 'background'> = {
   },
 };
 
-describe('postgres limiter conformance', () => {
-  for (const testCase of concurrencyConformanceCases({
-    leaseTtlMs: 400,
-    createLimiter: ({ capacity, leaseTtlMs }) =>
-      limiter(
-        { maxConcurrent: capacity },
-        { tablePrefix: freshPrefix(), leaseTtlMs },
-      ),
-  })) {
-    it(testCase.name, () => testCase.run(), 30_000);
-  }
-});
+describe.each(['arrival', 'started-first'] as const)(
+  'postgres limiter conformance, order %s',
+  queueOrder => {
+    for (const testCase of concurrencyConformanceCases({
+      leaseTtlMs: 400,
+      queueOrder,
+      createLimiter: ({ capacity, leaseTtlMs }) =>
+        limiter(
+          { maxConcurrent: capacity, queueOrder },
+          { tablePrefix: freshPrefix(), leaseTtlMs },
+        ),
+    })) {
+      it(testCase.name, () => testCase.run(), 30_000);
+    }
+  },
+);
 
 describe('createPostgresConcurrencyLimiter', () => {
   it('enforces the limit and workload ceilings across independent workers', async () => {
@@ -255,6 +259,67 @@ describe('createPostgresConcurrencyLimiter', () => {
     await worker.release(holder);
     expect(await worker.stats()).toMatchObject({ active: 0, queued: 0 });
   });
+
+  it('drops the last arrival of a batch, also when it is a started run', async () => {
+    const worker = limiter(
+      { maxConcurrent: 1, maxQueued: 2, queueOrder: 'started-first' },
+      { tablePrefix: freshPrefix() },
+    );
+    const holder = await worker.acquire(request(undefined));
+    // The first request is sent at once, and the other two together after it.
+    const results = Promise.allSettled(
+      [false, false, true].map(async rootRunStarted => {
+        await worker.release(
+          await worker.acquire(request(undefined, { rootRunStarted })),
+        );
+      }),
+    );
+    await expect.poll(async () => (await worker.stats()).queued).toBe(2);
+    await worker.release(holder);
+    expect((await results).map(({ status }) => status)).toEqual([
+      'fulfilled',
+      'fulfilled',
+      'rejected',
+    ]);
+  });
+
+  it('serves the entries of workers that do not know the order after started runs', async () => {
+    const tablePrefix = freshPrefix();
+    const old = limiter({ maxConcurrent: 1 }, { tablePrefix });
+    const current = limiter(
+      { maxConcurrent: 1, queueOrder: 'started-first' },
+      { tablePrefix },
+    );
+    const holder = await old.acquire(request(undefined));
+    const order: string[] = [];
+    const track = async (
+      worker: typeof old,
+      label: string,
+      rootRunStarted: boolean,
+    ) => {
+      const lease = await worker.acquire(
+        request(undefined, { rootRunStarted }),
+      );
+      order.push(label);
+      await worker.release(lease);
+    };
+    const pending: Promise<void>[] = [];
+    for (const [worker, label, started] of [
+      [old, 'old-new', false],
+      [old, 'old-started', true],
+      [current, 'new', false],
+      [current, 'started', true],
+    ] as const) {
+      pending.push(track(worker, label, started));
+      await expect
+        .poll(async () => (await old.stats()).queued)
+        .toBe(pending.length);
+    }
+    // The old worker makes this allocation, with its own `ORDER BY seq`.
+    await old.release(holder);
+    await Promise.all(pending);
+    expect(order).toEqual(['started', 'old-new', 'old-started', 'new']);
+  }, 30_000);
 
   it('removes a waiting request at its database-time deadline', async () => {
     const worker = limiter(

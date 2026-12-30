@@ -57,7 +57,18 @@ export interface NewEntry {
   requestId: string;
   runId: string;
   rootRunId: string;
+  /** Goes before the entries that have not started. */
+  isStarted: boolean;
 }
+
+/**
+ * The `seq` of a started entry. It is negative, so it goes before all others,
+ * also for workers of older versions, which only know `ORDER BY seq`. The clock
+ * is read under the limiter's row lock, so these entries keep the order of
+ * their arrival. In nanoseconds, so that `position` never reaches the next
+ * microsecond.
+ */
+const STARTED_SEQ = `(extract(epoch from clock_timestamp()) * 1000000)::bigint * 1000 + position - 4611686018427387904`;
 
 export function limiterStatements(options: {
   /** The tables as SQL identifiers, and the name of the index. */
@@ -137,7 +148,14 @@ export function limiterStatements(options: {
      */
     allocate(
       added: readonly NewEntry[] = [],
-      { relaxCommit = false } = {},
+      {
+        relaxCommit = false,
+        newRunNext = [],
+      }: {
+        relaxCommit?: boolean;
+        /** The workloads whose oldest new run goes before started ones. */
+        newRunNext?: readonly string[];
+      } = {},
     ): string[] {
       const statements = [
         `DELETE FROM ${entries} WHERE limiter = ${name} AND state = 'granted' AND lease_expires_at <= ${NOW} AND ${HAS_CURRENT_LIMITS}`,
@@ -147,17 +165,19 @@ export function limiterStatements(options: {
         // be earlier than the deadline of a request that has already left.
         `UPDATE ${entries} SET state = 'expired' WHERE limiter = ${name} AND state = 'waiting' AND wait_deadline <= clock_timestamp() AND ${HAS_CURRENT_LIMITS}`,
       ];
-      if (added.length > 0) {
+      for (const isStarted of [true, false]) {
+        const group = added.filter(entry => entry.isStarted === isStarted);
+        if (group.length === 0) continue;
         // The TTL of an entry starts after the wait for the row lock. The
         // conflict is a repeated message whose first answer was lost.
         statements.push(
           `INSERT INTO ${entries}
-             (id, limiter, workload, state, enqueued_at, wait_deadline, heartbeat_expires_at, request_id, run_id, root_run_id)
-           SELECT entry->>'id', ${name}, entry->>'workload', 'waiting', ${NOW},
+             (id, limiter, workload, state, enqueued_at, wait_deadline, heartbeat_expires_at, request_id, run_id, root_run_id${isStarted ? ', seq' : ''})
+           ${isStarted ? 'OVERRIDING SYSTEM VALUE ' : ''}SELECT entry->>'id', ${name}, entry->>'workload', 'waiting', ${NOW},
              ${NOW} + (entry->>'waitMs')::float8 * interval '1 millisecond',
              clock_timestamp() + ${interval(queueEntryTtlMs)},
-             entry->>'requestId', entry->>'runId', entry->>'rootRunId'
-           FROM jsonb_array_elements(${json(added)}) WITH ORDINALITY AS added (entry, position)
+             entry->>'requestId', entry->>'runId', entry->>'rootRunId'${isStarted ? `, ${STARTED_SEQ}` : ''}
+           FROM jsonb_array_elements(${json(group)}) WITH ORDINALITY AS added (entry, position)
            WHERE ${HAS_CURRENT_LIMITS} ORDER BY position
            ON CONFLICT (id) DO NOTHING`,
         );
@@ -172,6 +192,16 @@ export function limiterStatements(options: {
       // does not change it, so each workload's first waiting requests get
       // these grants, and the others compete for `shared` by priority and
       // age. `shared` is below zero when other limits allowed more slots.
+      // `turn` has the oldest new run of each workload in `newRunNext`.
+      const hasTurn = newRunNext.length > 0;
+      const turn = hasTurn
+        ? `turn AS (
+            SELECT DISTINCT ON (workload) id AS turn_id FROM ${entries}
+            WHERE limiter = ${name} AND state = 'waiting' AND seq > 0 AND workload IN (${list(newRunNext)})
+            ORDER BY workload, seq
+          ), `
+        : '';
+      const order = hasTurn ? 'turn_id IS NULL, seq' : 'seq';
       const grant = `UPDATE ${entries}
         SET state = 'granted', lease_expires_at = clock_timestamp() + ${interval(leaseTtlMs)}, wait_deadline = NULL
         WHERE state = 'waiting' AND id IN (
@@ -186,22 +216,22 @@ export function limiterStatements(options: {
           ), capacity AS (
             SELECT total, ${number(limits.maxConcurrent)} - total - (SELECT sum(reserved) FROM room) AS shared
             FROM (SELECT coalesce(sum(n), 0) AS total FROM active) t
-          ), queue AS (
-            SELECT id, workload, seq, row_number() OVER (PARTITION BY workload ORDER BY seq) AS position
-            FROM ${entries}
+          ), ${turn}queue AS (
+            SELECT id, workload, seq, ${hasTurn ? 'turn_id, ' : ''}row_number() OVER (PARTITION BY workload ORDER BY ${order}) AS position
+            FROM ${entries}${hasTurn ? ' LEFT JOIN turn ON turn_id = id' : ''}
             WHERE limiter = ${name} AND state = 'waiting' AND ${HAS_CURRENT_LIMITS}
               AND (SELECT total FROM capacity) < ${number(limits.maxConcurrent)}
           ), candidate AS (
-            SELECT q.id, q.seq, r.priority, q.position <= r.reserved + least(c.shared, 0) AS is_reserved
+            SELECT q.id, q.seq, ${hasTurn ? 'q.turn_id, ' : ''}r.priority, q.position <= r.reserved + least(c.shared, 0) AS is_reserved
             FROM queue q JOIN room r ON r.workload = q.workload CROSS JOIN capacity c
             WHERE q.position <= r.free
           )
           SELECT id FROM (
-            SELECT id, is_reserved, row_number() OVER (PARTITION BY is_reserved ORDER BY priority DESC, seq) AS position
+            SELECT id, is_reserved, row_number() OVER (PARTITION BY is_reserved ORDER BY priority DESC, ${order}) AS position
             FROM candidate
           ) ranked WHERE is_reserved OR position <= (SELECT shared FROM capacity)
         )
-        RETURNING id, ${LEFT_MS} AS ttl_ms`;
+        RETURNING id, workload, seq < 0 AS is_started, ${LEFT_MS} AS ttl_ms`;
       statements.push(
         // Only a grant must survive a database crash. All other checks commit
         // without a wait for the disk (`synchronous_commit`), so a slow disk
@@ -211,16 +241,20 @@ export function limiterStatements(options: {
                SELECT set_config('synchronous_commit',
                  CASE WHEN EXISTS (SELECT 1 FROM granted) THEN current_setting('synchronous_commit') ELSE 'off' END, true)
              )
-             SELECT id, ttl_ms FROM commit_mode LEFT JOIN granted ON true`
+             SELECT id, workload, is_started, ttl_ms FROM commit_mode LEFT JOIN granted ON true`
           : grant,
       );
       return statements;
     },
 
-    /** Remove the newest of the requests in `ids` that the queue has no room for. */
+    /**
+     * Remove the last of the requests in `ids` that the queue has no room for.
+     * Not by `seq`, which does not tell when a started entry arrived.
+     */
     enforceMaxQueued: (ids: readonly string[], maxQueued: number) =>
       `DELETE FROM ${entries} WHERE id IN (
-         SELECT id FROM ${entries} WHERE id IN (${list(ids)}) AND state = 'waiting' ORDER BY seq DESC
+         SELECT id FROM ${entries} JOIN jsonb_array_elements_text(${json(ids)}) WITH ORDINALITY AS added (added_id, position) ON added_id = id
+         WHERE state = 'waiting' ORDER BY position DESC
          LIMIT greatest(0, (SELECT count(*) FROM ${entries} WHERE limiter = ${name} AND state = 'waiting') - ${maxQueued})
        )`,
 
