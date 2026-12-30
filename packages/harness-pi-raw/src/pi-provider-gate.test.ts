@@ -3,6 +3,7 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { countArrayMoves } from './array-moves.fixture';
 import {
+  installProviderRequestCheck,
   installProviderRequestDefaults,
   installProviderRequestGate,
   PI_PROVIDER_REQUEST_DENIED_MESSAGE,
@@ -659,6 +660,45 @@ describe('installProviderRequestGate', () => {
       installProviderRequestGate({} as ModelRuntime, () => undefined);
     }).toThrow(/cannot be installed/);
   });
+});
+
+describe('installProviderRequestCheck', () => {
+  type RequestOptions = {
+    onPayload?: (payload: unknown, model: unknown) => unknown;
+  };
+
+  it.each(['streamSimple', 'stream'] as const)(
+    'checks %s at the start and again before the payload handlers',
+    method => {
+      const inner = vi.fn(
+        (_m: unknown, _c: unknown, options?: RequestOptions) =>
+          options?.onPayload?.('payload', model),
+      );
+      const runtime = { streamSimple: inner, stream: inner };
+      const check = vi.fn();
+      installProviderRequestCheck(runtime as unknown as ModelRuntime, check);
+      const onPayload = vi.fn(() => 'changed');
+
+      expect(runtime[method](model, {}, { onPayload })).toBe('changed');
+      expect(check.mock.calls).toEqual([[model], [model]]);
+      expect(runtime[method](model, {})).toBeUndefined();
+
+      const refusal = new Error('refused');
+      check.mockImplementationOnce(() => undefined);
+      check.mockImplementationOnce(() => {
+        throw refusal;
+      });
+      expect(() => runtime[method](model, {}, { onPayload })).toThrow(refusal);
+      expect(onPayload).toHaveBeenCalledOnce();
+
+      inner.mockClear();
+      check.mockImplementationOnce(() => {
+        throw refusal;
+      });
+      expect(() => runtime[method](model, {})).toThrow(refusal);
+      expect(inner).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('installProviderRequestDefaults', () => {

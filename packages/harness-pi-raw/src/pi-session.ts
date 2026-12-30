@@ -26,6 +26,7 @@ import type {
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import { resolvePiAuth, type PiAuthOptions } from './pi-auth';
 import {
+  installProviderRequestCheck,
   installProviderRequestDefaults,
   installProviderRequestGate,
   type PiProviderRequestGate,
@@ -53,6 +54,13 @@ import {
   translatePiEvent,
   type PiTranslatorState,
 } from './pi-translate';
+import {
+  cachesWholeBlocks,
+  extensionsOnlyConfigureProviders,
+  insertPriorTurns,
+  priorTurnsFit,
+  type PiPriorTurns,
+} from './pi-prior-turns';
 import {
   isToolContent,
   MAX_IMAGE_BYTES,
@@ -381,6 +389,16 @@ export interface PiSessionSettings {
   readonly keepCompactedToolResults?: boolean;
 
   /**
+   * An earlier conversation to send as real turns before the first prompt of a
+   * fresh session. The caller's prompt text must also contain that history: it
+   * is sent instead when real turns would not save prompt cache cost on the
+   * session's model (see {@link cachesWholeBlocks}), the history is too long
+   * for it (see {@link priorTurnsFit}), or an extension could miss text in them
+   * (see {@link extensionsOnlyConfigureProviders}). Resumed sessions ignore this.
+   */
+  readonly priorTurns?: PiPriorTurns;
+
+  /**
    * Use a specific Pi agent directory instead of the adapter's isolated temp
    * directory. Point this at Pi's normal agent dir to reuse `auth.json`,
    * `models.json`, settings, and discovered resources intentionally.
@@ -534,13 +552,14 @@ function formatModelSuggestions(
     : '';
 }
 
+/** Returns the paths of the extensions that registered a provider. */
 function applyPendingProviderRegistrations({
   resourceLoader,
   modelRuntime,
 }: {
   resourceLoader: ResourceLoader;
   modelRuntime: ModelRuntime;
-}): void {
+}): Set<string> {
   const extensionsResult = resourceLoader.getExtensions();
   const pendingRegistrations = [
     ...extensionsResult.runtime.pendingProviderRegistrations,
@@ -556,6 +575,7 @@ function applyPendingProviderRegistrations({
   }
 
   extensionsResult.runtime.pendingProviderRegistrations = [];
+  return new Set(pendingRegistrations.map(({ extensionPath }) => extensionPath));
 }
 
 type PiCodingAgentModule = typeof import('@earendil-works/pi-coding-agent');
@@ -856,7 +876,10 @@ export async function createPiSession(
       );
     }
 
-    applyPendingProviderRegistrations({ resourceLoader, modelRuntime });
+    const providerExtensionPaths = applyPendingProviderRegistrations({
+      resourceLoader,
+      modelRuntime,
+    });
 
     const resolveModel = createPiModelResolver(modelRuntime, resolverEnv);
     // Resolve once: deterministic given the configured model. This is the Pi
@@ -884,6 +907,7 @@ export async function createPiSession(
       modelRuntime,
       settingsManager,
       resourceLoader,
+      providerExtensionPaths,
       resolvedModel,
     };
   };
@@ -905,6 +929,7 @@ export async function createPiSession(
     modelRuntime,
     settingsManager,
     resourceLoader,
+    providerExtensionPaths,
     resolvedModel,
   } = acquired;
 
@@ -1289,13 +1314,54 @@ export async function createPiSession(
     });
   }
 
+  /** Whether `model` gains from real turns and no extension code can miss them. */
+  function realTurnsAllowed(
+    model: NonNullable<AgentSession['model']>,
+    { extensions } = resourceLoader.getExtensions(),
+  ): boolean {
+    return (
+      cachesWholeBlocks(model) &&
+      extensionsOnlyConfigureProviders(
+        extensions,
+        modelRuntime,
+        providerExtensionPaths,
+      )
+    );
+  }
+
+  /**
+   * An extension that keeps `pi` can add code or change the model at any time.
+   * The earlier turns are in the journal of `session` by then, so its requests
+   * must stop, on later prompts too.
+   */
+  function stopWhenRealTurnsBecomeUnsafe(session: AgentSession): void {
+    // A reload replaces the loader's extensions, but not those of the session.
+    const loaded = resourceLoader.getExtensions();
+    installProviderRequestCheck(modelRuntime, model => {
+      // A rebuilt Pi session starts with an empty journal.
+      if (piSession === session && !realTurnsAllowed(model, loaded)) {
+        throw new Error(
+          'A Pi extension registered code, or selected a model that does not ' +
+            'get real turns, after the `messages` history was prepared for ' +
+            'Claude. Register all handlers, tools and commands in the ' +
+            'extension factory, and choose the model in the agent options.',
+        );
+      }
+    });
+  }
+
   /*
    * Drive one turn against the Pi session and return the control surface.
    * Shared by `doPromptTurn` (a fresh user prompt) and `doContinueTurn` (an empty
    * prompt that asks Pi to continue its own thread after a rerun resume).
    */
   async function runTurn(turnOpts: {
-    text: string;
+    /** Runs right before the prompt, when model and extensions are known. */
+    preparePrompt: (session: AgentSession) => {
+      text: string;
+      /** Turns to send before `text`, which then does not contain them. */
+      turns?: PiPriorTurns['turns'];
+    };
     tools: ReadonlyArray<HarnessV1ToolSpec>;
     emit: (part: HarnessV1StreamPart) => void;
     abortSignal?: AbortSignal;
@@ -1366,6 +1432,9 @@ export async function createPiSession(
     for (const part of pendingCompactionParts.splice(0)) {
       turnOpts.emit(part);
     }
+    // After the parts above, whose receiver can still register a handler.
+    const { text, turns } = turnOpts.preparePrompt(piSession!);
+    if (turns) stopWhenRealTurnsBecomeUnsafe(piSession!);
     turnOpts.onPromptStart?.();
 
     const turnPromise = (async () => {
@@ -1483,8 +1552,17 @@ export async function createPiSession(
         });
       };
 
+      const stopInsertingPriorTurns = turns
+        ? insertPriorTurns(session, turns)
+        : undefined;
+
       try {
-        await session.prompt(turnOpts.text);
+        // With history, a message that starts with "/" stays plain text, as it
+        // does inside a transcript.
+        await session.prompt(
+          text,
+          turns ? { expandPromptTemplates: false } : undefined,
+        );
 
         // Pi can surface an abort or a provider error as a resolved prompt
         // with a recorded terminal error.
@@ -1511,6 +1589,7 @@ export async function createPiSession(
         }
         currentEmit?.({ type: 'error', error: err });
       } finally {
+        stopInsertingPriorTurns?.();
         unsubErr();
         // Record the turn's stats delta regardless of how the turn ended
         // (natural stop, error, abort, suspend slice). This feeds the
@@ -1612,13 +1691,32 @@ export async function createPiSession(
     doPromptTurn: async (
       promptOpts: HarnessV1PromptTurnOptions,
     ): Promise<HarnessV1PromptControl> => {
-      let text = extractUserText(promptOpts.prompt);
-      if (!instructionsApplied && promptOpts.instructions) {
-        text = frameInstructions(promptOpts.instructions, text);
-      }
+      const promptText = extractUserText(promptOpts.prompt);
 
       return runTurn({
-        text,
+        preparePrompt: session => {
+          const { model } = session;
+          const priorTurns =
+            !instructionsApplied &&
+            input.settings.priorTurns &&
+            model &&
+            realTurnsAllowed(model) &&
+            priorTurnsFit(
+              input.settings.priorTurns,
+              model.contextWindow,
+              settingsManager.getCompactionReserveTokens(model),
+            )
+              ? input.settings.priorTurns
+              : undefined;
+          const text = priorTurns?.prompt ?? promptText;
+          return {
+            text:
+              !instructionsApplied && promptOpts.instructions
+                ? frameInstructions(promptOpts.instructions, text)
+                : text,
+            ...(priorTurns?.turns.length ? { turns: priorTurns.turns } : {}),
+          };
+        },
         tools: promptOpts.tools ?? [],
         emit: promptOpts.emit,
         abortSignal: promptOpts.abortSignal,
@@ -1650,7 +1748,7 @@ export async function createPiSession(
        * runtime cannot do a lossless attach.
        */
       return runTurn({
-        text: '',
+        preparePrompt: () => ({ text: '' }),
         tools: continueOpts.tools ?? [],
         emit: continueOpts.emit,
         abortSignal: continueOpts.abortSignal,

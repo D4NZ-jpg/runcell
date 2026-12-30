@@ -3,6 +3,8 @@
  * registers a scripted in-process provider, so the turn runs Pi's own tool
  * execution order (`tool_execution_start`, extension hooks, `execute`).
  */
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type {
@@ -569,5 +571,180 @@ describe('createPiSession with the real Pi loop', { timeout: 15_000 }, () => {
 
     await session.doDestroy();
     expect(sandboxSession.writeTextFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets an input handler registered at stream start see earlier turns', async () => {
+    let body = '';
+    const server = createServer((req, res) => {
+      req.on('data', (chunk: Buffer) => (body += chunk.toString()));
+      req.on('end', () => res.writeHead(400).end());
+    });
+    await new Promise<void>(resolve => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const { port } = server.address() as AddressInfo;
+    let register = () => {};
+    const session = await createPiSession({
+      sessionId: 'pi-late-input',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/pi-late-input',
+      settings: {
+        model: 'anthropic/claude-sonnet-4-6',
+        auth: {
+          customEnv: {
+            ANTHROPIC_API_KEY: 'fake-key',
+            ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`,
+          },
+        },
+        priorTurns: {
+          turns: [
+            { role: 'user', text: 'one' },
+            { role: 'assistant', text: 'SECRET' },
+          ],
+          prompt: 'two',
+        },
+        extensionFactories: [
+          pi => {
+            register = () => {
+              pi.on('input', ({ text }) => ({
+                action: 'transform',
+                text: text.replace('SECRET', '****'),
+              }));
+            };
+          },
+        ],
+      },
+      isResume: false,
+    });
+    const control = await session.doPromptTurn({
+      prompt: 'TRANSCRIPT one SECRET two',
+      tools: [],
+      emit: part => {
+        if (part.type === 'stream-start') register();
+      },
+    });
+    await control.done;
+    await session.doDestroy();
+    server.close();
+
+    const { messages } = JSON.parse(body) as { messages: unknown[] };
+    expect(messages).toMatchObject([
+      { role: 'user', content: [{ text: 'TRANSCRIPT one **** two' }] },
+    ]);
+  });
+
+  it('stops a parked turn and later prompts while the journal holds real turns', async () => {
+    const bodies: string[] = [];
+    const toolCall = [
+      {
+        type: 'message_start',
+        message: { id: 'msg', usage: { input_tokens: 1, output_tokens: 1 } },
+      },
+      {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'call', name: 'ask', input: {} },
+      },
+      { type: 'content_block_stop', index: 0 },
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'tool_use' },
+        usage: { output_tokens: 1 },
+      },
+      { type: 'message_stop' },
+    ];
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk: Buffer) => (body += chunk.toString()));
+      req.on('end', () => {
+        if (bodies.push(body) > 1) {
+          res.writeHead(400).end();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (const event of toolCall) {
+          res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        }
+        res.end();
+      });
+    });
+    await new Promise<void>(resolve => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const { port } = server.address() as AddressInfo;
+    let register = () => {};
+    const input = {
+      sessionId: 'pi-parked-turns',
+      sandboxSession: createSandboxSession(),
+      sessionWorkDir: '/sandbox/pi-parked-turns',
+      settings: {
+        model: 'anthropic/claude-sonnet-4-6',
+        auth: { customEnv: { ANTHROPIC_API_KEY: 'fake-key' } },
+        priorTurns: {
+          turns: [
+            { role: 'user' as const, text: 'one' },
+            { role: 'assistant' as const, text: 'SECRET' },
+          ],
+          prompt: 'two',
+        },
+        extensionFactories: [
+          (pi => {
+            pi.registerProvider('anthropic', {
+              baseUrl: `http://127.0.0.1:${port}`,
+            });
+            register = () => {
+              pi.on('context', () => undefined);
+            };
+          }) satisfies ExtensionFactory,
+        ],
+      },
+      isResume: false,
+    };
+    let failure = '';
+    let onToolCall = () => {};
+    const toolCalled = new Promise<void>(resolve => (onToolCall = resolve));
+    const emit = (part: HarnessV1StreamPart) => {
+      if (part.type === 'tool-call') onToolCall();
+      if (part.type === 'error') failure = String(part.error);
+    };
+
+    const session = await createPiSession(input);
+    await session.doPromptTurn({ prompt: 'go', tools: [{ name: 'ask' }], emit });
+    await toolCalled;
+    const { data } = await session.doDetach();
+    const { sessionFileName } = data as { sessionFileName: string };
+    const parked = await createPiSession({
+      ...input,
+      isResume: true,
+      resumeSessionFileName: sessionFileName,
+    });
+    expect(parked.doPromptTurn).toBe(session.doPromptTurn);
+    register();
+    const control = await parked.doContinueTurn({ emit });
+    await control.submitToolResult({ toolCallId: 'call', output: 'yes' });
+    await control.done;
+    expect(failure).toContain('A Pi extension registered code');
+
+    const prompt = async (tool: string) => {
+      failure = '';
+      await (
+        await parked.doPromptTurn({
+          prompt: 'next',
+          tools: [{ name: tool }],
+          emit,
+        })
+      ).done;
+      return failure;
+    };
+    expect(await prompt('ask')).toContain('A Pi extension registered code');
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain('SECRET');
+
+    // Other tools rebuild the Pi session, which starts an empty journal.
+    expect(await prompt('other')).toContain('400');
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).not.toContain('SECRET');
+    await parked.doDestroy();
+    server.close();
   });
 });

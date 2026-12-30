@@ -14,12 +14,23 @@ import { createAgent } from 'runcell';
 const agent = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 
 export async function POST(req: Request): Promise<Response> {
-  const { messages } = await req.json();
+  const { tenantId } = await requireUser(req); // your own authentication
+  const { id, messages } = await req.json();
   return agent
-    .stream({ messages, signal: req.signal })
+    .stream({
+      messages,
+      conversationId: `${tenantId}:${id}`,
+      signal: req.signal,
+    })
     .toUIMessageStreamResponse();
 }
 ```
+
+`useChat` sends the chat's `id` with every request. Pass it as
+[`conversationId`](../api.md#conversation-cache-identity) so that the provider
+can reuse its prompt cache for the earlier turns of the chat. The browser
+controls `id`, so put a tenant or user id from your own authentication in front
+of it. If you customize the request body, keep sending the chat id.
 
 ## Frontend
 

@@ -25,6 +25,7 @@ import {
   type PiCredentialStore,
   type PiEngineEvent,
   type PiHarnessSettings,
+  type PiPriorTurns,
   type PiProviderRequestGate,
   type PiProviderResponse,
   type PiSessionUsageTotals,
@@ -112,6 +113,15 @@ import { leaseThreadWorkDir, leaseWorkDir } from './workdir-lease.js';
 type RuntimeRunOptions = RunOptionsBase & {
   prompt: string;
   schema?: AgentSchema;
+};
+
+/**
+ * What `createAgent` passes for a `messages` history. Kept out of
+ * {@link RuntimeRunInput}, which the published declarations include.
+ */
+export type MessagesRunOptions = RuntimeRunOptions & {
+  /** The history as real turns; `prompt` holds it as a transcript. */
+  priorTurns?: PiPriorTurns;
 };
 
 export interface RuntimeRunInput {
@@ -803,6 +813,7 @@ async function runAttemptInWorkDir({
           for (const id of textIds) droppedTextIds.add(id);
           return 'replace';
         },
+        (runOptions as MessagesRunOptions).priorTurns,
       )),
       stopGrepEarly,
     }),
@@ -2534,6 +2545,7 @@ async function createPiSettings(
   onAnswered?: () => void,
   onSessionStart?: PiHarnessSettings['onSessionStart'],
   onTextDropped?: PiHarnessSettings['onTextDropped'],
+  priorTurns?: PiPriorTurns,
 ): Promise<PiHarnessSettings> {
   const { credentials, model, systemPrompt, extensions } = config;
   const thinkingLevel = runThinkingLevel ?? config.thinkingLevel;
@@ -2553,6 +2565,7 @@ async function createPiSettings(
             .digest('hex'),
         }
       : {}),
+    ...(priorTurns ? { priorTurns } : {}),
     ...(providerRequestGate ? { providerRequestGate } : {}),
     ...(onProviderResponse
       ? {
