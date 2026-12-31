@@ -184,6 +184,12 @@ beforeEach(async () => {
   useNewSettings();
 });
 
+// Vercel bills a snapshot after its sandbox is deleted. This also covers runs
+// that are cancelled, that fail, and whose sandbox does not start.
+afterEach(() => {
+  expect([...api.snapshots.keys()]).toEqual([]);
+});
+
 function createTestAgent(options: Partial<AgentOptions> = {}) {
   return createAgent({
     model: 'local/model',
