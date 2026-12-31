@@ -66,6 +66,7 @@ import {
   runInContext,
   type RunContext,
 } from './run-context.js';
+import { unlessAborted } from './abort.js';
 import { normalizeFiles, type NormalizedFile } from './files.js';
 import {
   createReadPdfPagesTool,
@@ -1045,6 +1046,8 @@ async function runAttemptInWorkDir({
         // Only an id from the caller can name a sandbox that already exists. The
         // thread brings its own journal, so its turns do not need the old one.
         resume: pinnedSessionId !== undefined && resumeFrom !== undefined,
+        // Only a `vercel` sandbox with an id that is new has such a key.
+        isVercelWithNewId: directoryKey !== undefined,
         ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
       });
     } catch (error) {
@@ -2005,9 +2008,31 @@ async function acquireSandboxSession(
   {
     sessionId,
     resume,
+    isVercelWithNewId,
     abortSignal,
-  }: { sessionId: string; resume: boolean; abortSignal?: AbortSignal },
+  }: {
+    sessionId: string;
+    resume: boolean;
+    isVercelWithNewId: boolean;
+    abortSignal?: AbortSignal;
+  },
 ): Promise<HarnessV1NetworkSandboxSession> {
+  if (isVercelWithNewId && abortSignal) {
+    abortSignal.throwIfAborted();
+    // Without the signal: Vercel can still create the sandbox of a cancelled
+    // request, and nothing would know that it exists. No other run knows the
+    // new id, so the sandbox can be destroyed once it exists. With an id from
+    // the caller, another process could be using the sandbox by then.
+    const creation = Promise.resolve(provider.createSession({ sessionId }));
+    try {
+      return await unlessAborted(creation, abortSignal);
+    } catch (error) {
+      if (abortSignal.aborted) {
+        creation.then(disposeSandboxSession).catch(() => undefined);
+      }
+      throw error;
+    }
+  }
   const options = { sessionId, ...(abortSignal ? { abortSignal } : {}) };
   return resume && provider.resumeSession
     ? provider.resumeSession(options)

@@ -381,10 +381,15 @@ import { createVercelNetworkSandboxSession } from '@ai-sdk/sandbox-vercel';
 const provider: SandboxProvider = {
   specificationVersion: 'harness-sandbox-v1',
   providerId: 'my-vercel',
-  createSession: ({ abortSignal } = {}) =>
-    createVercelNetworkSandboxSession({ runtime: 'node24', abortSignal }),
+  createSession: () => createVercelNetworkSandboxSession({ runtime: 'node24' }),
 };
 ```
+
+`abortSignal` aborts when the run is cancelled or reaches `timeoutMs`. If your
+method returns a session after that, runcell disposes it and the run ends then.
+Pass the signal on only if your backend creates no sandbox for a cancelled
+request. Vercel can still create one, and nothing would delete it, so the
+example does not pass the signal.
 
 ## Threads
 

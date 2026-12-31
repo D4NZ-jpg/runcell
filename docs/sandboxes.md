@@ -432,6 +432,16 @@ Look also for stopped sandboxes whose name starts with `ai-sdk-harness-session-`
 `sandbox remove <name> --delete-orphan-snapshots` deletes one with its snapshots,
 also those you took yourself, unless another sandbox uses them.
 
+A run that waits for its sandbox before the first request also ends at once
+after an abort or `timeoutMs`. If the sandbox is still being created then,
+runcell deletes it once it exists. Keep the process alive until then. If the
+process exits first, for example with `process.exit()`, the sandbox runs and is
+billed until its `timeout`.
+
+With a `sessionId`, runcell does not delete a sandbox whose creation was
+cancelled, because another run could be using it by then. Such a sandbox can run
+until its `timeout`.
+
 ### Custom
 
 Bring your own provider (Docker, E2B, Modal, a pre-created cloud sandbox, …):
