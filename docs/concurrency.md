@@ -89,6 +89,7 @@ await agent.run({ prompt, concurrency: { workload: 'interactive' } });
 | ----------------- | -------------------------------------------------------------------------------------------------------------- |
 | `maxConcurrent`   | Maximum provider requests in flight at the same time.                                                          |
 | `maxQueued`       | Maximum requests that wait for a slot. More requests fail with `ConcurrencyQueueFullError`. Omit for no limit. |
+| `queueOrder`      | Which waiting request gets a free slot. See [Order of the queue](#order-of-the-queue). Default `'arrival'`.    |
 | `workloads`       | Named workloads that share the capacity. Omit for one `default` workload.                                      |
 | `defaultWorkload` | Workload for requests that select none. Defaults to `default` if it exists, or to the only workload.           |
 | `name`            | Name in events and errors. Defaults to `default`.                                                              |
@@ -109,7 +110,8 @@ The limiter applies these rules:
   stay idle. The limiter does not lend them.
 - Priority selects between workloads that have room. A tie goes to the
   request that waited longest. Within a workload, the limiter serves
-  requests in arrival order. Priority never interrupts a running request.
+  requests in arrival order, unless you set `queueOrder`. Priority never
+  interrupts a running request.
 - A workload at its own ceiling never blocks a different workload.
 - Priority alone does not prevent starvation. If a low-priority workload
   must always make progress, give it a reservation.
@@ -117,6 +119,53 @@ The limiter applies these rules:
 Invalid settings throw `ConcurrencyConfigError` when you create the
 limiter. If a limiter has several workloads and no default, each agent
 must select a workload. `createAgent` makes sure of this.
+
+### Order of the queue
+
+A run gives its slot back after each answer. In arrival order, its next request
+goes to the end of the queue. When the queue is long, every run starts, and then
+each one waits between its tool calls while its sandbox is billed.
+
+`queueOrder: 'started-first'` finishes runs before it starts new ones:
+
+```ts
+const claude = createConcurrencyLimiter({
+  maxConcurrent: 5,
+  queueOrder: 'started-first',
+});
+```
+
+A run has started when the model has answered one of its requests. Its child
+runs count as part of it. Requests of started runs go first, then the first
+requests of new runs, each group in arrival order. The order changes nothing
+else: priority, reservations, ceilings, `maxQueued` and `maxWaitMs` work as
+before, and a started run never goes before a workload of a higher priority.
+
+| 100 runs at once, 5 slots, 3 tool calls each, 10 s for each answer | `'arrival'` | `'started-first'` |
+| ------------------------------------------------------------------ | ----------- | ----------------- |
+| Life of a sandbox that is created with the run                     | 725 s       | 450 s             |
+| Life of a sandbox that is created at the first tool call           | 605 s       | 55 s              |
+| First answer of a run, median                                      | 125 s       | 410 s             |
+| First answer of a run, slowest 5%                                  | 215 s       | 770 s             |
+| End of a run, median                                               | 730 s       | 460 s             |
+| End of the last run                                                | 820 s       | 830 s             |
+
+Use it for batches and background work that use a sandbox. Keep `'arrival'` when
+users wait for the first answer:
+
+- New runs wait longer for their first answer, so more of them can reach
+  `maxWaitMs` or the run's `timeoutMs` and fail. In the example above, a
+  `maxWaitMs` of 300 s fails no run in arrival order, and about 60 of the 100
+  runs with `'started-first'`. Raise the limits, or omit `maxWaitMs`, before you
+  change the order.
+- After nine slots in a row for started runs, a new run gets the next one. Thus,
+  long runs cannot hold back new ones forever, but while they keep all slots
+  busy, new runs start with only every tenth slot. All PostgreSQL workers share
+  this count, in one more row of the `_limiters` table for each limiter.
+- When tools take much longer than answers, the last runs start later and overlap
+  less, so a batch can end later.
+- It saves nothing when no request waits, when runs use no tools, or when each
+  sandbox lives shorter than the minimum time that its provider bills.
 
 ### Typed workload names
 
@@ -297,6 +346,15 @@ time on a new database do not conflict. If the database role cannot
 run DDL, apply `postgresConcurrencySchemaSql()` as a migration and pass
 `ensureSchema: false`.
 
+Use the same `queueOrder` on all workers. The limits do not include it, so you can
+change it in a rolling deploy without a new `name`. Finish that deploy quickly:
+while workers with and without `'started-first'` run together, started runs of
+the workers that have it go before all others of the same priority, and slots that
+the other workers give do not count for the limit of nine in a row. Until all
+workers have the option, a new run can therefore wait without a limit. If you
+cannot accept that, use a new `name` for the workers with the new order. The old
+and the new name then each allow `maxConcurrent` requests during the deploy.
+
 ### Change the limits
 
 All workers that share a name must use the same limits. The first worker
@@ -325,6 +383,9 @@ A custom limiter must:
 `renew` resolves `undefined` when the limiter no longer holds the lease.
 It rejects only for transient failures.
 
+A limiter chooses its own order. `rootRunStarted` of a request tells whether the
+model has already answered a request of the root run or of its child runs.
+
 `runcell/concurrency` exports the allocation algorithm that the built-in
 limiters share, and a conformance suite:
 
@@ -335,6 +396,8 @@ for (const c of concurrencyConformanceCases({ createLimiter })) {
   it(c.name, () => c.run(), 20_000);
 }
 ```
+
+Pass `queueOrder` to the suite to also check the order of the queue.
 
 ## Engine notes
 

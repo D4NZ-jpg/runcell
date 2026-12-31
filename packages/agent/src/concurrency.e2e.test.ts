@@ -338,6 +338,102 @@ describe('concurrency limits (end to end)', { timeout: 30_000 }, () => {
     expect(state.active).toBe(0);
   });
 
+  /** How many of ten runs, each with children, begin before one ends. */
+  const begunAtFirstEnd = async (queueOrder: 'arrival' | 'started-first') => {
+    const limiter = createConcurrencyLimiter({ maxConcurrent: 1, queueOrder });
+    const slots: string[] = [];
+    const child = createAgent({
+      model: 'fake/model',
+      pi: { extensions: [fakeProvider(() => ({ text: 'leaf' }))] },
+    });
+    const parent = createAgent({
+      model: 'fake/model',
+      concurrency: { limiter },
+      tools: {
+        spawnChild: {
+          description: 'Run a child agent.',
+          schema: z.object({}),
+          execute: async () => (await child.run({ prompt: 'x' })).text,
+        },
+      },
+      events: {
+        onConcurrency: event => {
+          if (event.type === 'acquired') slots.push(event.rootRunId);
+        },
+      },
+      pi: {
+        extensions: [
+          fakeProvider(
+            ({ toolResults }) =>
+              toolResults < 2
+                ? { toolCall: { name: 'spawnChild', arguments: {} } }
+                : { text: 'ok' },
+            undefined,
+            60,
+          ),
+        ],
+      },
+    });
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () => parent.run({ prompt: 'p' })),
+    );
+    expect(results.every(r => r.text === 'ok')).toBe(true);
+    // A run ends after its last slot.
+    const begun = slots.map(
+      id => new Set(slots.slice(0, slots.lastIndexOf(id))).size,
+    );
+    return Math.min(...begun);
+  };
+
+  it('starts every run before one finishes, in arrival order', async () => {
+    expect(await begunAtFirstEnd('arrival')).toBe(10);
+  });
+
+  it('finishes a run and its children before it starts all others, with started-first', async () => {
+    expect(await begunAtFirstEnd('started-first')).toBeLessThan(10);
+  });
+
+  it('marks a child as started when its parent has no limiter', async () => {
+    const seen: unknown[] = [];
+    const inner = createConcurrencyLimiter({ maxConcurrent: 1 });
+    const limiter: ConcurrencyLimiter = {
+      name: 'spy',
+      acquire: request => {
+        seen.push(request.rootRunStarted);
+        return inner.acquire({ ...request, workload: undefined });
+      },
+      renew: (lease, options) => inner.renew(lease as never, options),
+      release: lease => inner.release(lease as never),
+    };
+    const child = createAgent({
+      model: 'fake/model',
+      concurrency: { limiter },
+      pi: { extensions: [fakeProvider(() => ({ text: 'leaf' }))] },
+    });
+    const parent = createAgent({
+      model: 'fake/model',
+      tools: {
+        spawnChild: {
+          description: 'Run a child agent.',
+          schema: z.object({}),
+          execute: async () => (await child.run({ prompt: 'x' })).text,
+        },
+      },
+      pi: {
+        extensions: [
+          fakeProvider(({ toolResults }) =>
+            toolResults < 1
+              ? { toolCall: { name: 'spawnChild', arguments: {} } }
+              : { text: 'ok' },
+          ),
+        ],
+      },
+    });
+    expect((await parent.run({ prompt: 'p' })).text).toBe('ok');
+    expect((await child.run({ prompt: 'alone' })).text).toBe('leaf');
+    expect(seen).toEqual([true, false]);
+  });
+
   it('streams text under a limiter and returns its slot', async () => {
     const { limiter, state } = trackedLimiter(1);
     const agent = createAgent({

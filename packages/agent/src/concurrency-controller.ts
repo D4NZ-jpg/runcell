@@ -211,6 +211,7 @@ export function createRunConcurrency(
             requestId,
             rootRunId: context.rootRunId,
             parentRunId: context.parentRunId,
+            rootRunStarted: context.lineage.isStarted,
             metadata,
             timeoutMs:
               deadline !== undefined ? deadline - Date.now() : undefined,
@@ -351,6 +352,7 @@ export function createRunConcurrency(
       clearLongTimeout(renewTimer);
       renewing?.abort(new Error('The permit was released.'));
       permits.delete(permit);
+      if (outcome === 'completed') context.lineage.isStarted = true;
       state.releasing = (async () => {
         await releaseQuietly(current, requestId);
         emit(requestId, {

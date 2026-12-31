@@ -48,7 +48,7 @@ listen with `pool.on('error', ...)`, or the event ends the process.
 ## Options
 
 The limiter takes the same limits as `createConcurrencyLimiter`
-(`maxConcurrent`, `maxQueued`, `workloads`, `defaultWorkload`). It also
+(`maxConcurrent`, `maxQueued`, `queueOrder`, `workloads`, `defaultWorkload`). It also
 takes these options:
 
 | Option            | Default               | Description                                                                |

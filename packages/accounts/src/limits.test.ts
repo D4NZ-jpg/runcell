@@ -35,8 +35,15 @@ async function limiterOf(accounts: Accounts, workload?: string) {
   return {
     lease,
     release: limiter.release.bind(limiter),
-    start: (options: { timeoutMs?: number; signal?: AbortSignal } = {}) =>
+    start: (
+      options: {
+        timeoutMs?: number;
+        signal?: AbortSignal;
+        rootRunStarted?: boolean;
+      } = {},
+    ) =>
       limiter.acquire({
+        rootRunStarted: options.rootRunStarted ?? false,
         workload: concurrency.workload,
         runId: 'run',
         rootRunId: 'run',
@@ -452,6 +459,25 @@ describe('limits', () => {
     );
     expect(names.map(name => demands.get(name) ?? 0)).toEqual(expected);
     expect(expected).toEqual([4, 3, 0]);
+  });
+
+  it('serves started runs first with that order', async () => {
+    const { accounts, add } = setup({
+      limits: { maxConcurrent: 1, queueOrder: 'started-first' },
+    });
+    await add('a');
+    const { start, release } = await limiterOf(accounts);
+    const held = await start();
+    const served: boolean[] = [];
+    const waiting = [false, true].map(async rootRunStarted => {
+      const slot = await start({ rootRunStarted });
+      served.push(rootRunStarted);
+      await release(slot);
+    });
+    await sleep(300);
+    await release(held);
+    await Promise.all(waiting);
+    expect(served).toEqual([true, false]);
   });
 
   it('skips an account whose slot another process holds', async () => {

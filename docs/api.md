@@ -633,7 +633,8 @@ part that is not a data URL or that is over the limit.
 
 `createConcurrencyLimiter(options): InMemoryConcurrencyLimiter<W>` creates an
 in-process limiter. The options are `maxConcurrent` and the optional
-`maxQueued`, `workloads`, `defaultWorkload`, `name`, and `leaseTtlMs`.
+`maxQueued`, `queueOrder`, `workloads`, `defaultWorkload`, `name`, and
+`leaseTtlMs`.
 
 `W` is the union of the limiter's workload names. Agents that use the
 limiter are `Agent<W>`, so TypeScript makes sure of workload names at

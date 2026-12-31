@@ -45,6 +45,7 @@ export type {
   ConcurrencyLease,
   ConcurrencyLimiter,
   ConcurrencyLimits,
+  ConcurrencyQueueOrder,
   ConcurrencyOptions,
   ConcurrencyReleaseOutcome,
   ConcurrencyRequest,

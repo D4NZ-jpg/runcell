@@ -28,6 +28,16 @@ export interface ConcurrencyWorkload {
 }
 
 /**
+ * Which waiting request gets a free slot, among requests of the same priority.
+ *
+ * - `'arrival'`: the request that asked first.
+ * - `'started-first'`: requests of runs that the model has already answered,
+ *   then first requests of new runs; in arrival order in both groups. After
+ *   nine slots in a row for started runs, a new run gets the next one.
+ */
+export type ConcurrencyQueueOrder = 'arrival' | 'started-first';
+
+/**
  * Capacity settings shared by the built-in limiters. `W` is the union of
  * workload names, inferred from the `workloads` keys.
  */
@@ -39,6 +49,13 @@ export interface ConcurrencyLimits<W extends string = string> {
    * `ConcurrencyQueueFullError`. Omit for an unbounded queue.
    */
   maxQueued?: number;
+  /**
+   * Which waiting request gets a free slot. `'started-first'` finishes runs
+   * that have started before it starts new ones, so their sandboxes live
+   * shorter while the queue is long, but new runs wait longer for their first
+   * answer. Defaults to `'arrival'`.
+   */
+  queueOrder?: ConcurrencyQueueOrder;
   /**
    * Named workloads sharing the capacity. Omit for a single `default`
    * workload that may use every slot.
@@ -165,6 +182,12 @@ export interface ConcurrencyRequest<W extends string = string> {
   rootRunId: string;
   /** The run whose tool started this run, when it is a child. */
   parentRunId: string | undefined;
+  /**
+   * Whether the model has already answered a request of the root run or of one
+   * of its child runs. A limiter can serve these requests first, because such
+   * a run can hold a sandbox while it waits. RunCell always sets it.
+   */
+  rootRunStarted?: boolean;
   /** Application-defined metadata. */
   metadata: Readonly<Record<string, unknown>>;
   /**

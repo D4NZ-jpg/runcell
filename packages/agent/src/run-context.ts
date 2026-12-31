@@ -20,6 +20,12 @@ export interface RunConcurrencyContext {
   metadata: Readonly<Record<string, unknown>>;
 }
 
+/** What a root run and the runs below it share. */
+export interface RunLineage {
+  /** Whether the model has answered a request of one of the runs. */
+  isStarted: boolean;
+}
+
 /** The login a run holds from its credential pool. */
 export interface RunCredentialLease {
   pool: CredentialPool;
@@ -40,6 +46,8 @@ export interface RunContext {
   parentRunId: string | undefined;
   /** The run whose tool started this run. */
   parent?: RunContext;
+  /** One object for the root run and all runs below it. */
+  lineage: RunLineage;
   /** Aborted by caller cancellation, parent cancellation, or the run deadline. */
   signal: AbortSignal | undefined;
   /** Epoch-ms run deadline, inherited from the parent when earlier. */
@@ -130,12 +138,17 @@ export function createRunContext({
         ? signals[0]
         : AbortSignal.any(signals);
 
+  // Only a tool call of the parent starts a child, so the model has answered.
+  // A parent without a limiter does not record that itself.
+  if (parent) parent.lineage.isStarted = true;
+
   return {
     context: {
       runId,
       rootRunId: parent?.rootRunId ?? runId,
       parentRunId: parent?.runId,
       ...(parent ? { parent } : {}),
+      lineage: parent?.lineage ?? { isStarted: false },
       signal,
       deadline,
       concurrency,
