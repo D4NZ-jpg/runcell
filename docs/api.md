@@ -317,6 +317,7 @@ type SandboxOption =
       type: 'custom';
       provider: SandboxProvider;
       maxConcurrentFileCalls?: number;
+      defaultWorkingDirectory?: string;
     };
 ```
 
@@ -340,11 +341,27 @@ uses it to order the edits of concurrent runs with one `sessionId`; with a new
 runcell itself starts at once on a session. See
 [Custom sandboxes](./sandboxes.md#custom) for when to raise it.
 
+`defaultWorkingDirectory` is the absolute path that every session of the
+provider reports as its `defaultWorkingDirectory`. It changes when runcell calls
+`createSession`:
+
+- Without it, a run calls `createSession` once, before the first model request.
+- With it, a run calls `createSession` once, when a tool first needs the sandbox,
+  or never. The call gets no `abortSignal`: runcell lets the creation finish
+  after an abort or `timeoutMs`, and then disposes the session. Give the call a
+  time limit of its own if it can hang. If the session reports another
+  directory, the run rejects with a `TurnError`.
+
+Runs with a `sessionId` and `createSandbox()` ignore it. See
+[Create the sandbox only when a tool needs it](./sandboxes.md#create-the-sandbox-only-when-a-tool-needs-it)
+for when not to set it.
+
 runcell calls `resumeSession` only when you pass a `sessionId` and a thread that
 has a stored continuation. runcell deletes the sandbox after the run. Use one
 `sessionId` for one run at a time: when two runs share a sandbox, the first one
 to finish deletes it. Overlapping runs with one `sessionId` can also delete the
-sandbox of a later run. Every other run calls `createSession`.
+sandbox of a later run. Every other run that needs a session calls
+`createSession`.
 
 When the sandbox no longer exists, your `resumeSession` decides what happens: if
 it throws, the run fails. The built-in Vercel provider creates an empty sandbox
@@ -364,10 +381,15 @@ import { createVercelNetworkSandboxSession } from '@ai-sdk/sandbox-vercel';
 const provider: SandboxProvider = {
   specificationVersion: 'harness-sandbox-v1',
   providerId: 'my-vercel',
-  createSession: ({ abortSignal } = {}) =>
-    createVercelNetworkSandboxSession({ runtime: 'node24', abortSignal }),
+  createSession: () => createVercelNetworkSandboxSession({ runtime: 'node24' }),
 };
 ```
+
+`abortSignal` aborts when the run is cancelled or reaches `timeoutMs`. If your
+method returns a session after that, runcell disposes it and the run ends then.
+Pass the signal on only if your backend creates no sandbox for a cancelled
+request. Vercel can still create one, and nothing would delete it, so the
+example does not pass the signal.
 
 ## Threads
 

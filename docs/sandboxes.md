@@ -291,25 +291,45 @@ await agent.run({
 
 With Vercel Sandbox 3, `image` selects an Ubuntu-based Managed Image. Legacy
 `runtime: 'node24'` settings still work; do not pass both `image` and `runtime`.
-When neither is set, the current AI SDK adapter supplies `runtime: 'node24'`,
-which preserves the previous environment.
+When neither is set, Vercel uses its default image,
+`vercel/sandbox/universal`.
 
 runcell creates the Vercel sandbox when a tool first needs it, once per run. A
 run that only answers with text, submits a result, or uses your own `tools`
-creates none, and Vercel bills nothing for it. The first tool that uses the
-sandbox (`bash`, `read`, `write`, `edit`, `grep`, `find` or `ls`) waits until it
-is created and your `files` are written. The creation already starts when the
-model begins to write the call, unless a Pi extension has a `tool_call` hook,
-which could block it. The `timeout` of a `bash` call starts
-after that wait; `timeoutMs` of the run includes it.
+creates none, and Vercel bills nothing for it. The same is true for a run that
+only uses `read` on your `files`: until something starts the sandbox, runcell
+answers these reads from the content that you passed. The model gets the same
+result as from the sandbox. This covers the path as you passed it, and the same
+path below the working directory. Any other path starts the sandbox, also
+another spelling such as `./data.csv`, a directory or a missing file. So does
+every other tool: `bash cat data.csv` needs the sandbox. Once the sandbox
+starts, all reads go to it.
 
-This needs the default working directory of the sandbox, which only Vercel
-knows. Two kinds of runs therefore create a sandbox before the first model
-request and wait for it, also when no tool uses it:
+The first tool that uses the sandbox (`bash`, `read`, `write`, `edit`, `grep`,
+`find` or `ls`) waits until it is created and your `files` are written. The
+creation already starts when the model begins to write the call, unless a Pi
+extension has a `tool_call` hook, which could block it. For a `read` in a run
+with `files` it starts when the call is complete, because only then the path is
+known. The `timeout` of a `bash` call starts after that wait; `timeoutMs` of the
+run includes it.
 
-- The first run with new sandbox settings in a process. If your deployment
-  starts a new process for each run, every run is such a run.
+The model has to know the path of its workspace before the sandbox exists. With
+Vercel's managed images (`universal`, `ubuntu`, `node`, `python` and `arch`, and
+without `image`), runcell always puts it in `/vercel`, the home directory of
+these images. Other settings start in a directory that only Vercel knows. These
+runs therefore create a sandbox before the first model request and wait for it,
+also when no tool uses it:
+
+- The first run in a process with an `al-` tag, a digest, an `image` of your
+  own, or `runtime`, `source`, `template` or `mounts`. If your deployment starts
+  a new process for each run, every run is such a run.
 - Every run with a `sessionId`.
+
+A run that does not wait cannot tell you early that Vercel refuses the sandbox.
+A wrong token, a used-up quota or a missing `@ai-sdk/sandbox-vercel` shows when
+a tool first needs the sandbox, and never in a run that only answers with text.
+To check them when your app starts, create and destroy a sandbox with
+[`createSandbox()`](#sharing-one-sandbox-across-runs).
 
 If most of your runs start with a sandbox tool, set `eagerStart: true`:
 
@@ -347,13 +367,94 @@ In all runs that do not wait before the first request:
   running sandbox: the prompt and the tool calls with their results. A call that
   still waited for the sandbox is kept as failed. The unfinished text of the
   answer is not sent to the model again.
-- If a sandbox reports another working directory than the one before it, runcell
-  starts the run again in a new sandbox. Tool calls that waited for the first
+- If a sandbox reports another working directory than the one before it, and
+  runcell did not choose the directory, runcell starts the run again in a new sandbox. Tool calls that waited for the first
   sandbox did not run, but `onToolCall` has reported them and `tool_call` hooks
-  of Pi extensions have seen them. Both can happen again after the restart, so a
-  hook with side effects must expect two calls. If the run already
-  produced text or ran another tool, it rejects with a `TurnError` instead. The
-  next run uses the new directory.
+  of Pi extensions have seen them. Reads that runcell answered from your `files`
+  before that also have results, which `onToolResult` and `tool_result` hooks have
+  seen. All of this can happen again after the restart, so a hook with side
+  effects must expect two calls. If the run already produced text or ran another
+  tool, it rejects with a `TurnError` instead. The next run uses the new
+  directory.
+
+#### Snapshots in your Vercel account
+
+Vercel sandboxes are
+[persistent by default](https://vercel.com/docs/sandbox/concepts/persistent-sandboxes):
+when one stops, Vercel saves its files in a snapshot. The snapshot outlives the
+sandbox and is billed as storage until it expires, 30 days after its last use by
+default. runcell therefore deletes a sandbox without stopping it first. The
+Vercel SDK documents that no snapshot is taken then. This applies to the sandbox
+of a run and to `destroy()` of a handle.
+
+A sandbox still survives its `timeout` (30 minutes by default): Vercel saves a
+snapshot, and the next command or file operation starts the sandbox again with
+its files. runcell does not delete these snapshots, because you or another
+sandbox could be using them. Each session that reaches its `timeout` leaves one,
+also when a handle is not used at that time. Set a longer `timeout` for long
+runs, and destroy handles that you no longer need.
+
+To keep the files of a destroyed sandbox in a snapshot, ask for it in the sandbox
+option:
+
+| Setting                                       | When runcell destroys the sandbox                                                    |
+| --------------------------------------------- | ------------------------------------------------------------------------------------ |
+| none of these                                 | It is deleted without a stop.                                                        |
+| `persistent: true`                            | It is stopped first, which writes a snapshot.                                        |
+| `snapshotExpiration`                          | The same. The snapshot expires after the time you set.                               |
+| `keepLastSnapshots`                           | The same. Vercel keeps as many as you set.                                           |
+| `persistent: false`, alone or with the others | It is deleted without a stop. It also loses its files when it reaches its `timeout`. |
+
+If Vercel does not delete the sandbox, for example because more than 20 are
+deleted in one second, runcell stops it so that it does not run on. It also asks
+for a stop when Vercel has not answered the deletion after 15 seconds. A stop
+writes a snapshot, and a sandbox that could not be deleted stays. If the stop
+fails or gets no answer, the sandbox runs until its `timeout`. A command that is
+still being sent at that time can start a stopped sandbox again, so wait for your
+own `exec()` calls before you destroy a handle.
+
+runcell 1.19.1 and earlier left a snapshot for every Vercel sandbox that they
+destroyed. By default they expire by themselves. To delete them, or those of a
+`timeout`, first list the snapshots that no sandbox uses as its current one:
+
+```ts
+import { Sandbox, Snapshot } from '@vercel/sandbox';
+
+const inUse = new Set<string | undefined>();
+for await (const sandbox of await Sandbox.list()) {
+  inUse.add(sandbox.currentSnapshotId);
+}
+for await (const snapshot of await Snapshot.list()) {
+  const { id, status, creationMethod, createdAt, sizeBytes } = snapshot;
+  // Snapshots that someone took on purpose are `manual`.
+  if (status !== 'created' || creationMethod === 'manual') continue;
+  if (inUse.has(id)) continue;
+  console.log(id, new Date(createdAt).toISOString(), `${sizeBytes} bytes`);
+}
+```
+
+The list covers the whole project, and a snapshot does not name its sandbox, so
+it can include snapshots of other programs. Compare the dates with your runs,
+then delete the ones that nothing needs. A sandbox that started from a deleted
+snapshot may not start again:
+
+```bash
+sandbox snapshots delete snap_abc123 snap_def456
+```
+
+Look also for stopped sandboxes whose name starts with `ai-sdk-harness-session-`.
+`sandbox remove <name> --delete-orphan-snapshots` deletes one with its snapshots,
+also those you took yourself, unless another sandbox uses them.
+
+A run that waits for its sandbox before the first request also ends at once
+after an abort or `timeoutMs`. If the sandbox is still being created then,
+runcell deletes it once it exists. Keep the process alive until then. If the
+process exits first, for example with `process.exit()`, the sandbox runs and is
+billed until its `timeout`.
+
+With a `sessionId`, runcell does not delete a sandbox whose creation was
+cancelled, because another run could be using it by then. Such a sandbox can run
+until its `timeout`.
 
 ### Custom
 
@@ -389,6 +490,52 @@ it; see [Events](./files-tools-events.md#events).
 `maxConcurrentFileCalls` does not limit the tool calls of the model or the
 number of runs on a handle. Both can call one session several times at once, also
 with a limit of 1.
+
+#### Create the sandbox only when a tool needs it
+
+By default every run calls `createSession` before the first model request, also
+when no tool uses the sandbox. If all sessions of your provider start in the same
+directory, state it:
+
+```ts
+await agent.run({
+  prompt,
+  sandbox: {
+    type: 'custom',
+    provider,
+    defaultWorkingDirectory: '/home/user', // What the session reports.
+  },
+});
+```
+
+runcell then sends the first model request at once and calls `createSession` when
+a tool first needs the sandbox, once per run. A run that only answers with text,
+submits a result, or uses your own `tools` never calls it. This saves money only
+if your backend bills per sandbox or for the time a sandbox exists. runcell cannot
+find out the directory itself: the model is told the path before the sandbox
+exists. To look it up, run `pwd` in a new sandbox or log
+`session.defaultWorkingDirectory`.
+
+Do not state the directory if one of these applies:
+
+- Your code relies on a `createSession` call for every run, for example to count
+  runs or to keep the session.
+- `createSession` puts files into the directory of the run
+  (`<directory>/pi-<sessionId>`), such as `AGENTS.md` or skills. The model would
+  not know them in its first request. Pass them as `files` instead.
+- You read the `files` of a run from the sandbox after the run. A run without a
+  sandbox tool does not write them.
+- Sessions start in different directories.
+
+If a session reports another directory than the stated one, the run rejects with a
+`TurnError` that names both, and runcell disposes the sandbox. A run without a
+sandbox tool does not notice.
+
+Runs with a `sessionId` ignore the setting, because your provider can return a
+sandbox that already has files. So does `createSandbox()`. For all other runs, the
+rules of [Vercel runs that do not wait](#vercel-sandbox) apply to a failed start,
+an abort, `timeoutMs` and a `thread`. A `thread` does not write its history to the
+sandbox in such runs.
 
 ### Workspace directory names
 

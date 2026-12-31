@@ -19,6 +19,7 @@ import { createSandbox } from './sandbox-handle.js';
 import {
   createSandboxProvider,
   fileCallLimitsFor,
+  ownWorkingDirectory,
   readProcParents,
   resolveSandboxConfig,
   type HostSandboxOption,
@@ -235,6 +236,25 @@ describe('resolveSandboxConfig', () => {
           maxConcurrentFileCalls,
         }),
       ).toThrow(/maxConcurrentFileCalls/);
+    }
+  });
+
+  it('takes an absolute directory for a custom provider', () => {
+    const provider = createSandboxProvider({ type: 'virtual' });
+    const resolve = (defaultWorkingDirectory: unknown) =>
+      resolveSandboxConfig({
+        type: 'custom',
+        provider,
+        defaultWorkingDirectory,
+      });
+    expect(resolve('/home/user')).toEqual({
+      type: 'custom',
+      provider,
+      defaultWorkingDirectory: '/home/user',
+    });
+    expect(resolve(undefined)).toEqual({ type: 'custom', provider });
+    for (const invalid of ['', 'home/user', 'C:\\work', null, 1]) {
+      expect(() => resolve(invalid)).toThrow(/defaultWorkingDirectory/);
     }
   });
 
@@ -959,6 +979,35 @@ describe('host sandbox command paths in a root without /workspace', () => {
     expect(expected.length).toBeGreaterThan(0);
 
     await expect(printed(rootDir, form, env)).resolves.toEqual(expected);
+  });
+});
+
+describe('ownWorkingDirectory', () => {
+  it.each([
+    {},
+    { image: 'vercel/sandbox/universal' },
+    { image: 'vercel/sandbox/node:24' },
+    { image: 'vercel/sandbox/python:3.14' },
+    { image: 'vercel/sandbox/arch:latest' },
+  ])('chooses /vercel with %j', settings => {
+    expect(ownWorkingDirectory({ type: 'vercel', ...settings })).toBe(
+      '/vercel',
+    );
+  });
+
+  it.each([
+    { runtime: 'node24' },
+    { image: 'vercel/sandbox/node:al-24' },
+    { image: 'vercel/sandbox/node@sha256:0123' },
+    { image: 'vercel/sandbox/future:1' },
+    { image: 'team/app' },
+    { source: { type: 'snapshot', snapshotId: 'x' } },
+    { template: {} },
+    { mounts: {} },
+  ])('asks the sandbox with %j', settings => {
+    expect(ownWorkingDirectory({ type: 'vercel', ...settings })).toBe(
+      undefined,
+    );
   });
 });
 
