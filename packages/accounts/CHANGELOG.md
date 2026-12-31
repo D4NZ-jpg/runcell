@@ -4,6 +4,23 @@ This file records all notable changes to `@runcell/accounts`. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.1 - 2026-12-31
+
+**Update if one `createAccounts()` serves several tenants** whose database or schema
+your pool chooses for each call, for example by the async context.
+
+### Fixed
+
+- Tenants whose accounts have the same id, as in copies of one database or schema,
+  shared their state in the process. A tenant could get the login of another one,
+  and requests that waited for a slot failed with "Queue entry disappeared". Each
+  tenant now has its own logins, slots and counts. Accounts get random ids, so
+  tenants that are not copies were not affected.
+  - Run `accountsSql()` for each tenant and set `ensureSchema: false`, because an
+    instance creates the tables only once.
+  - If your pool reaches a different server for each tenant, create one instance for
+    each: servers with copies of one database cannot be told apart.
+
 ## 0.4.0 - 2026-12-30
 
 **Give the pool at least two connections.** `check()` holds one while a provider
