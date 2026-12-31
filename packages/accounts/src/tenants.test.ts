@@ -13,10 +13,12 @@ import { createDatabase, createProvider, poolOf } from './testing.fixture.js';
 const NAMES = ['a', 'b'] as const;
 type Name = (typeof NAMES)[number];
 
-async function createTenants() {
+/** `isPublicFirst`: a schema that all tenants share is first in their path. */
+async function createTenants({ isPublicFirst = false } = {}) {
   const { counts: _, ...database } = createDatabase();
   const context = new AsyncLocalStorage<string>();
   const outage = { isOn: false };
+  let isReady = false;
   const pool: PostgresPool = {
     async connect() {
       if (outage.isOn) {
@@ -24,7 +26,9 @@ async function createTenants() {
       }
       const schema = context.getStore() ?? 'public';
       const client = await database.pool.connect();
-      await client.query(`SET search_path TO ${schema}`);
+      await client.query(
+        `SET search_path TO ${isReady && isPublicFirst ? 'public, ' : ''}${schema}`,
+      );
       return {
         query: (text, values) => client.query(text, values),
         release: () => {
@@ -37,13 +41,14 @@ async function createTenants() {
     },
   };
   const fake = createProvider();
-  const create = () =>
+  const create = (ensureSchema: boolean) =>
     createAccounts({
       ...database,
       pool,
       encryptionKey: 'secret',
       providers: [fake.provider],
       limits: { maxConcurrent: 1 },
+      ensureSchema,
     });
   const run = <T>(name: Name, action: () => Promise<T>) =>
     context.run(`${database.table}_${name}`, action);
@@ -55,7 +60,7 @@ async function createTenants() {
     await run(name, async () => {
       fake.approve(name);
       // An instance creates the tables only once, so each tenant has its own.
-      await create().importAccount(
+      await create(true).importAccount(
         { name, credential: fake.issue(name) },
         { actor: 'test' },
       );
@@ -68,7 +73,8 @@ async function createTenants() {
     });
   }
 
-  const accounts = create();
+  isReady = true;
+  const accounts = create(false);
   const leaseOf = (name: Name) =>
     run(name, () =>
       poolOf(accounts, {}).acquire({
@@ -114,10 +120,15 @@ async function createTenants() {
 }
 
 describe('tenants with copies of one schema', () => {
-  it.each(['readShared', 'withLock'] as const)(
-    'get their own login from parallel %s calls, and in an outage',
-    async method => {
-      const { login, outage } = await createTenants();
+  it.each([
+    { method: 'readShared', isPublicFirst: false },
+    { method: 'readShared', isPublicFirst: true },
+    { method: 'withLock', isPublicFirst: false },
+    { method: 'withLock', isPublicFirst: true },
+  ] as const)(
+    'get their own login from parallel calls, and in an outage: %j',
+    async ({ method, isPublicFirst }) => {
+      const { login, outage } = await createTenants({ isPublicFirst });
       const callers = Array.from({ length: 20 }, (_, i): Name =>
         i % 2 ? 'b' : 'a',
       );
@@ -130,29 +141,117 @@ describe('tenants with copies of one schema', () => {
     },
   );
 
-  it('wait in their own queue', async () => {
-    const { start } = await createTenants();
-    await start('a');
-    const held = await start('b');
-    const controller = new AbortController();
-    const ended: string[] = [];
-    const wait = (name: Name) =>
-      start(name, controller.signal).then(
-        () => ended.push(`${name} got a slot`),
-        (error: unknown) => ended.push(`${name}: ${(error as Error).message}`),
-      );
-    const waiting = wait('a');
-    await sleep(100);
-    const next = wait('b');
-    // Longer than several checks of the queue.
-    await sleep(1_000);
-    expect(ended).toEqual([]);
+  it.each([false, true])(
+    'wait in their own queue, public first: %s',
+    async isPublicFirst => {
+      const { start } = await createTenants({ isPublicFirst });
+      await start('a');
+      const held = await start('b');
+      const controller = new AbortController();
+      const ended: string[] = [];
+      const wait = (name: Name) =>
+        start(name, controller.signal).then(
+          () => ended.push(`${name} got a slot`),
+          (error: unknown) =>
+            ended.push(`${name}: ${(error as Error).message}`),
+        );
+      const waiting = wait('a');
+      await sleep(100);
+      const next = wait('b');
+      // Longer than several checks of the queue.
+      await sleep(1_000);
+      expect(ended).toEqual([]);
 
-    await held.release();
-    await next;
-    expect(ended).toEqual(['b got a slot']);
-    controller.abort(new Error('done'));
-    await waiting;
-    expect(ended).toEqual(['b got a slot', 'a: done']);
+      await held.release();
+      await next;
+      expect(ended).toEqual(['b got a slot']);
+      controller.abort(new Error('done'));
+      await waiting;
+      expect(ended).toEqual(['b got a slot', 'a: done']);
+    },
+  );
+});
+
+describe('one database', () => {
+  /** A database that can go away, and that answers with another address. */
+  function createOutage() {
+    const { counts: _, ...database } = createDatabase();
+    const outage = { isOn: false, address: '10.0.0.1' };
+    const pool: PostgresPool = {
+      async connect() {
+        const client = await database.pool.connect();
+        const query: typeof client.query = (text, values) =>
+          client.query(
+            text.replaceAll('inet_server_addr()', `'${outage.address}'::inet`),
+            values,
+          );
+        if (outage.isOn) {
+          client.release();
+          throw Object.assign(new Error('no database'), {
+            code: 'ECONNREFUSED',
+          });
+        }
+        return {
+          query,
+          release: () => {
+            client.release();
+          },
+        };
+      },
+    };
+    const fake = createProvider();
+    const accounts = createAccounts({
+      ...database,
+      pool,
+      encryptionKey: 'secret',
+      providers: [fake.provider],
+    });
+    const lease = () =>
+      poolOf(accounts, {}).acquire({
+        provider: 'fake',
+        runId: 'run',
+        triedKeys: [],
+      });
+    return { accounts, fake, lease, outage };
+  }
+
+  it('serves an imported login when the database goes away', async () => {
+    const { accounts, fake, lease, outage } = createOutage();
+    fake.approve('a');
+    await accounts.importAccount(
+      { name: 'a', credential: fake.issue('a') },
+      { actor: 'test' },
+    );
+    const { store, key } = await lease();
+    outage.isOn = true;
+    await expect(store.readShared?.(key)).resolves.toMatchObject({
+      fake: { accountId: 'a' },
+    });
+  });
+
+  it('keeps a login that it could not save when the address changes', async () => {
+    const { accounts, fake, lease, outage } = createOutage();
+    fake.approve('a');
+    await accounts.importAccount(
+      { name: 'a', credential: fake.issue('a') },
+      { actor: 'test' },
+    );
+    const first = await lease();
+    const next = { fake: fake.issue('a') };
+    await first.store.withLock(first.key, current =>
+      Promise.resolve({ result: current }),
+    );
+    // The save fails, so only this process has the new login.
+    outage.isOn = true;
+    await first.store.withLock(first.key, () =>
+      Promise.resolve({ result: undefined, next }),
+    );
+    outage.isOn = false;
+    outage.address = '10.0.0.2';
+
+    const { store, key } = await lease();
+    await expect(
+      store.withLock(key, current => Promise.resolve({ result: current })),
+    ).resolves.toEqual(next);
   });
 });

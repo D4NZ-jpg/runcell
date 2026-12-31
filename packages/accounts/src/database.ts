@@ -60,7 +60,7 @@ export interface AccountRow {
 /** An account, and where it was read. */
 export interface LocatedAccountRow extends AccountRow {
   /**
-   * The database and schema. A pool can reach those of several tenants, for
+   * The database and the tables. A pool can reach those of several tenants, for
    * example by the async context, and their accounts can have the same id.
    */
   home: string;
@@ -244,6 +244,21 @@ export function openDatabase({
   const limiterSchema = limited
     ? postgresConcurrencySchemaSql(concurrencyTablePrefix)
     : [];
+  // The tables that the names lead to now, wherever they are in the search path.
+  // Without the server's address: it can change, and then this process would
+  // lose a login that it could not save.
+  // A subquery, so that it runs once and not for each account.
+  const homeSql = `(SELECT json_build_array(current_database(), ${[
+    accounts,
+    credentials,
+    ...(limited
+      ? ['limiters', 'entries'].map(name =>
+          quote(`${concurrencyTablePrefix}_${name}`),
+        )
+      : []),
+  ]
+    .map(name => `to_regclass('${name}')::oid::text`)
+    .join(', ')})::text)`;
   let ensured: Promise<void> | undefined;
 
   /** Run a transaction that no other process runs at the same time. */
@@ -344,10 +359,15 @@ export function openDatabase({
   };
 
   return {
+    /** The `home` of the accounts that `accounts()` reads now. */
+    async home(): Promise<string> {
+      const [row] = await query(`SELECT ${homeSql} AS home`);
+      return String(row?.home);
+    },
+
     async accounts(id?: string): Promise<LocatedAccountRow[]> {
       const rows = await query(
-        `SELECT *, json_build_array(current_database(), current_schema(),
-           inet_server_addr(), inet_server_port())::text AS home
+        `SELECT *, ${homeSql} AS home
          FROM ${accounts}
          ${id === undefined ? '' : 'WHERE id = $1'} ORDER BY name, id`,
         id === undefined ? [] : [id],

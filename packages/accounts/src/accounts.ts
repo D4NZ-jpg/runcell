@@ -109,7 +109,7 @@ export interface AccountsOptions<W extends string = string> {
    * A `pg.Pool` (or structurally compatible pool). It can reach the databases
    * or schemas of several tenants, for example by the async context, if all
    * calls for one run or request reach the same one. Create the tables in each
-   * of them with {@link accountsSql}: `ensureSchema` does it only once.
+   * of them with {@link accountsSql}, and set `ensureSchema` to `false`.
    */
   pool: PostgresPool;
   /** Secret that encrypts the stored logins. */
@@ -343,8 +343,8 @@ export function createAccounts<W extends string = string>(
       ensureTable: ensureSchema,
       ...(options.credentialsTable ? { table: options.credentialsTable } : {}),
     });
-  /** For logins whose key is new, so nothing else in any database has it. */
-  const newLogins = createStore();
+  /** For logins that are not complete. Their keys are unique everywhere. */
+  const pendingLogins = createStore();
   /** The account and workload of each run that holds a lease now. */
   const leaseOfRun = new Map<
     string,
@@ -1159,7 +1159,9 @@ export function createAccounts<W extends string = string>(
   ): Promise<string | undefined> => {
     const accountId = randomUUID();
     await db.setAdding(accountId);
-    await newLogins.replace(keyOf(accountId), blob);
+    // The runs of this process then have the login, also in an outage.
+    const { store } = homeOf({ home: await db.home() });
+    await store.replace(keyOf(accountId), blob);
     const isAdded = await db
       .addAccount({ id: accountId, ...account })
       .catch(async (error: unknown) => {
@@ -1264,7 +1266,7 @@ export function createAccounts<W extends string = string>(
       next?: PendingLogin;
     },
   ): Promise<T> =>
-    newLogins.withLock(loginKeyOf(loginId), current => {
+    pendingLogins.withLock(loginKeyOf(loginId), current => {
       const stored = current?.login;
       const { result, next } = fn(
         stored?.type === 'api_key' && stored.key !== undefined

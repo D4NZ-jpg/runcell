@@ -581,9 +581,9 @@ One `createAccounts()` can serve several tenants whose database or schema your
 pool chooses for each call, for example by the async context. It keeps their
 logins, slots and counts apart, also when copies of a database have accounts with
 the same id. Everything that a run or an admin request does must reach the same
-tenant. Run `accountsSql()` for each tenant: `ensureSchema` creates the tables
-only once. Two servers count as one if a proxy hides their addresses and the
-names of the database and the schema are the same: use one instance for each then.
+tenant. Run `accountsSql()` for each tenant and set `ensureSchema: false`, because
+an instance creates the tables only once. If your pool reaches a different server for each tenant, use one
+instance for each: servers with copies of one database cannot be told apart.
 
 ## Upgrade from an earlier version
 
