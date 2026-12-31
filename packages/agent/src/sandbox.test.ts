@@ -216,7 +216,11 @@ describe('resolveSandboxConfig', () => {
     expect(
       limitsFor({ type: 'host', rootDir: '/work', isolation: 'external' }),
     ).toEqual({ reads: 1, writes: 1 });
-    expect(limitsFor({ type: 'vercel' })).toEqual({ reads: 16, writes: 4 });
+    expect(limitsFor({ type: 'vercel' })).toEqual({
+      reads: 16,
+      writes: 4,
+      batch: { files: 1000, bytes: 4 * 1024 * 1024 },
+    });
     expect(limitsFor({ type: 'custom', provider })).toEqual({
       reads: 1,
       writes: 1,

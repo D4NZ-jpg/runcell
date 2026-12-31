@@ -3,6 +3,7 @@
  * real provider client and real Vercel adapter; the model and the Vercel API
  * are fakes on this machine.
  */
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -14,6 +15,13 @@ import { z } from 'zod';
 import { createAgent } from './create-agent.js';
 import type { CredentialStore } from './credentials.js';
 import { TurnError } from './errors.js';
+import type { FileInput } from './files.js';
+import { createSandbox } from './sandbox-handle.js';
+import {
+  createSandboxProvider,
+  resolveSandboxConfig,
+  type SandboxOption,
+} from './sandbox.js';
 import { createThread, threadFromJSON, type ThreadState } from './thread.js';
 import type { AgentOptions, AgentSchema, RunOptionsBase } from './types.js';
 import {
@@ -320,12 +328,10 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     const [workDir] = /\/vercel\/sandbox\/pi[\w-]+/.exec(last) ?? [];
     expect(workDir).toBeDefined();
     expect(last).toContain(`${workDir}\\nseeded`);
-    // Creation, work directory, directories of the seeded files, then the
-    // file, for which the adapter makes the directory once more.
+    // Creation, work directory, directories of the seeded files, the files.
     const changes = api.calls.filter(call => !call.startsWith('GET'));
-    expect(changes.slice(0, 5)).toEqual([
+    expect(changes.slice(0, 4)).toEqual([
       CREATE,
-      'POST /v2/sandboxes/sessions/*/cmd',
       'POST /v2/sandboxes/sessions/*/cmd',
       'POST /v2/sandboxes/sessions/*/cmd',
       'POST /v2/sandboxes/sessions/*/fs/write',
@@ -2238,6 +2244,199 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
     await createTestAgent().run({ prompt: 'go', sessionId: 'mine' });
 
     expect(requestsAtCreation).toEqual([0]);
+  });
+
+  describe('that gets many files', () => {
+    const UPLOAD = 'POST /v2/sandboxes/sessions/*/fs/write';
+    const uploads = () => api.calls.filter(call => call === UPLOAD);
+    const smallFiles = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        path: `data/${i}.txt`,
+        text: `${i}`,
+      }));
+
+    /** Answer a call here instead of in the API, unless `answer` returns none. */
+    function answerCalls(
+      answer: (path: string, body: unknown) => Response | undefined,
+    ) {
+      const apiFetch = api.option['fetch'] as typeof fetch;
+      settings = {
+        ...settings,
+        fetch: (input: string, init: RequestInit = {}) => {
+          const response = answer(new URL(input).pathname, init.body);
+          return response ? Promise.resolve(response) : apiFetch(input, init);
+        },
+      } as typeof settings;
+    }
+
+    /** Give a run `files` in a sandbox of the caller, and return that one. */
+    async function seed(files: FileInput[], sandbox: SandboxOption = settings) {
+      const handle = await createSandbox(sandbox);
+      cleanups.push(() => handle.destroy());
+      api.calls.length = 0;
+      await createTestAgent().run({ prompt: 'go', files, sandbox: handle });
+      return handle;
+    }
+
+    it('gets them with one request', async () => {
+      await warmUp();
+      provider.script.answers = [bash('cat data/99.txt; ls data | wc -l')];
+      const { error } = await observe(createTestAgent(), {
+        prompt: 'go',
+        files: smallFiles(100),
+      });
+
+      expect(error).toBeUndefined();
+      expect(provider.requests[1]?.body).toMatch(/99\s*100\D/);
+      expect(uploads()).toHaveLength(1);
+      // The work directory, the directory of the files, and the tool call.
+      expect(api.calls.filter(call => call === COMMAND)).toHaveLength(3);
+    });
+
+    it('keeps names and bytes, also in a sandbox of the caller', async () => {
+      const long = 'n'.repeat(120);
+      const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+      const files: FileInput[] = [
+        { path: 'empty.txt', text: '' },
+        { path: 'empty.bin', bytes: new Uint8Array() },
+        { path: 'a dir/with "quotes" & spaces.bin', bytes },
+        { path: 'ünï/文件-🎉.txt', text: 'é文🎉' },
+        { path: `${long}/${long}/${long}.txt`, text: 'long' },
+        { path: 'README.md', text: 'upper' },
+        { path: 'readme.md', text: 'lower' },
+      ];
+      const handle = await seed(files);
+
+      for (const file of files) {
+        const expected =
+          'bytes' in file ? file.bytes : new TextEncoder().encode(file.text);
+        expect(await handle.readFile(file.path), file.path).toEqual(expected);
+      }
+      // Names that differ only in case do not go into the same request.
+      expect(uploads()).toHaveLength(2);
+    });
+
+    it('splits them by number and by size', async () => {
+      const count = 1001;
+      const handle = await seed(smallFiles(count));
+      expect(uploads()).toHaveLength(2);
+      const listing = await handle.exec('ls data | wc -l');
+      expect(listing.stdout.trim()).toBe(`${count}`);
+
+      const mebibytes = [3, 1, 1, 5, 1];
+      await seed(
+        mebibytes.map((size, i) => ({
+          path: `${i}.bin`,
+          bytes: new Uint8Array(size * 1024 * 1024),
+        })),
+      );
+      expect(uploads()).toHaveLength(4);
+    });
+
+    it('gets all of them when a request is repeated', async () => {
+      const refusals = [
+        () => new Response('{}', { status: 429 }),
+        () => new Response('{}', { status: 500 }),
+      ];
+      const sizes: number[] = [];
+      answerCalls((path, body) => {
+        if (!path.endsWith('/fs/write')) return undefined;
+        sizes.push((body as Uint8Array).byteLength);
+        return refusals.shift()?.();
+      });
+      const handle = await seed(smallFiles(50));
+
+      const listing = await handle.exec('ls data | wc -l');
+      expect(listing.stdout.trim()).toBe('50');
+      expect(sizes).toHaveLength(3);
+      expect(new Set(sizes).size).toBe(1);
+    });
+
+    it('gets the files of a request that is too large one by one', async () => {
+      const sizes: number[] = [];
+      answerCalls((path, body) => {
+        if (!path.endsWith('/fs/write')) return undefined;
+        const { byteLength } = body as Uint8Array;
+        sizes.push(byteLength);
+        return byteLength > 10_000
+          ? new Response('{}', { status: 413 })
+          : undefined;
+      });
+      // Random bytes, which the archive cannot make smaller.
+      const files = Array.from({ length: 20 }, (_, i) => ({
+        path: `data/${i}.bin`,
+        bytes: Uint8Array.from(randomBytes(2_000)),
+      }));
+      const handle = await seed(files);
+
+      for (const { path, bytes } of files) {
+        expect(await handle.readFile(path), path).toEqual(bytes);
+      }
+      expect(sizes).toHaveLength(21);
+    });
+
+    it.each([400, 403])('fails when a request gets a %i', async status => {
+      answerCalls(path =>
+        path.endsWith('/fs/write') ? new Response('{}', { status }) : undefined,
+      );
+      await expect(seed(smallFiles(3))).rejects.toThrow(`${status}`);
+      expect(uploads()).toHaveLength(0);
+    });
+
+    it('sends no more of them after an abort', async () => {
+      await warmUp();
+      const controller = new AbortController();
+      api.behavior.hold = call => {
+        if (call !== UPLOAD) return undefined;
+        setImmediate(() => {
+          controller.abort(new Error('caller cancelled'));
+        });
+        return new Promise(() => undefined);
+      };
+      provider.script.answers = [bash('true')];
+      const { error } = await observe(createTestAgent(), {
+        prompt: 'go',
+        files: smallFiles(5000),
+        signal: controller.signal,
+      });
+
+      expect(error).toBeInstanceOf(TurnError);
+      expect(uploads().length).toBeLessThan(5);
+      await vi.waitFor(() => {
+        expect(api.sandboxes.size).toBe(0);
+      });
+    });
+
+    it('gets them one by one when a directory cannot be made at once', async () => {
+      answerCalls((path, body) => {
+        if (!path.endsWith('/cmd')) return undefined;
+        const { command, args } = JSON.parse(body as string) as {
+          command: string;
+          args: string[];
+        };
+        if (command !== 'bash' || !args[1]?.includes('/data')) return undefined;
+        const line = { id: 'cmd0', name: 'bash', args, cwd: '/', startedAt: 1 };
+        const lines = [null, 1].map(exitCode => ({
+          command: { ...line, sessionId: 'session1', exitCode },
+        }));
+        return new Response(
+          lines.map(value => `${JSON.stringify(value)}\n`).join(''),
+          { headers: { 'content-type': 'application/x-ndjson' } },
+        );
+      });
+      const handle = await seed(smallFiles(3));
+
+      expect(uploads()).toHaveLength(3);
+      expect(await handle.readTextFile('data/2.txt')).toBe('2');
+    });
+
+    it('gets them one by one from a custom provider', async () => {
+      const provider = createSandboxProvider(resolveSandboxConfig(settings));
+      const handle = await seed(smallFiles(3), { type: 'custom', provider });
+
+      expect(uploads()).toHaveLength(3);
+      expect(await handle.readTextFile('data/2.txt')).toBe('2');
+    });
   });
 
   it('starts many sandboxes at once and leaves none', async () => {
