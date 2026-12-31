@@ -110,6 +110,7 @@ export function startSandbox({
   provider,
   sessionId,
   workingDirectory,
+  ownWorkDir,
   eager,
   abortSignal,
   onWorkingDirectory,
@@ -119,10 +120,18 @@ export function startSandbox({
   sessionId: string;
   /** What the sandbox is expected to report. */
   workingDirectory: string;
+  /**
+   * The work directory of the run, if runcell chose where it is. The sandbox
+   * may then report another default directory.
+   */
+  ownWorkDir: string | undefined;
   /** Do not wait for the first use. */
   eager: boolean;
   abortSignal: AbortSignal | undefined;
-  /** An error that this throws fails the start. */
+  /**
+   * Called with the directory that the next run with these settings can use. An
+   * error that this throws fails the start.
+   */
   onWorkingDirectory: (directory: string) => void;
   /** Called at most once, before any operation sees the error. */
   onFailure: (error: unknown) => void;
@@ -184,10 +193,14 @@ export function startSandbox({
         setupSignal.throwIfAborted();
         const session = await unlessAborted(create(), setupSignal);
         const actual = session.defaultWorkingDirectory;
-        onWorkingDirectory(actual);
-        if (actual !== workingDirectory) {
+        if (
+          actual !== workingDirectory &&
+          !(ownWorkDir && (await makeWorkDir(session, ownWorkDir)))
+        ) {
+          onWorkingDirectory(actual);
           throw new WorkingDirectoryChangedError(workingDirectory, actual);
         }
+        onWorkingDirectory(workingDirectory);
         return session;
       } catch (error) {
         fail(error);
@@ -245,4 +258,19 @@ export function startSandbox({
       await destroyed;
     },
   };
+}
+
+/** Make a directory outside the default one. Resolves to whether it is usable. */
+async function makeWorkDir(
+  session: HarnessV1NetworkSandboxSession,
+  workDir: string,
+): Promise<boolean> {
+  const { exitCode } = await session.run({
+    command:
+      '{ mkdir -p "$WORK_DIR" && [ -w "$WORK_DIR" ]; } 2>/dev/null || ' +
+      '{ sudo -n mkdir -p "$WORK_DIR" && ' +
+      'sudo -n chown "$(id -u):$(id -g)" "$WORK_DIR"; }',
+    env: { WORK_DIR: workDir },
+  });
+  return exitCode === 0;
 }

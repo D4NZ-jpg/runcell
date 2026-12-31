@@ -34,8 +34,10 @@ import { promisify } from 'node:util';
 import { InvalidOptionError } from './errors.js';
 
 const HOST_VIRTUAL_ROOT = '/workspace';
-/** Default working directory of a Vercel sandbox. */
-const VERCEL_ROOT = '/vercel/sandbox';
+/** The home directory of Vercel's managed images. */
+const VERCEL_HOME = '/vercel';
+/** Where the work directory of a run can be in a Vercel sandbox. */
+const VERCEL_ROOTS = [VERCEL_HOME, '/vercel/sandbox'];
 /** Images with another name come from a registry of the caller. */
 const VERCEL_MANAGED_IMAGES = 'vercel/sandbox/';
 
@@ -445,12 +447,40 @@ export function predictableWorkDirCheck(
 
     case 'vercel':
       return startsEmpty(config)
-        ? name => fs.existsSync(path.posix.join(VERCEL_ROOT, name))
+        ? name =>
+            VERCEL_ROOTS.some(root =>
+              fs.existsSync(path.posix.join(root, name)),
+            )
         : undefined;
 
     case 'custom':
       return undefined;
   }
+}
+
+/**
+ * The images of Vercel that make `/vercel`, give it to the user of the sandbox
+ * and let that user run `sudo` without a password. Not the `al-` tags, where
+ * root owns it. A digest does not say which of the two it is.
+ */
+const VERCEL_HOME_IMAGE =
+  /^vercel\/sandbox\/(?:universal|ubuntu|node|python|arch)(?::(?!al-)[\w.-]+)?$/;
+
+/**
+ * The directory in which runcell makes the work directory of a run without
+ * asking the sandbox for its default one, or nothing if only the sandbox can
+ * tell a directory that its user can write to. A `runtime` names an image with
+ * `/vercel` or one without, depending on the version of `@vercel/sandbox`.
+ */
+export function ownWorkingDirectory(
+  config: VercelSandboxOption,
+): string | undefined {
+  const { image = 'vercel/sandbox/universal', runtime } = config;
+  return startsEmpty(config) &&
+    runtime === undefined &&
+    VERCEL_HOME_IMAGE.test(image)
+    ? VERCEL_HOME
+    : undefined;
 }
 
 function startsEmpty(config: VercelSandboxOption): boolean {

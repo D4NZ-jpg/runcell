@@ -291,8 +291,8 @@ await agent.run({
 
 With Vercel Sandbox 3, `image` selects an Ubuntu-based Managed Image. Legacy
 `runtime: 'node24'` settings still work; do not pass both `image` and `runtime`.
-When neither is set, the current AI SDK adapter supplies `runtime: 'node24'`,
-which preserves the previous environment.
+When neither is set, Vercel uses its default image,
+`vercel/sandbox/universal`.
 
 runcell creates the Vercel sandbox when a tool first needs it, once per run. A
 run that only answers with text, submits a result, or uses your own `tools`
@@ -313,13 +313,23 @@ with `files` it starts when the call is complete, because only then the path is
 known. The `timeout` of a `bash` call starts after that wait; `timeoutMs` of the
 run includes it.
 
-This needs the default working directory of the sandbox, which only Vercel
-knows. Two kinds of runs therefore create a sandbox before the first model
-request and wait for it, also when no tool uses it:
+The model has to know the path of its workspace before the sandbox exists. With
+Vercel's managed images (`universal`, `ubuntu`, `node`, `python` and `arch`, and
+without `image`), runcell always puts it in `/vercel`, the home directory of
+these images. Other settings start in a directory that only Vercel knows. These
+runs therefore create a sandbox before the first model request and wait for it,
+also when no tool uses it:
 
-- The first run with new sandbox settings in a process. If your deployment
-  starts a new process for each run, every run is such a run.
+- The first run in a process with an `al-` tag, a digest, an `image` of your
+  own, or `runtime`, `source`, `template` or `mounts`. If your deployment starts
+  a new process for each run, every run is such a run.
 - Every run with a `sessionId`.
+
+A run that does not wait cannot tell you early that Vercel refuses the sandbox.
+A wrong token, a used-up quota or a missing `@ai-sdk/sandbox-vercel` shows when
+a tool first needs the sandbox, and never in a run that only answers with text.
+To check them when your app starts, create and destroy a sandbox with
+[`createSandbox()`](#sharing-one-sandbox-across-runs).
 
 If most of your runs start with a sandbox tool, set `eagerStart: true`:
 
@@ -353,8 +363,8 @@ In all runs that do not wait before the first request:
   running sandbox: the prompt and the tool calls with their results. A call that
   still waited for the sandbox is kept as failed. The unfinished text of the
   answer is not sent to the model again.
-- If a sandbox reports another working directory than the one before it, runcell
-  starts the run again in a new sandbox. Tool calls that waited for the first
+- If a sandbox reports another working directory than the one before it, and
+  runcell did not choose the directory, runcell starts the run again in a new sandbox. Tool calls that waited for the first
   sandbox did not run, but `onToolCall` has reported them and `tool_call` hooks
   of Pi extensions have seen them. Reads that runcell answered from your `files`
   before that also have results, which `onToolResult` and `tool_result` hooks have
