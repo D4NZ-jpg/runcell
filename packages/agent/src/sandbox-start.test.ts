@@ -59,11 +59,11 @@ describe('startSandbox', () => {
     const { starting, create, createSession, destroy } =
       startTestSandbox(eager);
     expect(createSession).toHaveBeenCalledTimes(eager ? 1 : 0);
-    await Promise.all([
-      starting.settled(undefined),
-      starting.settled(undefined),
-      create(),
-    ]);
+    expect(starting.isStarted).toBe(eager);
+    const settled = starting.settled(undefined);
+    // At once: a read in the same message must see it.
+    expect(starting.isStarted).toBe(true);
+    await Promise.all([settled, starting.settled(undefined), create()]);
     await starting.dispose();
 
     expect(createSession).toHaveBeenCalledTimes(1);

@@ -225,6 +225,12 @@ beforeEach(async () => {
   useNewSettings();
 });
 
+// Vercel bills a snapshot after its sandbox is deleted. This also covers runs
+// that are cancelled, that fail, and whose sandbox does not start.
+afterEach(() => {
+  expect([...api.snapshots.keys()]).toEqual([]);
+});
+
 function createTestAgent(options: Partial<AgentOptions> = {}) {
   return createAgent({
     model: 'local/model',
@@ -838,6 +844,393 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       expect(result?.text).toBe('done');
       expect(provider.requests[1]?.body).toContain('not allowed');
       expect(api.calls).toEqual([]);
+    });
+  });
+
+  describe('whose seeded files the model reads', () => {
+    const read = (file_path: string, range: object = {}): ToolCall => ({
+      name: 'read',
+      arguments: { file_path, ...range },
+    });
+    const lines = (count: number, ending = '\n') =>
+      Array.from({ length: count }, (_, i) => `row ${i + 1}`).join(ending);
+    const files = [
+      { path: 'a.txt', text: 'seeded\n' },
+      { path: 'data/b c.csv', text: 'a,b\r\n1,2\r\n' },
+      { path: 'long.txt', text: lines(5_000) },
+      { path: 'wide.txt', text: `${'x'.repeat(70_000)}\nend` },
+      { path: 'big.txt', text: `${'y'.repeat(99)}\n`.repeat(20_000) },
+      { path: 'empty.txt', text: '' },
+      { path: 'ü/grüße.txt', text: '\uFEFFgrüße 🎉 \uD800 end' },
+      {
+        path: 'invalid.bin',
+        bytes: Buffer.from([0, 255, 254, 10, 13, 10, 195, 40, 0]),
+      },
+      // A part of a larger buffer.
+      {
+        path: 'part.bin',
+        bytes: Buffer.from('before|part|after').subarray(7, 11),
+      },
+      { path: 'dot.png', bytes: png, mediaType: 'image/png' },
+      {
+        path: 'huge.png',
+        bytes: Buffer.concat([png, Buffer.alloc(5_300_000)]),
+      },
+      { path: 'AGENTS.md', text: 'Be brief.' },
+      { path: '.agents/skills/s1/SKILL.md', text: skill },
+    ];
+    const WORK_DIR = '/vercel/sandbox/pi_workspace';
+
+    /** What the model got for its calls, one string for each message. */
+    const toolMessages = () => {
+      const { messages } = JSON.parse(provider.requests.at(-1)?.body ?? '') as {
+        messages: { role: string }[];
+      };
+      // An image follows its tool message as one of the user.
+      const first = messages.findIndex(message => message.role === 'tool');
+      return messages
+        .slice(first)
+        .map(message => JSON.stringify(message).replace(/call-\d+-/g, 'call-'));
+    };
+
+    it('is not created, and the model gets the same bytes', async () => {
+      const calls = [
+        ...files.map(file => read(file.path)),
+        read(`${WORK_DIR}/a.txt`),
+        read(`${WORK_DIR}/data/b c.csv`),
+        read('long.txt', { offset: 100, limit: 5 }),
+        read('long.txt', { offset: 4_990 }),
+        read('long.txt', { offset: 9_999 }),
+        read('long.txt', { limit: 0 }),
+        read('data/b c.csv', { offset: 2, limit: 1 }),
+        read('wide.txt', { offset: 2 }),
+        read('empty.txt', { offset: 3 }),
+      ];
+      const seen: string[][] = [];
+      for (const eager of [false, true]) {
+        useNewSettings();
+        if (eager) startEagerly();
+        await warmUp();
+        provider.script.answers = [calls, 'done'];
+        const { result, error } = await observe(createTestAgent(), {
+          prompt: 'go',
+          files,
+        });
+
+        expect(error).toBeUndefined();
+        expect(result?.files).toEqual([]);
+        expect(api.calls.filter(call => call === CREATE)).toHaveLength(
+          eager ? 1 : 0,
+        );
+        if (!eager) expect(api.calls).toEqual([]);
+        seen.push(toolMessages());
+      }
+
+      expect(seen[0]?.length).toBeGreaterThanOrEqual(calls.length);
+      expect(seen[0]).toEqual(seen[1]);
+      expect(seen[0]?.[0]).toContain('seeded');
+    });
+
+    it.each([
+      './a.txt',
+      'data/../a.txt',
+      'none.txt',
+      'data',
+      '~/a.txt',
+      `${WORK_DIR}//a.txt`,
+      '/etc/hostname',
+    ])('is created for another path: %s', async file_path => {
+      const seen: string[][] = [];
+      for (const eager of [false, true]) {
+        useNewSettings();
+        if (eager) startEagerly();
+        await warmUp();
+        provider.script.answers = [[read(file_path)], 'done'];
+        await createTestAgent().run({ prompt: 'go', files });
+        expect(api.calls.filter(call => call === CREATE)).toHaveLength(1);
+        seen.push(toolMessages());
+      }
+
+      expect(seen[0]).toEqual(seen[1]);
+      expect(api.sandboxes.size).toBe(0);
+    });
+
+    it.each([
+      ['refused', { failCreate: { status: 401, message: 'Unauthorized' } }],
+      ['limited', { failCreate: { status: 429, message: 'Too many' } }],
+      ['cut off', { dropConnection: () => true }],
+    ])('is not missed when its creation would be %s', async (_, behavior) => {
+      await warmUp(behavior);
+      provider.script.answers = [[read('a.txt')], [read('a.txt')], 'done'];
+      const { result } = await observe(createTestAgent(), {
+        prompt: 'go',
+        files,
+      });
+
+      expect(result?.text).toBe('done');
+      expect(api.calls).toEqual([]);
+    });
+
+    it('keeps the content of the first read when the caller changes it', async () => {
+      const seen: string[][] = [];
+      for (const eager of [false, true]) {
+        useNewSettings();
+        if (eager) startEagerly();
+        await warmUp();
+        const bytes = Buffer.from('before');
+        provider.script.answers = [
+          [read('b.bin')],
+          [read('b.bin')],
+          bash('cat b.bin'),
+          'done',
+        ];
+        provider.script.onRequest = () => {
+          if (provider.requests.length === 2) bytes.write('after!');
+        };
+        await createTestAgent().run({
+          prompt: 'go',
+          files: [{ path: 'b.bin', bytes }],
+        });
+        provider.script.onRequest = undefined;
+        seen.push(toolMessages());
+      }
+
+      expect(seen[0]?.join()).not.toContain('after!');
+      expect(seen[0]).toEqual(seen[1]);
+    });
+
+    it('does not answer a read once the run is aborted', async () => {
+      for (const eager of [false, true]) {
+        useNewSettings();
+        if (eager) startEagerly();
+        await warmUp();
+        provider.script.answers = [[read('a.txt')], 'done'];
+        const controller = new AbortController();
+        const abortBeforeTheCall: ExtensionFactory = pi => {
+          pi.on('tool_call', () => {
+            controller.abort();
+          });
+        };
+        const results: unknown[] = [];
+        const { error } = await observe(
+          createTestAgent({
+            pi: { extensions: [abortBeforeTheCall] },
+            events: { onToolResult: result => results.push(result) },
+          }),
+          { prompt: 'go', files, signal: controller.signal },
+        );
+
+        expect(error).toBeInstanceOf(TurnError);
+        expect(JSON.stringify(results)).not.toContain('seeded');
+        expect(api.sandboxes.size).toBe(0);
+      }
+    });
+
+    it('is created when it cannot hold the files', async () => {
+      for (const eager of [false, true]) {
+        useNewSettings();
+        if (eager) startEagerly();
+        await warmUp();
+        provider.script.answers = [[read('a')], [read('a/b.txt')], 'done'];
+        const { error } = await observe(createTestAgent(), {
+          prompt: 'go',
+          files: [
+            { path: 'a', text: 'file' },
+            { path: 'a/b.txt', text: 'child' },
+          ],
+        });
+
+        expect(String(error)).toContain('The sandbox did not start');
+        expect(api.sandboxes.size).toBe(0);
+      }
+    });
+
+    it('is not created for any turn of a thread that only reads', async () => {
+      await warmUp();
+      const agent = createTestAgent();
+      const thread = createThread();
+      for (const prompt of ['one', 'two', 'three']) {
+        provider.script.answers = [[read('a.txt')], `answer ${prompt}`];
+        await agent.run({ prompt, thread, files });
+      }
+
+      expect(api.calls).toEqual([]);
+      expect(toolMessages()[0]).toContain('seeded');
+      expect(provider.requests.at(-1)?.body).toContain('answer two');
+    });
+
+    it('answers later reads itself once a command has used it', async () => {
+      await warmUp();
+      provider.script.answers = [
+        [read('a.txt')],
+        bash('echo changed > a.txt; echo ran-$((40+2))'),
+        [read('a.txt')],
+        'done',
+      ];
+      await createTestAgent().run({ prompt: 'go', files });
+
+      const messages = toolMessages();
+      expect(messages[0]).toContain('seeded');
+      expect(messages[2]).toContain('ran-42');
+      expect(messages[4]).toContain('changed');
+      expect(api.createdCount()).toBe(2);
+      expect(api.sandboxes.size).toBe(0);
+    });
+
+    it('answers a read that follows a write in the same message', async () => {
+      // With a hook, nothing starts the sandbox before the calls run.
+      const watch: ExtensionFactory = pi => {
+        pi.on('tool_call', () => undefined);
+      };
+      const write = {
+        name: 'write',
+        arguments: { file_path: 'a.txt', content: 'changed\n' },
+      };
+      for (const extensions of [[], [watch]]) {
+        useNewSettings();
+        await warmUp();
+        provider.script.answers = [[write, read('a.txt')], [read('a.txt')]];
+        const { result } = await observe(
+          createTestAgent({ pi: { extensions } }),
+          { prompt: 'go', files },
+        );
+
+        expect(toolMessages().at(-1)).toContain('changed');
+        expect(result?.files.map(file => file.path)).toEqual(['a.txt']);
+        // Both reads.
+        expect(
+          api.calls.filter(call => call.endsWith('/fs/read')).length,
+        ).toBeGreaterThanOrEqual(2);
+        expect(api.sandboxes.size).toBe(0);
+      }
+    });
+
+    it('is created for a file that the caller did not pass', async () => {
+      await warmUp();
+      const creation = createSignal();
+      api.behavior.hold = call => {
+        if (call === CREATE) creation.send();
+        return undefined;
+      };
+      provider.script.answers = [[read('a.txt'), read('none.txt')], 'done'];
+      await createTestAgent().run({ prompt: 'go', files });
+      await creation.sent;
+
+      expect(toolMessages()[0]).toContain('seeded');
+      expect(toolMessages()[1]).toContain('Path not found: none.txt');
+    });
+
+    it('is not created while the model writes such a call', async () => {
+      await warmUp();
+      const slow = (call: ToolCall) => ({ call, until: sleep(100) });
+      provider.script.answers = [slow(read('a.txt')), 'done'];
+      await createTestAgent().run({ prompt: 'go', files });
+      expect(api.calls).toEqual([]);
+
+      // Without files, a read always needs the sandbox.
+      const creation = createSignal();
+      api.behavior.hold = call => {
+        if (call === CREATE) creation.send();
+        return undefined;
+      };
+      provider.script.answers = [
+        { call: read('a.txt'), until: creation.sent },
+        'done',
+      ];
+      const { error } = await observe(createTestAgent(), {
+        prompt: 'go',
+        timeoutMs: 20_000,
+      });
+      expect(error).toBeUndefined();
+    });
+
+    it('obeys extension hooks around the read', async () => {
+      await warmUp();
+      const hooks: ExtensionFactory = pi => {
+        pi.on('tool_call', event => {
+          const input = event.input as { file_path: string };
+          if (input.file_path === 'long.txt') {
+            return { block: true, reason: 'not allowed' };
+          }
+          if (input.file_path === 'alias') input.file_path = 'a.txt';
+          return undefined;
+        });
+        pi.on('tool_result', event => ({
+          content: [...event.content, { type: 'text', text: 'checked' }],
+        }));
+      };
+      provider.script.answers = [[read('alias'), read('long.txt')], 'done'];
+      const agent = createTestAgent({ pi: { extensions: [hooks] } });
+      await agent.run({ prompt: 'go', files });
+
+      expect(toolMessages()[0]).toMatch(/seeded.*checked/);
+      expect(toolMessages()[1]).toContain('not allowed');
+      expect(api.calls).toEqual([]);
+    });
+
+    it('is not created for a nested agent either', async () => {
+      await warmUp();
+      const child = createTestAgent();
+      const ask = {
+        description: 'ask',
+        schema: z.object({}),
+        execute: async () => {
+          const childFiles = [{ path: 'a.txt', text: 'of the child' }];
+          return (await child.run({ prompt: 'child', files: childFiles })).text;
+        },
+      };
+      provider.script.answers = [
+        [{ name: 'ask', arguments: {} }],
+        [read('a.txt')],
+        'child answer',
+        [read('a.txt')],
+        'done',
+      ];
+      await createTestAgent({ tools: { ask } }).run({ prompt: 'go', files });
+
+      expect(provider.requests[2]?.body).toContain('of the child');
+      expect(toolMessages()[0]).toContain('child answer');
+      expect(toolMessages()[2]).toContain('seeded');
+      expect(api.calls).toEqual([]);
+    });
+
+    it('can still be replaced after them when its directory changed', async () => {
+      await warmUp({ cwd: '/home/ubuntu' });
+      provider.script.answers = [
+        [read('a.txt')],
+        bash('pwd'),
+        [read('a.txt')],
+        bash('pwd'),
+        'done',
+      ];
+      const onError = vi.fn();
+      const { result, error } = await observe(createTestAgent(), {
+        prompt: 'go',
+        files,
+        events: { onError },
+      });
+
+      expect(error).toBeUndefined();
+      expect(result?.text).toBe('done');
+      expect(onError).not.toHaveBeenCalled();
+      expect(toolMessages()[2]).toContain('/home/ubuntu/pi');
+      expect(api.sandboxes.size).toBe(0);
+    });
+
+    it('fails the run when a later command cannot start it', async () => {
+      await warmUp({ failCreate: { status: 400, message: 'quota exceeded' } });
+      provider.script.answers = [[read('a.txt')], bash('echo ok')];
+      const thread = createThread();
+      const { error } = await observe(createTestAgent(), {
+        prompt: 'one',
+        thread,
+        files,
+      });
+      expect((error as TurnError).message).toMatch(/sandbox did not start/);
+
+      api.behavior.failCreate = undefined;
+      await createTestAgent().run({ prompt: 'two', thread });
+      expect(toolMessages()[0]).toContain('seeded');
     });
   });
 

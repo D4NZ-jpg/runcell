@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { HarnessV1NetworkSandboxSession } from '@ai-sdk/harness';
 import type { HarnessAgentSandboxCreator } from '@ai-sdk/harness/agent';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
+import { unlessAborted } from './abort.js';
 import { disposeSandboxSession } from './sandbox-handle.js';
 import type { SandboxProvider, VercelSandboxOption } from './sandbox.js';
 
@@ -80,6 +81,8 @@ export interface StartingSandbox {
   readonly creator: HarnessAgentSandboxCreator;
   /** The first error of the creation or the setup. */
   readonly failure: { error: unknown } | undefined;
+  /** Whether the creation of the sandbox has begun, or is about to. */
+  readonly isStarted: boolean;
   /** Take the session that the harness made with `creator`. */
   attach(session: Experimental_SandboxSession): void;
   /** Create and set up the sandbox now. Only the first call has an effect. */
@@ -125,7 +128,10 @@ export function startSandbox({
   /** Do not wait for the first use. */
   eager: boolean;
   abortSignal: AbortSignal | undefined;
-  /** Called with the directory that the next run with these settings can use. */
+  /**
+   * Called with the directory that the next run with these settings can use. An
+   * error that this throws fails the start.
+   */
   onWorkingDirectory: (directory: string) => void;
   /** Called at most once, before any operation sees the error. */
   onFailure: (error: unknown) => void;
@@ -210,6 +216,9 @@ export function startSandbox({
     get failure() {
       return failure;
     },
+    get isStarted() {
+      return isStarted || created !== undefined;
+    },
     attach(session) {
       attached = session;
       if (eager) start();
@@ -264,24 +273,4 @@ async function makeWorkDir(
     env: { WORK_DIR: workDir },
   });
   return exitCode === 0;
-}
-
-/** Wait for `promise`, or reject with the reason once `signal` aborts. */
-async function unlessAborted<T>(
-  promise: Promise<T>,
-  signal: AbortSignal,
-): Promise<T> {
-  signal.throwIfAborted();
-  let onAbort!: () => void;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      reject(signal.reason as Error);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([promise, aborted]);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
 }

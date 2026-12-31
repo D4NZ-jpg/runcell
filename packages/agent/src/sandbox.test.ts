@@ -235,6 +235,25 @@ describe('resolveSandboxConfig', () => {
     }
   });
 
+  it('takes an absolute directory for a custom provider', () => {
+    const provider = createSandboxProvider({ type: 'virtual' });
+    const resolve = (defaultWorkingDirectory: unknown) =>
+      resolveSandboxConfig({
+        type: 'custom',
+        provider,
+        defaultWorkingDirectory,
+      });
+    expect(resolve('/home/user')).toEqual({
+      type: 'custom',
+      provider,
+      defaultWorkingDirectory: '/home/user',
+    });
+    expect(resolve(undefined)).toEqual({ type: 'custom', provider });
+    for (const invalid of ['', 'home/user', 'C:\\work', null, 1]) {
+      expect(() => resolve(invalid)).toThrow(/defaultWorkingDirectory/);
+    }
+  });
+
   it('rejects invalid custom providers', () => {
     expect(() =>
       resolveSandboxConfig({ type: 'custom', provider: {} }),

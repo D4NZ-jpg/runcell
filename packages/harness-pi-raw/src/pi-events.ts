@@ -54,8 +54,15 @@ export function parseNativeEvent(raw: unknown): PiSessionEvent | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
-/** The tool of the call that the model is writing in this event. */
-export function streamedToolName(event: PiSessionEvent): string | undefined {
+/** The tool call that the model is writing in this event. */
+export function streamedToolCall(event: PiSessionEvent):
+  | {
+      name: string;
+      /** Partial until `isComplete`. */
+      arguments: unknown;
+      isComplete: boolean;
+    }
+  | undefined {
   const update = event.assistantMessageEvent;
   if (
     event.type !== 'message_update' ||
@@ -65,9 +72,14 @@ export function streamedToolName(event: PiSessionEvent): string | undefined {
   ) {
     return undefined;
   }
-  const call: unknown = event.message.content[update.contentIndex];
-  const name = (call as { name?: unknown } | undefined)?.name;
-  return typeof name === 'string' ? name : undefined;
+  const call = event.message.content[update.contentIndex] as
+    { name?: unknown; arguments?: unknown } | undefined;
+  if (typeof call?.name !== 'string') return undefined;
+  return {
+    name: call.name,
+    arguments: call.arguments,
+    isComplete: update.type === 'toolcall_end',
+  };
 }
 
 /**

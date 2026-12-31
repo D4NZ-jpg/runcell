@@ -57,6 +57,7 @@ import {
   defineUsage,
   ExtensionError,
   IncompleteResultError,
+  InvalidOptionError,
   TurnError,
   type ConcurrencyError,
 } from './errors.js';
@@ -65,6 +66,7 @@ import {
   runInContext,
   type RunContext,
 } from './run-context.js';
+import { unlessAborted } from './abort.js';
 import { normalizeFiles, type NormalizedFile } from './files.js';
 import {
   createReadPdfPagesTool,
@@ -831,12 +833,13 @@ async function runAttemptInWorkDir({
     fileCallLimits,
     stopGrepEarly,
     workingDirectoryKey: directoryKey,
+    statedWorkingDirectory,
     ownWorkingDirectory: ownDirectory,
     eagerStart = false,
   } = resolveRunSandbox({ config, runOptions, workDirName });
   const expectedDirectory =
     directoryKey === undefined
-      ? undefined
+      ? statedWorkingDirectory
       : (knownWorkingDirectory(directoryKey) ?? ownDirectory);
 
   // A thread carries its own compressed journal, so it can resume the exact
@@ -868,9 +871,15 @@ async function runAttemptInWorkDir({
 
   let startingSandbox: StartingSandbox | undefined;
   let savedJournal: Uint8Array | undefined;
-  /** Calls the caller saw, and those that got to wait for the sandbox. */
+  /**
+   * Calls the caller saw, and those that changed nothing if the sandbox fails:
+   * they waited for it, or read a seeded file on the host before it started.
+   */
   const seenToolCalls = new Set<string>();
-  const waitingToolCalls = new Set<string>();
+  const repeatableToolCalls = new Set<string>();
+  const filesByPath = new Map(files.map(file => [file.path, file]));
+  /** The files whose bytes are a copy, because a read got them on the host. */
+  const hostReadFiles = new Set<NormalizedFile>();
   const pi = createPi({
     ...(await createPiSettings(
       { ...config, credentials, maxConcurrentReads: fileCallLimits.reads },
@@ -907,8 +916,24 @@ async function runAttemptInWorkDir({
             })),
             ...(continuation ? { journal: continuation.journal } : {}),
             waitForSandbox: async (toolCallId, abortSignal) => {
-              waitingToolCalls.add(toolCallId);
+              repeatableToolCalls.add(toolCallId);
               await startingSandbox?.settled(abortSignal);
+            },
+            claimHostRead: (toolCallId, filePath) => {
+              if (!startingSandbox || startingSandbox.isStarted) {
+                return undefined;
+              }
+              const file = filesByPath.get(filePath);
+              if (!file) return undefined;
+              repeatableToolCalls.add(toolCallId);
+              if (file.kind === 'text') return file.text;
+              if (!hostReadFiles.has(file)) {
+                // The caller can change its array. Later reads, and a sandbox
+                // that starts after this one, must have the same content.
+                file.bytes = new Uint8Array(file.bytes);
+                hostReadFiles.add(file);
+              }
+              return file.bytes;
             },
             expectSandbox: () => {
               startingSandbox?.start();
@@ -984,7 +1009,7 @@ async function runAttemptInWorkDir({
   let sandboxSession: HarnessV1NetworkSandboxSession | undefined;
   // An earlier attempt of the run can have left its own.
   runContext.sandboxFailure = undefined;
-  if (directoryKey !== undefined && expectedDirectory !== undefined) {
+  if (expectedDirectory !== undefined) {
     const sandboxFailure = new AbortController();
     runContext.sandboxFailure = sandboxFailure.signal;
     startingSandbox = startSandbox({
@@ -998,7 +1023,14 @@ async function runAttemptInWorkDir({
       eager: eagerStart,
       abortSignal: runOptions.signal,
       onWorkingDirectory: directory => {
-        rememberWorkingDirectory(directoryKey, directory);
+        if (directoryKey !== undefined) {
+          rememberWorkingDirectory(directoryKey, directory);
+        } else if (directory !== expectedDirectory) {
+          // Another attempt would expect the same directory again.
+          throw new InvalidOptionError(
+            `The custom sandbox reports the default working directory ${directory}, but its option "defaultWorkingDirectory" is ${expectedDirectory}.`,
+          );
+        }
       },
       onFailure: () => {
         // Tools and nested runs see this reason. The error itself could look
@@ -1020,6 +1052,8 @@ async function runAttemptInWorkDir({
         // Only an id from the caller can name a sandbox that already exists. The
         // thread brings its own journal, so its turns do not need the old one.
         resume: pinnedSessionId !== undefined && resumeFrom !== undefined,
+        // Only a `vercel` sandbox with an id that is new has such a key.
+        isVercelWithNewId: directoryKey !== undefined,
         ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
       });
     } catch (error) {
@@ -1042,9 +1076,9 @@ async function runAttemptInWorkDir({
     progress.sandboxFailed = true;
     if (
       isInstance(error, WorkingDirectoryChangedError) &&
-      [...seenToolCalls].every(id => waitingToolCalls.has(id))
+      [...seenToolCalls].every(id => repeatableToolCalls.has(id))
     ) {
-      // The run never got this sandbox, so a call that waited for it did not run.
+      // The run never got this sandbox, so these calls can happen again.
       progress.toolExecuted = false;
     }
     ownFailure = new TurnError(
@@ -1054,11 +1088,12 @@ async function runAttemptInWorkDir({
     throw ownFailure;
   };
   // Later runs and the caller can see the files of a sandbox that outlives this
-  // run, so the thread's journal is there only while it is handed over.
+  // run, so the thread's journal is there only while it is handed over. A run
+  // that started before its sandbox never writes the journal there.
   const removeJournal = async (
     resume: Promise<HarnessAgentResumeSessionState>,
   ) => {
-    if (!outlivesRun || !sandboxContext) return;
+    if (!outlivesRun || startingSandbox || !sandboxContext) return;
     const { session: sandbox, workDir } = sandboxContext;
     const removal = resume.then(async state => {
       const file = journalPath(workDir, state);
@@ -1979,9 +2014,31 @@ async function acquireSandboxSession(
   {
     sessionId,
     resume,
+    isVercelWithNewId,
     abortSignal,
-  }: { sessionId: string; resume: boolean; abortSignal?: AbortSignal },
+  }: {
+    sessionId: string;
+    resume: boolean;
+    isVercelWithNewId: boolean;
+    abortSignal?: AbortSignal;
+  },
 ): Promise<HarnessV1NetworkSandboxSession> {
+  if (isVercelWithNewId && abortSignal) {
+    abortSignal.throwIfAborted();
+    // Without the signal: Vercel can still create the sandbox of a cancelled
+    // request, and nothing would know that it exists. No other run knows the
+    // new id, so the sandbox can be destroyed once it exists. With an id from
+    // the caller, another process could be using the sandbox by then.
+    const creation = Promise.resolve(provider.createSession({ sessionId }));
+    try {
+      return await unlessAborted(creation, abortSignal);
+    } catch (error) {
+      if (abortSignal.aborted) {
+        creation.then(disposeSandboxSession).catch(() => undefined);
+      }
+      throw error;
+    }
+  }
   const options = { sessionId, ...(abortSignal ? { abortSignal } : {}) };
   return resume && provider.resumeSession
     ? provider.resumeSession(options)
@@ -2019,6 +2076,11 @@ export function resolveRunSandbox({
    * this run, so that its workspace starts empty even with a snapshot.
    */
   workingDirectoryKey?: string | undefined;
+  /**
+   * Set when the run may start before its `custom` sandbox: the directory that
+   * the caller says every session of the provider reports.
+   */
+  statedWorkingDirectory?: string | undefined;
   /** Where runcell puts the workspace without asking such a sandbox. */
   ownWorkingDirectory?: string | undefined;
   /** Whether such a sandbox is created before anything needs it. */
@@ -2051,6 +2113,9 @@ export function resolveRunSandbox({
           ownWorkingDirectory: ownWorkingDirectory(sandboxConfig),
           eagerStart: sandboxConfig.eagerStart === true,
         }
+      : {}),
+    ...(sandboxConfig.type === 'custom' && runOptions.sessionId === undefined
+      ? { statedWorkingDirectory: sandboxConfig.defaultWorkingDirectory }
       : {}),
   };
 }
