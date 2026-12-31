@@ -4,6 +4,22 @@ This file records all notable changes to `@runcell/postgres-concurrency`. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.3 - 2026-12-30
+
+### Added
+
+- `queueOrder: 'started-first'` gives free slots to runs that the model has
+  already answered before it starts new ones. After nine slots in a row for
+  started runs, a new run gets the next one. The default stays `'arrival'`, with
+  the same statements as before. It needs runcell 1.20.0 or later; with an
+  earlier version, the order stays `'arrival'`. There is no schema change.
+  **Finish a deploy that turns it on quickly:** while workers with and without
+  the option share a limiter, a new run can wait without a limit.
+
+### Changed
+
+- The name of a limiter can no longer start with `runcell:started-in-a-row:`.
+
 ## 0.1.2 - 2026-12-30
 
 **Replace all workers quickly.** While workers of 0.1.1 or earlier still run,
