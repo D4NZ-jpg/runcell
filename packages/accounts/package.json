@@ -1,6 +1,6 @@
 {
   "name": "@runcell/accounts",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Provider accounts for runcell: pooled subscription logins, quota tracking, device login, and an admin API with React hooks.",
   "type": "module",
   "license": "MIT",
