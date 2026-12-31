@@ -4,6 +4,68 @@ All notable changes to `runcell` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.20.0 - 2026-12-30
+
+This release lowers the cost of Vercel sandboxes. Runs that need no sandbox no
+longer create one, and a destroyed sandbox no longer leaves a snapshot that is
+billed as storage.
+
+### Changed
+
+- **Behavior change:** runcell deletes a Vercel sandbox without stopping it first.
+  The stop wrote a snapshot of the whole disk, 911 MB for the default image, which
+  stayed in your account for 30 days. If you use these snapshots, set
+  `persistent: true`, `snapshotExpiration` or `keepLastSnapshots`. A session that
+  reaches its `timeout` still leaves one. Earlier snapshots stay until they
+  expire; see "Snapshots in your Vercel account" in the sandbox docs for how to
+  find and delete them.
+- **Behavior change:** a run creates its Vercel sandbox when a tool first needs
+  it, once per run. A run that only answers with text, submits a result or uses
+  your own tools creates none.
+  - Runs that use the sandbox can take longer, at most by the time to create and
+    set it up. `eagerStart: true` starts it with the run, as before, but then
+    every run pays for a sandbox.
+  - A wrong token, a used-up quota or a missing `@ai-sdk/sandbox-vercel` shows
+    when a tool first needs the sandbox, possibly after text or other tools, and
+    never in a run that needs none.
+  - Runs with a `sessionId`, and the first run in a process with `runtime`,
+    `source`, `template`, `mounts`, an `al-` tag, a digest or an image of your
+    own, still create the sandbox first.
+- Without an `image`, and on Vercel's `universal`, `ubuntu`, `node`, `python` and
+  `arch` images, the workspace of a run is always in `/vercel`.
+- Until something starts the sandbox, `read` gets the `files` of a run from the
+  content that you passed, so a run that only reads them needs no Vercel sandbox.
+  In a run with `files`, a `read` of any other path starts the sandbox when the
+  call is complete, not when the model begins to write it.
+
+### Added
+
+- `eagerStart` for `vercel` sandboxes, see above.
+- `defaultWorkingDirectory` for `custom` sandboxes. If all sessions of your
+  provider start in the same directory, state it, and runcell calls
+  `createSession` only when a tool first needs the sandbox. Do not set it if
+  `createSession` puts files such as `AGENTS.md` into the workspace.
+- `queueOrder: 'started-first'` on concurrency limiters gives free slots to runs
+  that the model has already answered before it starts new ones. With a long
+  queue, sandboxes live shorter. New runs wait longer for their first answer and
+  can reach `maxWaitMs`, so the default stays `'arrival'`. `limits` of
+  `@runcell/accounts` takes the option too. PostgreSQL limiters need
+  `@runcell/postgres-concurrency` 0.1.3.
+- Requests to custom limiters have `rootRunStarted`, and the conformance suite
+  can check the order of the queue. Existing limiters work without a change.
+
+### Performance
+
+- The `files` of a run reach a Vercel sandbox in batches of up to 1000 files with
+  4 MiB of content, instead of two requests for each file. If Vercel refuses a
+  batch as too large, its files go one by one.
+
+### Fixed
+
+- A run that was cancelled while it waited for its new Vercel sandbox left the
+  sandbox running until its `timeout`. runcell now deletes it. This does not
+  apply to runs with a `sessionId`, because another run could use the sandbox.
+
 ## 1.19.1 - 2026-12-30
 
 ### Fixed
