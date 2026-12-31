@@ -357,13 +357,22 @@ export function createAccounts<W extends string = string>(
   };
   /** What this process knows about the accounts of one home, by account id. */
   interface Home {
-    store: ReturnType<typeof createStore>;
     limiters: Map<string, Limiter>;
     inFlight: Map<string, number>;
     excludedUntil: Map<string, number>;
     quotaWrittenAt: Map<string, number>;
   }
   const homes = new Map<string, Home>();
+  const stores = new Map<string, ReturnType<typeof createStore>>();
+  /**
+   * Only by the table of the logins. A store can have a login that it could not
+   * save, which must stay in use when the other tables are new.
+   */
+  const storeOf = ({ loginHome }: Pick<LocatedAccountRow, 'loginHome'>) => {
+    const store = stores.get(loginHome) ?? createStore();
+    stores.set(loginHome, store);
+    return store;
+  };
   /**
    * Accounts of different homes can have the same id, for example when each
    * tenant has a copy of one schema. They must not share a login or a queue.
@@ -372,7 +381,6 @@ export function createAccounts<W extends string = string>(
     let known = homes.get(home);
     if (!known) {
       known = {
-        store: createStore(),
         limiters: new Map(),
         inFlight: new Map(),
         excludedUntil: new Map(),
@@ -605,7 +613,7 @@ export function createAccounts<W extends string = string>(
     announcing?: AnnounceOptions,
   ) => {
     const row = await find(accountId);
-    const stored = await homeOf(row).store.withLock(keyOf(accountId), current =>
+    const stored = await storeOf(row).withLock(keyOf(accountId), current =>
       Promise.resolve({ result: oauthOf(current, row.provider)?.refresh }),
     );
     if (stored !== refused) return;
@@ -736,7 +744,8 @@ export function createAccounts<W extends string = string>(
     isCounted: boolean,
   ) => {
     const key = keyOf(row.id);
-    const { store, inFlight, excludedUntil, quotaWrittenAt } = homeOf(row);
+    const store = storeOf(row);
+    const { inFlight, excludedUntil, quotaWrittenAt } = homeOf(row);
     let accessToken: string | undefined;
     let writes: Promise<unknown> = Promise.resolve();
     /** `onResponse` saw a `429`, so a failure of the run for it is the same one. */
@@ -863,7 +872,7 @@ export function createAccounts<W extends string = string>(
     seen: { refresh?: string | undefined },
     refusedAccess?: string,
   ): Promise<OAuthCredential> => {
-    const { credential, isRefreshed } = await homeOf(row).store.withLock(
+    const { credential, isRefreshed } = await storeOf(row).withLock(
       keyOf(row.id),
       async current => {
         const stored = oauthOf(current, provider.id);
@@ -1109,13 +1118,14 @@ export function createAccounts<W extends string = string>(
     blob: AuthBlob,
     plan: string | null,
   ) => {
-    const { store, excludedUntil } = homeOf(row);
-    await store.replace(keyOf(row.id), blob, { overwriteUnreadable: true });
+    await storeOf(row).replace(keyOf(row.id), blob, {
+      overwriteUnreadable: true,
+    });
     if (!(await db.setReconnected(row.id, plan))) {
       await db.deleteCredentials(keyOf(row.id));
       return false;
     }
-    excludedUntil.delete(row.id);
+    homeOf(row).excludedUntil.delete(row.id);
     return true;
   };
 
@@ -1160,7 +1170,7 @@ export function createAccounts<W extends string = string>(
     const accountId = randomUUID();
     await db.setAdding(accountId);
     // The runs of this process then have the login, also in an outage.
-    const { store } = homeOf({ home: await db.home() });
+    const store = storeOf({ loginHome: await db.loginHome() });
     await store.replace(keyOf(accountId), blob);
     const isAdded = await db
       .addAccount({ id: accountId, ...account })

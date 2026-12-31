@@ -4,6 +4,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { postgresConcurrencySchemaSql } from '@runcell/postgres-concurrency';
 import type { PostgresPool } from '@runcell/postgres-credentials';
 import type { ConcurrencyRequest } from 'runcell/concurrency';
 import { describe, expect, it } from 'vitest';
@@ -173,30 +174,20 @@ describe('tenants with copies of one schema', () => {
 });
 
 describe('one database', () => {
-  /** A database that can go away, and that answers with another address. */
+  /** A database that can go away. */
   function createOutage() {
     const { counts: _, ...database } = createDatabase();
-    const outage = { isOn: false, address: '10.0.0.1' };
+    const outage = { isOn: false };
     const pool: PostgresPool = {
       async connect() {
         const client = await database.pool.connect();
-        const query: typeof client.query = (text, values) =>
-          client.query(
-            text.replaceAll('inet_server_addr()', `'${outage.address}'::inet`),
-            values,
-          );
         if (outage.isOn) {
           client.release();
           throw Object.assign(new Error('no database'), {
             code: 'ECONNREFUSED',
           });
         }
-        return {
-          query,
-          release: () => {
-            client.release();
-          },
-        };
+        return client;
       },
     };
     const fake = createProvider();
@@ -205,6 +196,7 @@ describe('one database', () => {
       pool,
       encryptionKey: 'secret',
       providers: [fake.provider],
+      limits: { maxConcurrent: 1 },
     });
     const lease = () =>
       poolOf(accounts, {}).acquire({
@@ -212,7 +204,7 @@ describe('one database', () => {
         runId: 'run',
         triedKeys: [],
       });
-    return { accounts, fake, lease, outage };
+    return { accounts, database, fake, lease, outage };
   }
 
   it('serves an imported login when the database goes away', async () => {
@@ -229,8 +221,8 @@ describe('one database', () => {
     });
   });
 
-  it('keeps a login that it could not save when the address changes', async () => {
-    const { accounts, fake, lease, outage } = createOutage();
+  it('keeps a login that it could not save when the limiter tables are new', async () => {
+    const { accounts, database, fake, lease, outage } = createOutage();
     fake.approve('a');
     await accounts.importAccount(
       { name: 'a', credential: fake.issue('a') },
@@ -247,7 +239,13 @@ describe('one database', () => {
       Promise.resolve({ result: undefined, next }),
     );
     outage.isOn = false;
-    outage.address = '10.0.0.2';
+    const client = await database.pool.connect();
+    const prefix = database.concurrencyTablePrefix;
+    await client.query(`DROP TABLE ${prefix}_entries, ${prefix}_limiters`);
+    for (const sql of postgresConcurrencySchemaSql(prefix)) {
+      await client.query(sql);
+    }
+    client.release();
 
     const { store, key } = await lease();
     await expect(

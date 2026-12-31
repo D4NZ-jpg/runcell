@@ -64,6 +64,8 @@ export interface LocatedAccountRow extends AccountRow {
    * example by the async context, and their accounts can have the same id.
    */
   home: string;
+  /** The database and the table of the logins alone. */
+  loginHome: string;
 }
 
 export interface TableOptions {
@@ -248,7 +250,12 @@ export function openDatabase({
   // Without the server's address: it can change, and then this process would
   // lose a login that it could not save.
   // A subquery, so that it runs once and not for each account.
-  const homeSql = `(SELECT json_build_array(current_database(), ${[
+  const homeOf = (names: string[]) => `(SELECT json_build_array(
+    current_database(), ${names
+      .map(name => `to_regclass('${name}')::oid::text`)
+      .join(', ')})::text)`;
+  const loginHome = homeOf([credentials]);
+  const home = homeOf([
     accounts,
     credentials,
     ...(limited
@@ -256,9 +263,7 @@ export function openDatabase({
           quote(`${concurrencyTablePrefix}_${name}`),
         )
       : []),
-  ]
-    .map(name => `to_regclass('${name}')::oid::text`)
-    .join(', ')})::text)`;
+  ]);
   let ensured: Promise<void> | undefined;
 
   /** Run a transaction that no other process runs at the same time. */
@@ -359,20 +364,24 @@ export function openDatabase({
   };
 
   return {
-    /** The `home` of the accounts that `accounts()` reads now. */
-    async home(): Promise<string> {
-      const [row] = await query(`SELECT ${homeSql} AS home`);
-      return String(row?.home);
+    /** The `loginHome` of the accounts that `accounts()` reads now. */
+    async loginHome(): Promise<string> {
+      const [row] = await query(`SELECT ${loginHome} AS login_home`);
+      return String(row?.login_home);
     },
 
     async accounts(id?: string): Promise<LocatedAccountRow[]> {
       const rows = await query(
-        `SELECT *, ${homeSql} AS home
+        `SELECT *, ${home} AS home, ${loginHome} AS login_home
          FROM ${accounts}
          ${id === undefined ? '' : 'WHERE id = $1'} ORDER BY name, id`,
         id === undefined ? [] : [id],
       );
-      return rows.map(row => ({ ...toRow(row), home: String(row.home) }));
+      return rows.map(row => ({
+        ...toRow(row),
+        home: String(row.home),
+        loginHome: String(row.login_home),
+      }));
     },
 
     /**

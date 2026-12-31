@@ -583,7 +583,8 @@ logins, slots and counts apart, also when copies of a database have accounts wit
 the same id. Everything that a run or an admin request does must reach the same
 tenant. Run `accountsSql()` for each tenant and set `ensureSchema: false`, because
 an instance creates the tables only once. If your pool reaches a different server for each tenant, use one
-instance for each: servers with copies of one database cannot be told apart.
+instance for each: servers with copies of one database cannot be told apart. The instance keeps a
+small state for each tenant until the process ends.
 
 ## Upgrade from an earlier version
 
