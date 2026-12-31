@@ -2241,7 +2241,7 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       if (call === CREATE) requestsAtCreation.push(provider.requests.length);
       return undefined;
     };
-    await createTestAgent().run({ prompt: 'go', sessionId: 'mine' });
+    await createTestAgent().run({ prompt: 'go', sessionId: 'sandbox-start' });
 
     expect(requestsAtCreation).toEqual([0]);
   });

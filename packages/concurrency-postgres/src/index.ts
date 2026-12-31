@@ -54,7 +54,10 @@ export interface PostgresConcurrencyLimiterOptions<
 > extends ConcurrencyLimits<W> {
   /**
    * A `pg.Pool` (or structurally compatible pool). The limiter is slower with
-   * a pool that cannot run several statements in one `query()` call.
+   * a pool that cannot run several statements in one `query()` call. It must
+   * always reach the same tables: requests share their database calls. With a
+   * pool that chooses a tenant's database or schema for each call, create one
+   * limiter for each tenant.
    */
   db: PostgresPool;
   /**
@@ -970,7 +973,7 @@ export function createPostgresConcurrencyLimiter<W extends string = 'default'>(
         throw timeoutError(workload, waitedMs);
       }
       throw new Error(
-        `Queue entry on concurrency limiter "${name}" disappeared (expired without a heartbeat).`,
+        `Queue entry on concurrency limiter "${name}" disappeared. It expired without a heartbeat, or the pool now reaches another database or schema: create one limiter for each.`,
       );
     } catch (error) {
       added.hasLeft = true;

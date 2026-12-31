@@ -236,6 +236,12 @@ lock, so a rotated token is never clobbered. When the database is unreachable,
 it serves the last blob that the process read (`cacheFallback`, on by default).
 If a rotated token fails to save, the store keeps it and saves it later. To
 store a new login, call `store.replace(key, blob)`.
+
+**Create one store for each tenant if your pool chooses a database or schema for
+each call**, for example by the async context. The store shares reads and
+remembers logins by `key`. With one store for all tenants and the same `key`, a
+tenant can get the login of another one.
+
 For all options (`table`, `ensureTable`, `lockTimeoutMs`, `cacheFallback`,
 `encryptionKey`) and the manual migration SQL, see the
 [package README](https://www.npmjs.com/package/@runcell/postgres-credentials).

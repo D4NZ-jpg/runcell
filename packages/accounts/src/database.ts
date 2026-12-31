@@ -57,6 +57,17 @@ export interface AccountRow {
   leases: number;
 }
 
+/** An account, and where it was read. */
+export interface LocatedAccountRow extends AccountRow {
+  /**
+   * The database and the tables. A pool can reach those of several tenants, for
+   * example by the async context, and their accounts can have the same id.
+   */
+  home: string;
+  /** The database and the table of the logins alone. */
+  loginHome: string;
+}
+
 export interface TableOptions {
   table?: string | undefined;
   credentialsTable?: string | undefined;
@@ -235,6 +246,24 @@ export function openDatabase({
   const limiterSchema = limited
     ? postgresConcurrencySchemaSql(concurrencyTablePrefix)
     : [];
+  // The tables that the names lead to now, wherever they are in the search path.
+  // Without the server's address: it can change, and then this process would
+  // lose a login that it could not save.
+  // A subquery, so that it runs once and not for each account.
+  const homeOf = (names: string[]) => `(SELECT json_build_array(
+    current_database(), ${names
+      .map(name => `to_regclass('${name}')::oid::text`)
+      .join(', ')})::text)`;
+  const loginHome = homeOf([credentials]);
+  const home = homeOf([
+    accounts,
+    credentials,
+    ...(limited
+      ? ['limiters', 'entries'].map(name =>
+          quote(`${concurrencyTablePrefix}_${name}`),
+        )
+      : []),
+  ]);
   let ensured: Promise<void> | undefined;
 
   /** Run a transaction that no other process runs at the same time. */
@@ -335,13 +364,24 @@ export function openDatabase({
   };
 
   return {
-    async accounts(id?: string): Promise<AccountRow[]> {
+    /** The `loginHome` of the accounts that `accounts()` reads now. */
+    async loginHome(): Promise<string> {
+      const [row] = await query(`SELECT ${loginHome} AS login_home`);
+      return String(row?.login_home);
+    },
+
+    async accounts(id?: string): Promise<LocatedAccountRow[]> {
       const rows = await query(
-        `SELECT * FROM ${accounts}
+        `SELECT *, ${home} AS home, ${loginHome} AS login_home
+         FROM ${accounts}
          ${id === undefined ? '' : 'WHERE id = $1'} ORDER BY name, id`,
         id === undefined ? [] : [id],
       );
-      return rows.map(toRow);
+      return rows.map(row => ({
+        ...toRow(row),
+        home: String(row.home),
+        loginHome: String(row.login_home),
+      }));
     },
 
     /**

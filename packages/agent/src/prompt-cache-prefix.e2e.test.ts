@@ -909,7 +909,7 @@ describe('unchanged prompts', { timeout: 60_000 }, () => {
   it('leaves runs that already have a stable directory as they are', async () => {
     const provider = sharedFilesystemProvider();
     const agent = agentFor({ type: 'custom', provider });
-    await agent.run({ prompt: 'explicit', sessionId: 'mine' });
+    await agent.run({ prompt: 'explicit', sessionId: 'cache-prefix' });
     const sandbox = await createSandbox({ type: 'custom', provider });
     try {
       await agent.run({ prompt: 'owned', sandbox });
@@ -922,7 +922,7 @@ describe('unchanged prompts', { timeout: 60_000 }, () => {
       'owned',
       'virtual',
     ]);
-    expect(statedCwd(sent[0])).toBe('/home/user/pi-mine');
+    expect(statedCwd(sent[0])).toBe('/home/user/pi-cache-prefix');
     expect(statedCwd(sent[2])).toBe('/home/user/pi_workspace');
   });
 });

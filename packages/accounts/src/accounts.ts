@@ -66,7 +66,11 @@ import type {
   LoginProgress,
   LoginTarget,
 } from './protocol.js';
-import { openDatabase, type AccountRow } from './database.js';
+import {
+  openDatabase,
+  type AccountRow,
+  type LocatedAccountRow,
+} from './database.js';
 import {
   blockingOf,
   deadlineOf,
@@ -101,7 +105,12 @@ const CHECKS_AT_ONCE = 4;
 const POLL_CLAIM_MS = 60_000;
 
 export interface AccountsOptions<W extends string = string> {
-  /** A `pg.Pool` (or structurally compatible pool). */
+  /**
+   * A `pg.Pool` (or structurally compatible pool). It can reach the databases
+   * or schemas of several tenants, for example by the async context, if all
+   * calls for one run or request reach the same one. Create the tables in each
+   * of them with {@link accountsSql}, and set `ensureSchema` to `false`.
+   */
   pool: PostgresPool;
   /** Secret that encrypts the stored logins. */
   encryptionKey: string;
@@ -326,32 +335,70 @@ export function createAccounts<W extends string = string>(
     ensureSchema,
     limited: limits !== undefined,
   });
-  const store = createPostgresCredentialStore({
-    pool,
-    encryptionKey,
-    lockTimeoutMs,
-    ensureTable: ensureSchema,
-    ...(options.credentialsTable ? { table: options.credentialsTable } : {}),
-  });
-  const inFlight = new Map<string, number>();
+  const createStore = () =>
+    createPostgresCredentialStore({
+      pool,
+      encryptionKey,
+      lockTimeoutMs,
+      ensureTable: ensureSchema,
+      ...(options.credentialsTable ? { table: options.credentialsTable } : {}),
+    });
+  /** For logins that are not complete. Their keys are unique everywhere. */
+  const pendingLogins = createStore();
   /** The account and workload of each run that holds a lease now. */
   const leaseOfRun = new Map<
     string,
     { accountId: string; workload: W | undefined }
   >();
-  const excludedUntil = new Map<string, number>();
-  const quotaWrittenAt = new Map<string, number>();
 
   type Limiter = ReturnType<typeof createAccountLimiter<W>> & {
     /** The account's own limits that it applies. */
     own: string;
   };
-  const limiters = new Map<string, Limiter>();
+  /** What this process knows about the accounts of one home, by account id. */
+  interface Home {
+    limiters: Map<string, Limiter>;
+    inFlight: Map<string, number>;
+    excludedUntil: Map<string, number>;
+    quotaWrittenAt: Map<string, number>;
+  }
+  const homes = new Map<string, Home>();
+  const stores = new Map<string, ReturnType<typeof createStore>>();
+  /**
+   * Only by the table of the logins. A store can have a login that it could not
+   * save, which must stay in use when the other tables are new.
+   */
+  const storeOf = ({ loginHome }: Pick<LocatedAccountRow, 'loginHome'>) => {
+    const store = stores.get(loginHome) ?? createStore();
+    stores.set(loginHome, store);
+    return store;
+  };
+  /**
+   * Accounts of different homes can have the same id, for example when each
+   * tenant has a copy of one schema. They must not share a login or a queue.
+   */
+  const homeOf = ({ home }: Pick<LocatedAccountRow, 'home'>): Home => {
+    let known = homes.get(home);
+    if (!known) {
+      known = {
+        limiters: new Map(),
+        inFlight: new Map(),
+        excludedUntil: new Map(),
+        quotaWrittenAt: new Map(),
+      };
+      homes.set(home, known);
+    }
+    return known;
+  };
   /** The account's limiter, made again when its own limits changed. */
   const limiterOf = (
-    row: Pick<AccountRow, 'id' | 'maxConcurrent' | 'requestsPerMinute'>,
+    row: Pick<
+      LocatedAccountRow,
+      'id' | 'home' | 'maxConcurrent' | 'requestsPerMinute'
+    >,
   ): Limiter | undefined => {
     if (!limits) return undefined;
+    const { limiters } = homeOf(row);
     const own = JSON.stringify([row.maxConcurrent, row.requestsPerMinute]);
     let limiter = limiters.get(row.id);
     if (limiter?.own !== own) {
@@ -395,17 +442,18 @@ export function createAccounts<W extends string = string>(
     }
   };
   const leaseLimiterOf = (
-    row: AccountRow,
+    row: LocatedAccountRow,
   ): ConcurrencyLimiter<W> | undefined => {
     const first = limiterOf(row);
     if (!first) return undefined;
-    const current = () => limiters.get(row.id) ?? first;
+    const current = () => homeOf(row).limiters.get(row.id) ?? first;
     return createLeaseLimiter({
       name: first.name,
       workloads: first.workloads,
       validateWorkload: workload => first.validateWorkload?.(workload),
       ownLimits: () => db.ownLimits(row.id),
-      limiterOf: own => limiterOf({ id: row.id, ...own }) ?? current(),
+      limiterOf: own =>
+        limiterOf({ id: row.id, home: row.home, ...own }) ?? current(),
       latest: current,
     });
   };
@@ -415,7 +463,7 @@ export function createAccounts<W extends string = string>(
     return provider;
   };
 
-  const find = async (accountId: string): Promise<AccountRow> => {
+  const find = async (accountId: string): Promise<LocatedAccountRow> => {
     const [row] = await db.accounts(accountId);
     if (!row) throw new AccountNotFoundError(accountId);
     return row;
@@ -565,7 +613,7 @@ export function createAccounts<W extends string = string>(
     announcing?: AnnounceOptions,
   ) => {
     const row = await find(accountId);
-    const stored = await store.withLock(keyOf(accountId), current =>
+    const stored = await storeOf(row).withLock(keyOf(accountId), current =>
       Promise.resolve({ result: oauthOf(current, row.provider)?.refresh }),
     );
     if (stored !== refused) return;
@@ -588,7 +636,7 @@ export function createAccounts<W extends string = string>(
    * Runs on each account now: known in this process, or in all of them.
    */
   const demandsOf = async (
-    rows: readonly AccountRow[],
+    rows: readonly LocatedAccountRow[],
   ): Promise<Map<string, number>> => {
     const shared =
       limits && rows.length > 0
@@ -599,7 +647,10 @@ export function createAccounts<W extends string = string>(
     return new Map(
       rows.map(row => [
         row.id,
-        Math.max(inFlight.get(row.id) ?? 0, shared?.get(keyOf(row.id)) ?? 0),
+        Math.max(
+          homeOf(row).inFlight.get(row.id) ?? 0,
+          shared?.get(keyOf(row.id)) ?? 0,
+        ),
       ]),
     );
   };
@@ -625,7 +676,7 @@ export function createAccounts<W extends string = string>(
     const candidates = rows.filter(
       row =>
         !triedKeys.includes(keyOf(row.id)) &&
-        (excludedUntil.get(row.id) ?? 0) <= now &&
+        (homeOf(row).excludedUntil.get(row.id) ?? 0) <= now &&
         isUsable({ ...row, unreadableAt: null }),
     );
     // Waiting for a slot of the parent's account is the purpose, so it
@@ -669,7 +720,7 @@ export function createAccounts<W extends string = string>(
    * Returns `undefined` when the account was removed since it was read.
    */
   const countedLease = async (
-    row: AccountRow,
+    row: LocatedAccountRow,
     provider: AccountProvider,
     workload: W | undefined,
     request: CredentialLeaseRequest,
@@ -686,13 +737,15 @@ export function createAccounts<W extends string = string>(
   };
 
   const lend = (
-    row: AccountRow,
+    row: LocatedAccountRow,
     provider: AccountProvider,
     workload: W | undefined,
     request: CredentialLeaseRequest,
     isCounted: boolean,
   ) => {
     const key = keyOf(row.id);
+    const store = storeOf(row);
+    const { inFlight, excludedUntil, quotaWrittenAt } = homeOf(row);
     let accessToken: string | undefined;
     let writes: Promise<unknown> = Promise.resolve();
     /** `onResponse` saw a `429`, so a failure of the run for it is the same one. */
@@ -814,12 +867,12 @@ export function createAccounts<W extends string = string>(
    * refresh token that this call worked with.
    */
   const currentLogin = async (
-    row: AccountRow,
+    row: LocatedAccountRow,
     provider: AccountProvider,
     seen: { refresh?: string | undefined },
     refusedAccess?: string,
   ): Promise<OAuthCredential> => {
-    const { credential, isRefreshed } = await store.withLock(
+    const { credential, isRefreshed } = await storeOf(row).withLock(
       keyOf(row.id),
       async current => {
         const stored = oauthOf(current, provider.id);
@@ -856,7 +909,7 @@ export function createAccounts<W extends string = string>(
    * out.
    */
   const confirmLogin = async (
-    row: AccountRow,
+    row: LocatedAccountRow,
     provider: AccountProvider,
     accessToken: string | undefined,
   ): Promise<void> => {
@@ -870,7 +923,7 @@ export function createAccounts<W extends string = string>(
   };
 
   const checkAccount = async (
-    row: AccountRow,
+    row: LocatedAccountRow,
     options: CheckAccountOptions = {},
   ): Promise<void> => {
     const { inTurn = runNow, loginInTurn = runNow, onRequestError } = options;
@@ -907,7 +960,7 @@ export function createAccounts<W extends string = string>(
 
   /** Saves why a check failed. Throws `error` unless it is a state to show. */
   const recordFailure = async (
-    row: AccountRow,
+    row: LocatedAccountRow,
     error: unknown,
     refused: string | undefined,
     announcing: AnnounceOptions,
@@ -937,7 +990,7 @@ export function createAccounts<W extends string = string>(
    * a login that never answers does not block the next check.
    */
   const checkPool = async (
-    pool: readonly AccountRow[],
+    pool: readonly LocatedAccountRow[],
     errors: Map<string, unknown>,
     turns: Turns,
   ): Promise<void> => {
@@ -1020,7 +1073,7 @@ export function createAccounts<W extends string = string>(
   const check = async (): Promise<CheckResult> => {
     const rows = await db.accounts();
     /** The enabled accounts of each provider. */
-    const pools = new Map<string, AccountRow[]>();
+    const pools = new Map<string, LocatedAccountRow[]>();
     for (const row of rows) {
       if (row.disabledAt) continue;
       pools.set(row.provider, [...(pools.get(row.provider) ?? []), row]);
@@ -1061,16 +1114,18 @@ export function createAccounts<W extends string = string>(
    * removed since it was read: the login must not outlive the account.
    */
   const reconnect = async (
-    row: AccountRow,
+    row: LocatedAccountRow,
     blob: AuthBlob,
     plan: string | null,
   ) => {
-    await store.replace(keyOf(row.id), blob, { overwriteUnreadable: true });
+    await storeOf(row).replace(keyOf(row.id), blob, {
+      overwriteUnreadable: true,
+    });
     if (!(await db.setReconnected(row.id, plan))) {
       await db.deleteCredentials(keyOf(row.id));
       return false;
     }
-    excludedUntil.delete(row.id);
+    homeOf(row).excludedUntil.delete(row.id);
     return true;
   };
 
@@ -1114,6 +1169,8 @@ export function createAccounts<W extends string = string>(
   ): Promise<string | undefined> => {
     const accountId = randomUUID();
     await db.setAdding(accountId);
+    // The runs of this process then have the login, also in an outage.
+    const store = storeOf({ loginHome: await db.loginHome() });
     await store.replace(keyOf(accountId), blob);
     const isAdded = await db
       .addAccount({ id: accountId, ...account })
@@ -1219,7 +1276,7 @@ export function createAccounts<W extends string = string>(
       next?: PendingLogin;
     },
   ): Promise<T> =>
-    store.withLock(loginKeyOf(loginId), current => {
+    pendingLogins.withLock(loginKeyOf(loginId), current => {
       const stored = current?.login;
       const { result, next } = fn(
         stored?.type === 'api_key' && stored.key !== undefined

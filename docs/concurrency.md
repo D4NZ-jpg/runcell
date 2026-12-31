@@ -355,6 +355,11 @@ workers have the option, a new run can therefore wait without a limit. If you
 cannot accept that, use a new `name` for the workers with the new order. The old
 and the new name then each allow `maxConcurrent` requests during the deploy.
 
+If your pool chooses a tenant's database or schema for each call, for example by
+the async context, create one limiter for each tenant. Requests on one limiter
+object share their database calls, so with one object for all tenants, requests
+use the slots of another tenant or fail with "Queue entry disappeared".
+
 ### Change the limits
 
 All workers that share a name must use the same limits. The first worker
