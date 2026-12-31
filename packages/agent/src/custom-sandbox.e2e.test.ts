@@ -419,7 +419,7 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
       const open: SandboxProvider['createSession'] = async options => {
         signals.push(options?.abortSignal);
         abort.abort(stop);
-        return provider.createSession({ sessionId: 'mine' });
+        return provider.createSession({ sessionId: 'custom-sandbox' });
       };
       const agent = createAgent({
         model: 'fake/model',
@@ -436,7 +436,9 @@ describe('custom sandbox providers (end to end)', { timeout: 30_000 }, () => {
             provider: { ...provider, [method]: open },
           },
           signal: abort.signal,
-          ...(method === 'resumeSession' ? { thread, sessionId: 'mine' } : {}),
+          ...(method === 'resumeSession'
+            ? { thread, sessionId: 'custom-sandbox' }
+            : {}),
         }),
       ).rejects.toMatchObject({ cause: stop });
       expect(signals.map(signal => signal?.aborted)).toEqual([true]);
