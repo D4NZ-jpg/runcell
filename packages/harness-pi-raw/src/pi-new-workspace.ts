@@ -24,13 +24,61 @@ export interface PiNewWorkspace {
     abortSignal: AbortSignal | undefined,
   ) => Promise<void>;
   /**
+   * Called before a `read` of the file at `path` of `files`. Returns its content
+   * as long as nothing has started the sandbox: the workspace then holds exactly
+   * `files`, and the read does not call `waitForSandbox`. The sandbox gets the
+   * same content if it starts later.
+   */
+  readonly claimHostRead: (
+    toolCallId: string,
+    path: string,
+  ) => string | Uint8Array | undefined;
+  /**
    * Called when the model begins to write a call to a builtin tool, so that the
-   * sandbox can start before the call is complete. Not called when an extension
-   * could still block the call.
+   * sandbox can start before the call is complete. For a `read` that `files`
+   * could answer, called once its path is known and is not one of them. Not
+   * called when an extension could still block the call.
    */
   readonly expectSandbox?: () => void;
   /** Takes the Pi journal, which then does not go through the sandbox. */
   readonly saveJournal: (journal: Uint8Array) => void;
+}
+
+export interface PiSeededFiles {
+  readonly isEmpty: boolean;
+  /**
+   * The path in `files` of the file that a tool calls `inputPath`. Knows only
+   * that path and the same one below the working directory: what another
+   * spelling names is for the sandbox to say.
+   */
+  find(inputPath: unknown): string | undefined;
+}
+
+export function createPiSeededFiles(
+  files: Iterable<{ readonly path: string }>,
+  sandboxWorkDir: string,
+): PiSeededFiles {
+  const paths = new Set(Array.from(files, file => file.path));
+  // No sandbox can hold a file below another file, so it has to refuse them.
+  if ([...paths].some(path => isBelowAny(path, paths))) paths.clear();
+  const prefix = `${sandboxWorkDir}/`;
+  return {
+    isEmpty: paths.size === 0,
+    find(inputPath) {
+      if (typeof inputPath !== 'string') return undefined;
+      const path = inputPath.startsWith(prefix)
+        ? inputPath.slice(prefix.length)
+        : inputPath;
+      return paths.has(path) ? path : undefined;
+    },
+  };
+}
+
+function isBelowAny(path: string, files: ReadonlySet<string>): boolean {
+  for (let at = path.indexOf('/'); at !== -1; at = path.indexOf('/', at + 1)) {
+    if (files.has(path.slice(0, at))) return true;
+  }
+  return false;
 }
 
 /** Do for a new workspace what the first mirror sync does for a live one. */
