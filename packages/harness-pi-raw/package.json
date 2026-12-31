@@ -34,10 +34,10 @@
     }
   },
   "dependencies": {
-    "@ai-sdk/harness": "2.0.14",
+    "@ai-sdk/harness": "2.0.17",
     "@ai-sdk/provider-utils": "5.0.99",
-    "@earendil-works/pi-coding-agent": "^1.11.0",
-    "typebox": "^1.4.12",
+    "@earendil-works/pi-coding-agent": "^1.12.0",
+    "typebox": "^1.4.13",
     "zod": "^3.25.76 || ^4.1.8"
   },
   "devDependencies": {
