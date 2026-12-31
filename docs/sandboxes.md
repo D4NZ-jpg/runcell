@@ -467,6 +467,52 @@ it; see [Events](./files-tools-events.md#events).
 number of runs on a handle. Both can call one session several times at once, also
 with a limit of 1.
 
+#### Create the sandbox only when a tool needs it
+
+By default every run calls `createSession` before the first model request, also
+when no tool uses the sandbox. If all sessions of your provider start in the same
+directory, state it:
+
+```ts
+await agent.run({
+  prompt,
+  sandbox: {
+    type: 'custom',
+    provider,
+    defaultWorkingDirectory: '/home/user', // What the session reports.
+  },
+});
+```
+
+runcell then sends the first model request at once and calls `createSession` when
+a tool first needs the sandbox, once per run. A run that only answers with text,
+submits a result, or uses your own `tools` never calls it. This saves money only
+if your backend bills per sandbox or for the time a sandbox exists. runcell cannot
+find out the directory itself: the model is told the path before the sandbox
+exists. To look it up, run `pwd` in a new sandbox or log
+`session.defaultWorkingDirectory`.
+
+Do not state the directory if one of these applies:
+
+- Your code relies on a `createSession` call for every run, for example to count
+  runs or to keep the session.
+- `createSession` puts files into the directory of the run
+  (`<directory>/pi-<sessionId>`), such as `AGENTS.md` or skills. The model would
+  not know them in its first request. Pass them as `files` instead.
+- You read the `files` of a run from the sandbox after the run. A run without a
+  sandbox tool does not write them.
+- Sessions start in different directories.
+
+If a session reports another directory than the stated one, the run rejects with a
+`TurnError` that names both, and runcell disposes the sandbox. A run without a
+sandbox tool does not notice.
+
+Runs with a `sessionId` ignore the setting, because your provider can return a
+sandbox that already has files. So does `createSandbox()`. For all other runs, the
+rules of [Vercel runs that do not wait](#vercel-sandbox) apply to a failed start,
+an abort, `timeoutMs` and a `thread`. A `thread` does not write its history to the
+sandbox in such runs.
+
 ### Workspace directory names
 
 Runs in `virtual` and `host` mode reuse the name of their workspace directory,

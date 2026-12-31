@@ -121,6 +121,7 @@ export function startSandbox({
   /** Do not wait for the first use. */
   eager: boolean;
   abortSignal: AbortSignal | undefined;
+  /** An error that this throws fails the start. */
   onWorkingDirectory: (directory: string) => void;
   /** Called at most once, before any operation sees the error. */
   onFailure: (error: unknown) => void;
