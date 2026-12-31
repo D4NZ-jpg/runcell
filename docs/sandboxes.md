@@ -294,26 +294,48 @@ With Vercel Sandbox 3, `image` selects an Ubuntu-based Managed Image. Legacy
 When neither is set, the current AI SDK adapter supplies `runtime: 'node24'`,
 which preserves the previous environment.
 
-A run does not wait for its Vercel sandbox to start. runcell sends the first
-model request while the sandbox is created and your `files` are written, and the
-first tool that uses the sandbox waits for both. The `timeout` of a `bash` call
-starts after that wait; `timeoutMs` of the run includes it. This needs the
-default working directory of the sandbox, which only Vercel knows. The first run
-with new sandbox settings in a process therefore still waits, and so does every
-run with a `sessionId`. It has these effects:
+runcell creates the Vercel sandbox when a tool first needs it, once per run. A
+run that only answers with text, submits a result, or uses your own `tools`
+creates none, and Vercel bills nothing for it. The first tool that uses the
+sandbox (`bash`, `read`, `write`, `edit`, `grep`, `find` or `ls`) waits until it
+is created and your `files` are written. The creation already starts when the
+model begins to write the call, unless a Pi extension has a `tool_call` hook,
+which could block it. The `timeout` of a `bash` call starts
+after that wait; `timeoutMs` of the run includes it.
+
+This needs the default working directory of the sandbox, which only Vercel
+knows. Two kinds of runs therefore create a sandbox before the first model
+request and wait for it, also when no tool uses it:
+
+- The first run with new sandbox settings in a process. If your deployment
+  starts a new process for each run, every run is such a run.
+- Every run with a `sessionId`.
+
+If most of your runs start with a sandbox tool, set `eagerStart: true`:
+
+```ts
+sandbox: { type: 'vercel', eagerStart: true },
+```
+
+runcell then creates the sandbox at the start of each run, while the model
+answers. The first tool waits less, but every run pays for a sandbox.
+
+In all runs that do not wait before the first request:
 
 - If the sandbox does not start, runcell stops the turn and the run rejects with
-  a `TurnError` whose `cause` is the sandbox error. By then the first model
-  request may have been sent, and tools that do not use the sandbox may have
-  run. Tools that are still running get an aborted `abortSignal`, and agents
-  that they started are cancelled. A `thread` keeps the prompt and the tool
-  calls with their results, so a retry on it knows what has run. Without any
-  tool call it stays as it was. A run that waited rejects with the sandbox error
-  itself, before any request.
+  a `TurnError` whose `cause` is the sandbox error. By then the run may have
+  sent model requests and produced text, and tools that do not use the sandbox
+  may have run. Tools that are still running get an aborted `abortSignal`, and
+  agents that they started are cancelled. A `thread` keeps the prompt and the
+  tool calls with their results, so a retry on it knows what has run. Without
+  any tool call it stays as it was. A run that waited rejects with the sandbox
+  error itself, before any request. A run that never needs the sandbox does not
+  notice that it could not start.
 - An answer that finished before the sandbox failed is still returned, and a
   `thread` keeps the whole turn.
-- A run that ends before any tool needed the sandbox does not finish writing its
-  `files`. Nothing could read them any more.
+- A run that ends before any tool needed the sandbox does not write its `files`,
+  or with `eagerStart` does not finish writing them. Nothing could read them any
+  more.
 - After an abort or `timeoutMs`, the run does not wait for a sandbox that is
   still being created or set up. runcell destroys it once it exists and its work
   directory is made, or at most 5 seconds after it exists. Keep the process
@@ -326,7 +348,8 @@ run with a `sessionId`. It has these effects:
   sandbox did not run, but `onToolCall` has reported them and `tool_call` hooks
   of Pi extensions have seen them. Both can happen again after the restart, so a
   hook with side effects must expect two calls. If the run already
-  produced text or ran another tool, it rejects with a `TurnError` instead.
+  produced text or ran another tool, it rejects with a `TurnError` instead. The
+  next run uses the new directory.
 
 #### Snapshots in your Vercel account
 

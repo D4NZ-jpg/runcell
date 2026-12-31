@@ -195,6 +195,12 @@ describe('resolveSandboxConfig', () => {
     expect(config).not.toMatchObject({ token: 'test' });
   });
 
+  it('rejects a vercel eagerStart that is not a boolean', () => {
+    expect(() =>
+      resolveSandboxConfig({ type: 'vercel', eagerStart: 'yes' }),
+    ).toThrow(InvalidOptionError);
+  });
+
   it('rejects pre-created vercel sandboxes', () => {
     expect(() => resolveSandboxConfig({ type: 'vercel', sandbox: {} })).toThrow(
       InvalidOptionError,
@@ -978,6 +984,7 @@ describe('vercel sandbox provider', () => {
         ports: [3000],
         timeout: 60_000,
         name: 'legacy-template-name',
+        eagerStart: true,
         teamId: 'team_1',
       });
 
@@ -987,6 +994,7 @@ describe('vercel sandbox provider', () => {
       ).resolves.toBe(mockSession);
       // `name` named the legacy bootstrap template; it must not become the
       // live sandbox name, which follows the legacy session naming instead.
+      // `eagerStart` is a setting of runcell.
       expect(createVercelNetworkSandboxSession).toHaveBeenCalledWith({
         ...environment,
         ports: [3000],

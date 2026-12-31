@@ -39,7 +39,12 @@ import {
   engineObservation,
   type PiEngineEvent,
 } from './pi-telemetry';
-import { getPiTerminalError, parseNativeEvent } from './pi-events';
+import {
+  getPiTerminalError,
+  parseNativeEvent,
+  streamedToolName,
+  type PiSessionEvent,
+} from './pi-events';
 import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
 import type { PiFileMutations } from './pi-file-mutations';
@@ -987,6 +992,12 @@ export async function createPiSession(
    */
   let mirrorFresh = true;
   /*
+   * Whether anything can have changed the workspace in the sandbox. Until a
+   * builtin tool runs, a new one holds what the mirror got from the host, and a
+   * sync would only make the sandbox start for nothing.
+   */
+  let sandboxUsed = newWorkspace === undefined;
+  /*
    * Set by `doSuspendTurn` before it aborts the in-flight host turn at a slice
    * boundary. The turn's catch settles silently when this is set, so the stream
    * closes cleanly (no spurious `error` chunk) — the next slice rerun-continues
@@ -1195,6 +1206,9 @@ export async function createPiSession(
             pi,
           }),
           newWorkspace,
+          () => {
+            sandboxUsed = true;
+          },
         ),
       ),
       ...userTools.map(spec =>
@@ -1318,6 +1332,9 @@ export async function createPiSession(
       if (!translatorState) return;
       const event = parseNativeEvent(rawEvent);
       if (!event) return;
+      if (newWorkspace?.expectSandbox && callsBuiltinTool(event)) {
+        newWorkspace.expectSandbox();
+      }
       if (event.type === 'tool_execution_end' && event.toolCallId) {
         dropUnusedEarlyToolResult(event.toolCallId);
       }
@@ -1351,6 +1368,17 @@ export async function createPiSession(
         failDuplicateToolCall(event.toolCallId);
       }
     });
+  }
+
+  /** Whether the model is writing a builtin call that no extension can block. */
+  function callsBuiltinTool(event: PiSessionEvent): boolean {
+    const name = streamedToolName(event);
+    return (
+      PI_NATIVE_BUILTIN_NAMES.some(builtin => builtin === name) &&
+      !resourceLoader
+        .getExtensions()
+        .extensions.some(({ handlers }) => handlers.get('tool_call')?.length)
+    );
   }
 
   /** Whether `model` gains from real turns and no extension code can miss them. */
@@ -1430,7 +1458,7 @@ export async function createPiSession(
 
     if (mirrorFresh) {
       mirrorFresh = false;
-    } else {
+    } else if (sandboxUsed) {
       await syncHostWorkspace();
     }
     const { mirrorVersion } = hostRootState;
@@ -2146,11 +2174,13 @@ function readImageToolResult(
 function waitForSandboxFirst(
   definition: ToolDefinition,
   newWorkspace: PiNewWorkspace | undefined,
+  onUse: () => void,
 ): ToolDefinition {
   if (!newWorkspace) return definition;
   return {
     ...definition,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
+      onUse();
       await newWorkspace.waitForSandbox(toolCallId, signal);
       return definition.execute(toolCallId, params, signal, onUpdate, ctx);
     },
