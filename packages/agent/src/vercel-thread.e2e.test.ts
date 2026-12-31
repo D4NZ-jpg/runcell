@@ -234,7 +234,7 @@ function nameConflict(status: number, name: string) {
 }
 
 function describeSandbox({ name, sessionId }: FakeSandbox) {
-  const times = { createdAt: 1, updatedAt: 1 };
+  const times = { createdAt: Date.now(), updatedAt: Date.now() };
   return {
     sandbox: {
       name,

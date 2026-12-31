@@ -81,6 +81,8 @@ export interface StartingSandbox {
   readonly creator: HarnessAgentSandboxCreator;
   /** The first error of the creation or the setup. */
   readonly failure: { error: unknown } | undefined;
+  /** Whether the creation of the sandbox has begun, or is about to. */
+  readonly isStarted: boolean;
   /** Take the session that the harness made with `creator`. */
   attach(session: Experimental_SandboxSession): void;
   /** Create and set up the sandbox now. Only the first call has an effect. */
@@ -120,6 +122,7 @@ export function startSandbox({
   /** Do not wait for the first use. */
   eager: boolean;
   abortSignal: AbortSignal | undefined;
+  /** An error that this throws fails the start. */
   onWorkingDirectory: (directory: string) => void;
   /** Called at most once, before any operation sees the error. */
   onFailure: (error: unknown) => void;
@@ -199,6 +202,9 @@ export function startSandbox({
     },
     get failure() {
       return failure;
+    },
+    get isStarted() {
+      return isStarted || created !== undefined;
     },
     attach(session) {
       attached = session;

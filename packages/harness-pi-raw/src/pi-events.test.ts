@@ -3,7 +3,7 @@ import {
   extractAssistantText,
   getPiTerminalError,
   parseNativeEvent,
-  streamedToolName,
+  streamedToolCall,
 } from './pi-events';
 
 describe('parseNativeEvent', () => {
@@ -24,26 +24,38 @@ describe('parseNativeEvent', () => {
   });
 });
 
-describe('streamedToolName', () => {
+describe('streamedToolCall', () => {
   const update = (type: string, contentIndex: number) => ({
     type: 'message_update',
     assistantMessageEvent: { type, contentIndex },
     message: {
       role: 'assistant',
-      content: [{ type: 'text', text: 'x' }, { type: 'toolCall', name: 'bash' }],
+      content: [
+        { type: 'text', text: 'x' },
+        { type: 'toolCall', name: 'read', arguments: { file_path: 'a' } },
+      ],
     },
   });
 
-  it('names the tool of a call that is being written', () => {
-    expect(streamedToolName(update('toolcall_start', 1))).toBe('bash');
-    expect(streamedToolName(update('toolcall_delta', 1))).toBe('bash');
+  it('returns the call that is being written', () => {
+    const call = { name: 'read', arguments: { file_path: 'a' } };
+    for (const type of ['toolcall_start', 'toolcall_delta']) {
+      expect(streamedToolCall(update(type, 1))).toEqual({
+        ...call,
+        isComplete: false,
+      });
+    }
+    expect(streamedToolCall(update('toolcall_end', 1))).toEqual({
+      ...call,
+      isComplete: true,
+    });
   });
 
   it('ignores text, unknown parts and other events', () => {
-    expect(streamedToolName(update('text_delta', 1))).toBeUndefined();
-    expect(streamedToolName(update('toolcall_start', 0))).toBeUndefined();
-    expect(streamedToolName(update('toolcall_start', 7))).toBeUndefined();
-    expect(streamedToolName({ type: 'tool_execution_start' })).toBeUndefined();
+    expect(streamedToolCall(update('text_delta', 1))).toBeUndefined();
+    expect(streamedToolCall(update('toolcall_start', 0))).toBeUndefined();
+    expect(streamedToolCall(update('toolcall_start', 7))).toBeUndefined();
+    expect(streamedToolCall({ type: 'tool_execution_start' })).toBeUndefined();
   });
 });
 
