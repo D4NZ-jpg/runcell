@@ -54,6 +54,34 @@ export function parseNativeEvent(raw: unknown): PiSessionEvent | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
+/** The tool call that the model is writing in this event. */
+export function streamedToolCall(event: PiSessionEvent):
+  | {
+      name: string;
+      /** Partial until `isComplete`. */
+      arguments: unknown;
+      isComplete: boolean;
+    }
+  | undefined {
+  const update = event.assistantMessageEvent;
+  if (
+    event.type !== 'message_update' ||
+    !update?.type?.startsWith('toolcall_') ||
+    typeof update.contentIndex !== 'number' ||
+    !Array.isArray(event.message?.content)
+  ) {
+    return undefined;
+  }
+  const call = event.message.content[update.contentIndex] as
+    { name?: unknown; arguments?: unknown } | undefined;
+  if (typeof call?.name !== 'string') return undefined;
+  return {
+    name: call.name,
+    arguments: call.arguments,
+    isComplete: update.type === 'toolcall_end',
+  };
+}
+
 /**
  * Detect whether a Pi event signals a terminal error for the current turn.
  * Returns the error message if so. Mirrors the original adapter's

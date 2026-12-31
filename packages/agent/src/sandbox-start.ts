@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { HarnessV1NetworkSandboxSession } from '@ai-sdk/harness';
 import type { HarnessAgentSandboxCreator } from '@ai-sdk/harness/agent';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
+import { unlessAborted } from './abort.js';
 import { disposeSandboxSession } from './sandbox-handle.js';
 import type { SandboxProvider, VercelSandboxOption } from './sandbox.js';
 
@@ -21,6 +22,7 @@ export class WorkingDirectoryChangedError extends Error {
 
 /** Settings that cannot change which directory a Vercel sandbox starts in. */
 const UNRELATED_VERCEL_SETTINGS = new Set([
+  'eagerStart',
   'env',
   'fetch',
   'name',
@@ -73,37 +75,43 @@ export function rememberWorkingDirectory(key: string, directory: string): void {
   }
 }
 
-/** A sandbox that starts while the run already asks the model. */
+/** A sandbox that the run asks the model without. It starts at its first use. */
 export interface StartingSandbox {
   /** Every operation of the session it creates waits for the sandbox. */
   readonly creator: HarnessAgentSandboxCreator;
   /** The first error of the creation or the setup. */
   readonly failure: { error: unknown } | undefined;
-  /** Set up the sandbox now, not at the first operation of `session`. */
-  prepare(session: Experimental_SandboxSession): void;
+  /** Whether the creation of the sandbox has begun, or is about to. */
+  readonly isStarted: boolean;
+  /** Take the session that the harness made with `creator`. */
+  attach(session: Experimental_SandboxSession): void;
+  /** Create and set up the sandbox now. Only the first call has an effect. */
+  start(): void;
   /** Run the part of the setup that writes the files of the run. */
   setUp(write: (abortSignal: AbortSignal) => Promise<void>): Promise<void>;
   /**
-   * Resolves when the setup is done, failed, or the run was aborted. Rejects
-   * when `abortSignal` aborts first.
+   * Start the sandbox if nothing has yet. Resolves when the setup is done,
+   * failed, or the run was aborted. Rejects when `abortSignal` aborts first.
    */
   settled(abortSignal: AbortSignal | undefined): Promise<void>;
   /**
-   * Destroy the sandbox. After an abort this does not wait for a creation or a
+   * Destroy the sandbox, if one was started. After an abort this does not wait for a creation or a
    * setup that is still running: the sandbox is destroyed once they end.
    */
   dispose(): Promise<void>;
 }
 
 /**
- * Start creating a sandbox and return at once. The creation does not get the
- * abort signal: a cancelled request can still create a sandbox, and nothing
- * would know that it exists.
+ * Prepare a sandbox that is created once, at its first use, or at once with
+ * `eager`. The creation does not get the abort signal: a cancelled request can
+ * still create a sandbox, and nothing would know that it exists.
  */
 export function startSandbox({
   provider,
   sessionId,
   workingDirectory,
+  ownWorkDir,
+  eager,
   abortSignal,
   onWorkingDirectory,
   onFailure,
@@ -112,7 +120,18 @@ export function startSandbox({
   sessionId: string;
   /** What the sandbox is expected to report. */
   workingDirectory: string;
+  /**
+   * The work directory of the run, if runcell chose where it is. The sandbox
+   * may then report another default directory.
+   */
+  ownWorkDir: string | undefined;
+  /** Do not wait for the first use. */
+  eager: boolean;
   abortSignal: AbortSignal | undefined;
+  /**
+   * Called with the directory that the next run with these settings can use. An
+   * error that this throws fails the start.
+   */
   onWorkingDirectory: (directory: string) => void;
   /** Called at most once, before any operation sees the error. */
   onFailure: (error: unknown) => void;
@@ -132,24 +151,56 @@ export function startSandbox({
     onFailure(error);
   };
 
-  const created = (async () => provider.createSession({ sessionId }))();
-  let isCreating = true;
+  let created: Promise<HarnessV1NetworkSandboxSession> | undefined;
+  let isCreating = false;
+  const create = () => {
+    if (created) return created;
+    isCreating = true;
+    created = (async () => provider.createSession({ sessionId }))();
+    // Also observes a failed creation that nothing waits for.
+    created.then(
+      () => (isCreating = false),
+      () => (isCreating = false),
+    );
+    return created;
+  };
+  if (eager) void create();
+
+  let attached: Experimental_SandboxSession | undefined;
+  let isStarted = false;
   let isPreparing = false;
-  // Also observes a failed creation that nothing waits for.
-  created.then(
-    () => (isCreating = false),
-    () => (isCreating = false),
-  );
+  const start = () => {
+    if (isStarted || !attached || setupSignal.aborted) return;
+    isStarted = true;
+    isPreparing = true;
+    // The harness has no call for this. A cancelled command waits for the
+    // setup like any other and is then rejected without a request.
+    prepared = Promise.resolve(
+      attached.run({ command: 'true', abortSignal: AbortSignal.abort() }),
+    ).then(
+      () => (isPreparing = false),
+      (error: unknown) => {
+        isPreparing = false;
+        if (!isSetUp) fail(error);
+      },
+    );
+  };
 
   const createSandboxSession =
     async (): Promise<HarnessV1NetworkSandboxSession> => {
       try {
-        const session = await unlessAborted(created, setupSignal);
+        // A tool can outlive its run, which must not create a sandbox then.
+        setupSignal.throwIfAborted();
+        const session = await unlessAborted(create(), setupSignal);
         const actual = session.defaultWorkingDirectory;
-        onWorkingDirectory(actual);
-        if (actual !== workingDirectory) {
+        if (
+          actual !== workingDirectory &&
+          !(ownWorkDir && (await makeWorkDir(session, ownWorkDir)))
+        ) {
+          onWorkingDirectory(actual);
           throw new WorkingDirectoryChangedError(workingDirectory, actual);
         }
+        onWorkingDirectory(workingDirectory);
         return session;
       } catch (error) {
         fail(error);
@@ -165,20 +216,14 @@ export function startSandbox({
     get failure() {
       return failure;
     },
-    prepare(session) {
-      // The harness has no call for this. A cancelled command waits for the
-      // setup like any other and is then rejected without a request.
-      isPreparing = true;
-      prepared = Promise.resolve(
-        session.run({ command: 'true', abortSignal: AbortSignal.abort() }),
-      ).then(
-        () => (isPreparing = false),
-        (error: unknown) => {
-          isPreparing = false;
-          if (!isSetUp) fail(error);
-        },
-      );
+    get isStarted() {
+      return isStarted || created !== undefined;
     },
+    attach(session) {
+      attached = session;
+      if (eager) start();
+    },
+    start,
     async setUp(write) {
       if (failure) throw failure.error;
       try {
@@ -190,19 +235,23 @@ export function startSandbox({
       }
     },
     async settled(abortSignal) {
+      abortSignal?.throwIfAborted();
+      start();
       await (abortSignal ? unlessAborted(prepared, abortSignal) : prepared);
     },
     async dispose() {
       runEnd.abort(new Error('The run is over.'));
+      if (!created) return;
+      const creation = created;
       const stopWaiting = abortSignal ?? new AbortController().signal;
-      const started = created.then(async () => {
+      const started = creation.then(async () => {
         // The harness makes the work directory without a signal, and Vercel
         // starts a stopped sandbox again for a command that it interrupts.
         const limit = AbortSignal.timeout(SETUP_END_LIMIT_MS);
         await unlessAborted(prepared, limit).catch(() => undefined);
       });
       const destroyed = started.then(async () => {
-        await disposeSandboxSession(await created);
+        await disposeSandboxSession(await creation);
       });
       destroyed.catch(() => undefined);
       if (isCreating || isPreparing) await unlessAborted(started, stopWaiting);
@@ -211,22 +260,17 @@ export function startSandbox({
   };
 }
 
-/** Wait for `promise`, or reject with the reason once `signal` aborts. */
-async function unlessAborted<T>(
-  promise: Promise<T>,
-  signal: AbortSignal,
-): Promise<T> {
-  signal.throwIfAborted();
-  let onAbort!: () => void;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      reject(signal.reason as Error);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
+/** Make a directory outside the default one. Resolves to whether it is usable. */
+async function makeWorkDir(
+  session: HarnessV1NetworkSandboxSession,
+  workDir: string,
+): Promise<boolean> {
+  const { exitCode } = await session.run({
+    command:
+      '{ mkdir -p "$WORK_DIR" && [ -w "$WORK_DIR" ]; } 2>/dev/null || ' +
+      '{ sudo -n mkdir -p "$WORK_DIR" && ' +
+      'sudo -n chown "$(id -u):$(id -g)" "$WORK_DIR"; }',
+    env: { WORK_DIR: workDir },
   });
-  try {
-    return await Promise.race([promise, aborted]);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
+  return exitCode === 0;
 }

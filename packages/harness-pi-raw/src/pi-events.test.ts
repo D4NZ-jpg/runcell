@@ -3,6 +3,7 @@ import {
   extractAssistantText,
   getPiTerminalError,
   parseNativeEvent,
+  streamedToolCall,
 } from './pi-events';
 
 describe('parseNativeEvent', () => {
@@ -20,6 +21,41 @@ describe('parseNativeEvent', () => {
     expect(parseNativeEvent(null)).toBeUndefined();
     expect(parseNativeEvent({})).toBeUndefined();
     expect(parseNativeEvent({ type: 42 })).toBeUndefined();
+  });
+});
+
+describe('streamedToolCall', () => {
+  const update = (type: string, contentIndex: number) => ({
+    type: 'message_update',
+    assistantMessageEvent: { type, contentIndex },
+    message: {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'x' },
+        { type: 'toolCall', name: 'read', arguments: { file_path: 'a' } },
+      ],
+    },
+  });
+
+  it('returns the call that is being written', () => {
+    const call = { name: 'read', arguments: { file_path: 'a' } };
+    for (const type of ['toolcall_start', 'toolcall_delta']) {
+      expect(streamedToolCall(update(type, 1))).toEqual({
+        ...call,
+        isComplete: false,
+      });
+    }
+    expect(streamedToolCall(update('toolcall_end', 1))).toEqual({
+      ...call,
+      isComplete: true,
+    });
+  });
+
+  it('ignores text, unknown parts and other events', () => {
+    expect(streamedToolCall(update('text_delta', 1))).toBeUndefined();
+    expect(streamedToolCall(update('toolcall_start', 0))).toBeUndefined();
+    expect(streamedToolCall(update('toolcall_start', 7))).toBeUndefined();
+    expect(streamedToolCall({ type: 'tool_execution_start' })).toBeUndefined();
   });
 });
 

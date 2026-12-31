@@ -315,7 +315,10 @@ describe('names that are taken in the sandbox', () => {
       { type: 'host', rootDir: '/no/root', isolation: 'external' },
       ['/no/root/pi_workspace', '/workspace/pi_workspace'],
     ],
-    [{ type: 'vercel' }, ['/vercel/sandbox/pi_workspace']],
+    [
+      { type: 'vercel' },
+      ['/vercel/pi_workspace', '/vercel/sandbox/pi_workspace'],
+    ],
   ] as const)('looks for them on this host for %j', (config, paths) => {
     for (const existing of paths) {
       const exists = vi

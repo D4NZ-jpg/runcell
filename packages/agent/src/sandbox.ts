@@ -34,8 +34,10 @@ import { promisify } from 'node:util';
 import { InvalidOptionError } from './errors.js';
 
 const HOST_VIRTUAL_ROOT = '/workspace';
-/** Default working directory of a Vercel sandbox. */
-const VERCEL_ROOT = '/vercel/sandbox';
+/** The home directory of Vercel's managed images. */
+const VERCEL_HOME = '/vercel';
+/** Where the work directory of a run can be in a Vercel sandbox. */
+const VERCEL_ROOTS = [VERCEL_HOME, '/vercel/sandbox'];
 /** Images with another name come from a registry of the caller. */
 const VERCEL_MANAGED_IMAGES = 'vercel/sandbox/';
 
@@ -258,6 +260,12 @@ export interface VercelSandboxOption {
   timeout?: number;
   networkPolicy?: unknown;
   name?: string;
+  /**
+   * Create the sandbox when the run starts, not when a tool first needs it.
+   * Then a run whose first answer calls such a tool ends sooner, but every run
+   * pays for a sandbox. Default: `false`.
+   */
+  eagerStart?: boolean;
   [key: string]: unknown;
 }
 
@@ -271,6 +279,15 @@ export interface CustomSandboxOption {
    * model are not limited. Default: `1`.
    */
   maxConcurrentFileCalls?: number;
+  /**
+   * The absolute path that every session of `provider` reports as its
+   * `defaultWorkingDirectory`. With it, runcell calls `createSession` only when
+   * a tool first needs the sandbox. Do not set it if callers rely on a call for
+   * every run, or if new sessions already hold files that the model must know
+   * from the start. Runs with a `sessionId` and `createSandbox()` ignore it.
+   * Default: every run creates its sandbox first.
+   */
+  defaultWorkingDirectory?: string;
 }
 
 export type SandboxConfig =
@@ -352,11 +369,23 @@ export function resolveSandboxConfig(sandbox: unknown): SandboxConfig {
           'Custom sandbox "maxConcurrentFileCalls" must be a positive integer.',
         );
       }
+      const defaultWorkingDirectory = sandbox['defaultWorkingDirectory'];
+      if (
+        defaultWorkingDirectory !== undefined &&
+        !isAbsolutePosixPath(defaultWorkingDirectory)
+      ) {
+        throw new InvalidOptionError(
+          'Custom sandbox "defaultWorkingDirectory" must be an absolute POSIX path.',
+        );
+      }
       return {
         type: 'custom',
         provider,
         ...(maxConcurrentFileCalls !== undefined
           ? { maxConcurrentFileCalls }
+          : {}),
+        ...(defaultWorkingDirectory !== undefined
+          ? { defaultWorkingDirectory }
           : {}),
       };
     }
@@ -370,6 +399,11 @@ export function resolveSandboxConfig(sandbox: unknown): SandboxConfig {
 export interface FileCallLimits {
   reads: number;
   writes: number;
+  /**
+   * Set if one write call may take many files: the most that it takes. `bytes`
+   * counts their content. The archive also has their paths, and is compressed.
+   */
+  batch?: { files: number; bytes: number };
 }
 
 export function fileCallLimitsFor(config: SandboxConfig): FileCallLimits {
@@ -381,8 +415,16 @@ export function fileCallLimitsFor(config: SandboxConfig): FileCallLimits {
 
     // `@ai-sdk/sandbox-vercel` sends two requests per write, and the first of
     // them is not retried when the service answers 429. Reads are retried.
+    //
+    // Vercel documents no size limit for an upload. 4 MiB bounds what the
+    // parallel uploads hold in memory, and the number of files bounds the work
+    // of one request. After a 413 the files are sent one by one.
     case 'vercel':
-      return { reads: 16, writes: 4 };
+      return {
+        reads: 16,
+        writes: 4,
+        batch: { files: 1000, bytes: 4 * 1024 * 1024 },
+      };
 
     // The session contract does not promise that concurrent calls work.
     case 'custom': {
@@ -418,12 +460,40 @@ export function predictableWorkDirCheck(
 
     case 'vercel':
       return startsEmpty(config)
-        ? name => fs.existsSync(path.posix.join(VERCEL_ROOT, name))
+        ? name =>
+            VERCEL_ROOTS.some(root =>
+              fs.existsSync(path.posix.join(root, name)),
+            )
         : undefined;
 
     case 'custom':
       return undefined;
   }
+}
+
+/**
+ * The images of Vercel that make `/vercel`, give it to the user of the sandbox
+ * and let that user run `sudo` without a password. Not the `al-` tags, where
+ * root owns it. A digest does not say which of the two it is.
+ */
+const VERCEL_HOME_IMAGE =
+  /^vercel\/sandbox\/(?:universal|ubuntu|node|python|arch)(?::(?!al-)[\w.-]+)?$/;
+
+/**
+ * The directory in which runcell makes the work directory of a run without
+ * asking the sandbox for its default one, or nothing if only the sandbox can
+ * tell a directory that its user can write to. A `runtime` names an image with
+ * `/vercel` or one without, depending on the version of `@vercel/sandbox`.
+ */
+export function ownWorkingDirectory(
+  config: VercelSandboxOption,
+): string | undefined {
+  const { image = 'vercel/sandbox/universal', runtime } = config;
+  return startsEmpty(config) &&
+    runtime === undefined &&
+    VERCEL_HOME_IMAGE.test(image)
+    ? VERCEL_HOME
+    : undefined;
 }
 
 function startsEmpty(config: VercelSandboxOption): boolean {
@@ -456,6 +526,10 @@ export function createSandboxProvider(
   }
 }
 
+function isAbsolutePosixPath(value: unknown): value is string {
+  return typeof value === 'string' && path.posix.isAbsolute(value);
+}
+
 function isPositiveInteger(value: unknown): value is number {
   return Number.isInteger(value) && (value as number) > 0;
 }
@@ -466,6 +540,12 @@ function normalizeVercelSandboxConfig(
   // Spread, not keyed assignment: a `__proto__` key from JSON must stay an
   // own property instead of becoming the prototype.
   const { type: _type, ...settings } = input;
+  const { eagerStart } = settings;
+  if (eagerStart !== undefined && typeof eagerStart !== 'boolean') {
+    throw new InvalidOptionError(
+      'Vercel sandbox "eagerStart" must be a boolean.',
+    );
+  }
   return { ...settings, type: 'vercel' };
 }
 
@@ -533,15 +613,22 @@ class LazyVercelSandboxProvider implements SandboxProvider {
   }): Promise<HarnessV1NetworkSandboxSession> => {
     const vercel = await this.module();
     // `name` only named the bootstrap template in the legacy provider; runcell
-    // has no bootstrap, so it never reaches the live sandbox.
-    const { type: _type, name: _name, ...createSettings } = this.settings;
-    return vercel.createVercelNetworkSandboxSession({
+    // has no bootstrap, so it never reaches the live sandbox. `eagerStart` is
+    // a setting of runcell.
+    const {
+      type: _type,
+      name: _name,
+      eagerStart: _eagerStart,
+      ...createSettings
+    } = this.settings;
+    const session = await vercel.createVercelNetworkSandboxSession({
       ...createSettings,
       ...(options?.sessionId
         ? { sandboxId: vercelSandboxName(options.sessionId) }
         : {}),
       ...(options?.abortSignal ? { abortSignal: options.abortSignal } : {}),
     });
+    return this.withDestroy(session);
   };
 
   resumeSession = async (options: {
@@ -559,11 +646,12 @@ class LazyVercelSandboxProvider implements SandboxProvider {
       }
     }
     try {
-      return await vercel.resumeVercelNetworkSandboxSession({
+      const session = await vercel.resumeVercelNetworkSandboxSession({
         ...lookup,
         sandboxId: vercelSandboxName(options.sessionId),
         ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
       });
+      return this.withDestroy(session);
     } catch (error) {
       if (!isVercelNotFoundError(error)) throw error;
     }
@@ -574,10 +662,115 @@ class LazyVercelSandboxProvider implements SandboxProvider {
     return session;
   };
 
+  private withDestroy(
+    session: HarnessV1NetworkSandboxSession,
+  ): HarnessV1NetworkSandboxSession {
+    return keepsSnapshotOnStop(this.settings)
+      ? session
+      : destroyWithoutSnapshot(session);
+  }
+
   private module(): Promise<VercelSandboxModule> {
     this.modulePromise ??= loadVercelSandboxModule();
     return this.modulePromise;
   }
+}
+
+/**
+ * Whether the caller asked for the snapshot that Vercel writes when a sandbox
+ * stops. Vercel also writes it when none of these settings is there.
+ */
+function keepsSnapshotOnStop(settings: VercelSandboxOption): boolean {
+  const { persistent, snapshotExpiration, keepLastSnapshots } = settings;
+  if (persistent === false) return false;
+  return (
+    persistent !== undefined ||
+    snapshotExpiration !== undefined ||
+    keepLastSnapshots !== undefined
+  );
+}
+
+/** What runcell uses of the `Sandbox` class of `@vercel/sandbox`. */
+interface NativeVercelSandbox {
+  stop(): Promise<unknown>;
+  delete(): Promise<void>;
+}
+
+/**
+ * How long a deletion may take before runcell also stops the sandbox. Stopping
+ * and deleting a real sandbox took at most 2.4 s. A stop writes a snapshot, so
+ * the limit leaves time for the SDK to repeat a request that failed.
+ */
+const VERCEL_DELETE_LIMIT_MS = 15_000;
+
+/**
+ * Make `destroy` delete the sandbox while it runs. The adapter stops it first,
+ * and Vercel then writes a snapshot that outlives the sandbox and is billed.
+ *
+ * Snapshots of sessions that reached their timeout stay. The SDK can delete all
+ * snapshots of a sandbox, also one that the caller takes at that moment, or a
+ * single one, also if another sandbox still starts from it.
+ *
+ * `sandbox` is a protected member of the adapter's session. If another adapter
+ * version has none, `destroy` stays as it is.
+ */
+function destroyWithoutSnapshot(
+  session: HarnessV1NetworkSandboxSession,
+): HarnessV1NetworkSandboxSession {
+  const { sandbox } = session as { sandbox?: unknown };
+  if (!isNativeVercelSandbox(sandbox)) return session;
+
+  const destroy = async () => {
+    // A sandbox that keeps running is billed until its timeout.
+    let stopped: Promise<unknown> | undefined;
+    const stop = () => (stopped ??= sandbox.stop().catch(() => undefined));
+    const limit = setTimeout(() => void stop(), VERCEL_DELETE_LIMIT_MS);
+    try {
+      // Not cancelled at the limit: Vercel could still process the request, and
+      // then delete the next sandbox with this name.
+      await sandbox.delete();
+    } catch (error) {
+      await stop();
+      if (!isVercelRefusal(error)) throw error;
+      await sandbox.delete();
+    } finally {
+      // A stop that is still open does not matter once the sandbox is deleted.
+      clearTimeout(limit);
+    }
+  };
+  // Returns false, instead of throwing, for a read-only `destroy`.
+  Reflect.set(session, 'destroy', destroy);
+  return session;
+}
+
+function isNativeVercelSandbox(value: unknown): value is NativeVercelSandbox {
+  return (
+    isRecord(value) &&
+    typeof value['delete'] === 'function' &&
+    typeof value['stop'] === 'function'
+  );
+}
+
+/**
+ * Whether Vercel refused this request, so that another one after a stop can
+ * succeed. The SDK has already repeated the request after the other errors.
+ */
+function isVercelRefusal(error: unknown): boolean {
+  const status = vercelErrorStatus(error);
+  return (
+    status !== undefined &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 404 &&
+    status !== 429
+  );
+}
+
+function vercelErrorStatus(error: unknown): number | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const status = (error as { response?: { status?: unknown } }).response
+    ?.status;
+  return typeof status === 'number' ? status : undefined;
 }
 
 function vercelSandboxName(sessionId: string): string {
@@ -586,10 +779,7 @@ function vercelSandboxName(sessionId: string): string {
 
 /** The same test as in `Sandbox.getOrCreate` of `@vercel/sandbox`. */
 function isVercelNotFoundError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error as { response?: { status?: unknown } }).response?.status === 404
-  );
+  return vercelErrorStatus(error) === 404;
 }
 
 let warnedSandboxRecreated = false;

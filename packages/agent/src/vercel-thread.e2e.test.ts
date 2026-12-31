@@ -4,8 +4,10 @@
  * the model are fake: the API is a loopback server that keeps one in-memory
  * filesystem per sandbox name.
  */
+import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@local/harness-pi-raw';
@@ -24,6 +26,7 @@ import { createSandbox } from './sandbox-handle.js';
 import { createSandboxProvider, type SandboxProvider } from './sandbox.js';
 import { shellQuote } from './shell.js';
 import { createThread } from './thread.js';
+import type { RunOptionsBase } from './types.js';
 
 const SANDBOX_CWD = '/vercel/sandbox';
 const SANDBOX_NAME_PREFIX = 'ai-sdk-harness-session-';
@@ -231,7 +234,7 @@ function nameConflict(status: number, name: string) {
 }
 
 function describeSandbox({ name, sessionId }: FakeSandbox) {
-  const times = { createdAt: 1, updatedAt: 1 };
+  const times = { createdAt: Date.now(), updatedAt: Date.now() };
   return {
     sandbox: {
       name,
@@ -421,6 +424,15 @@ const VERCEL_SANDBOX = {
   teamId: 'team',
   projectId: 'project',
 } as const;
+/** Creates a sandbox for every run, also when its model calls no tool. */
+const EAGER_SANDBOX = { ...VERCEL_SANDBOX, eagerStart: true } as const;
+
+/** Settings whose working directory this process does not know yet. */
+const newSettings = () => ({
+  ...VERCEL_SANDBOX,
+  runtime: 'node24',
+  networkId: randomUUID(),
+});
 
 const echo = ({ prompt }: ModelRequest): Reply => ({ text: `re: ${prompt}` });
 
@@ -460,7 +472,7 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
   }
 
   it('creates a new sandbox for each turn and keeps the conversation', async () => {
-    const { agent, requests } = setup(echo);
+    const { agent, requests } = setup(echo, { sandbox: EAGER_SANDBOX });
     const thread = createThread();
     const ids: string[] = [];
     for (const prompt of ['one', 'two', 'three']) {
@@ -620,6 +632,106 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
     expect(api.lifecycle).toEqual(['GET mine']);
   });
 
+  describe('when a run is cancelled while it waits for its sandbox', () => {
+    const reason = new Error('caller cancelled');
+
+    /**
+     * Cancel a run when Vercel has the first `method` request, which stays
+     * unanswered until `release`. The run ends before that.
+     */
+    async function cancelDuring(
+      method: 'POST' | 'GET',
+      agent: ReturnType<typeof createAgent>,
+      options: Partial<RunOptionsBase>,
+    ) {
+      const controller = new AbortController();
+      let release!: () => void;
+      const held = new Promise<undefined>(resolve => {
+        release = () => {
+          resolve(undefined);
+        };
+      });
+      api.intercept = received => {
+        if (received !== method) return Promise.resolve(undefined);
+        api.intercept = undefined;
+        controller.abort(reason);
+        return held;
+      };
+      await expect(
+        agent.run({ prompt: 'go', signal: controller.signal, ...options }),
+      ).rejects.toBe(reason);
+      return release;
+    }
+
+    it('ends at once and deletes the sandbox later', async () => {
+      const { agent } = setup(echo, { sandbox: newSettings() });
+      const release = await cancelDuring('POST', agent, {});
+      expect(api.live.size).toBe(0);
+
+      release();
+      await vi.waitFor(() => {
+        expect(api.lifecycle).toHaveLength(2);
+        expect(api.live.size).toBe(0);
+      });
+      const id = api.lifecycle[0]?.replace('POST ', '');
+      expect(api.lifecycle).toEqual([`POST ${id}`, `DELETE ${id}`]);
+    });
+
+    it('deletes the sandbox after timeoutMs too', async () => {
+      const { agent } = setup(echo, { sandbox: newSettings() });
+      let release!: () => void;
+      api.intercept = method =>
+        method === 'POST'
+          ? new Promise(resolve => {
+              release = () => {
+                resolve(undefined);
+              };
+            })
+          : Promise.resolve(undefined);
+      await expect(
+        agent.run({ prompt: 'go', timeoutMs: 500 }),
+      ).rejects.toMatchObject({ name: 'TimeoutError' });
+
+      release();
+      await vi.waitFor(() => {
+        expect(api.lifecycle).toHaveLength(2);
+        expect(api.live.size).toBe(0);
+      });
+    });
+
+    it('leaves a sandbox with a sessionId, which others can use', async () => {
+      const { agent } = setup(echo);
+      const release = await cancelDuring('POST', agent, { sessionId: 'mine' });
+
+      release();
+      await sleep(300);
+      expect(api.lifecycle).toEqual(['POST mine']);
+    });
+
+    it.each([
+      ['its lookup finds', 'GET', true],
+      ['its creation collides with', 'POST', false],
+    ] as const)(
+      'never deletes a sandbox that %s',
+      async (_, method, isThread) => {
+        const { agent } = setup(echo);
+        const thread = createThread();
+        if (isThread) await agent.run({ prompt: 'one', thread });
+        await api.add(`${SANDBOX_NAME_PREFIX}mine`);
+        api.lifecycle.length = 0;
+        const release = await cancelDuring(method, agent, {
+          sessionId: 'mine',
+          ...(isThread ? { thread } : {}),
+        });
+
+        release();
+        await sleep(300);
+        expect(api.lifecycle).toEqual([`${method} mine`]);
+        expect(api.live.size).toBe(1);
+      },
+    );
+  });
+
   it.each([400, 409])(
     'keeps the sandbox of one run when a second run creates the same name and gets %i',
     async status => {
@@ -684,10 +796,12 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
   });
 
   it('repairs a later turn in the sandbox of that turn', async () => {
-    const { agent, requests } = setup(request =>
-      request.prompt.startsWith('Call submitResult now')
-        ? { tool: 'submitResult', arguments: { ok: true } }
-        : echo(request),
+    const { agent, requests } = setup(
+      request =>
+        request.prompt.startsWith('Call submitResult now')
+          ? { tool: 'submitResult', arguments: { ok: true } }
+          : echo(request),
+      { sandbox: EAGER_SANDBOX },
     );
     const thread = createThread();
     await agent.run({ prompt: 'one', thread });
@@ -716,6 +830,7 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
         return { error: '401 Unauthorized' };
       },
       {
+        sandbox: EAGER_SANDBOX,
         credentials: [
           { type: 'apiKeys', keys: { anthropic: 'first' } },
           { type: 'apiKeys', keys: { anthropic: 'second' } },

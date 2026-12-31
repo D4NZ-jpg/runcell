@@ -327,6 +327,15 @@ const SANDBOXES: [string, Naming, () => SandboxOption][] = [
     'new',
     () => ({ type: 'custom', provider: sharedFilesystemProvider() }),
   ],
+  [
+    'custom, with a stated directory',
+    'new',
+    () => ({
+      type: 'custom',
+      provider: sharedFilesystemProvider(),
+      defaultWorkingDirectory: '/home/user',
+    }),
+  ],
 ];
 
 const SANDBOX = '%s sandbox (%s directory)';

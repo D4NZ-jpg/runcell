@@ -19,6 +19,7 @@ import { createSandbox } from './sandbox-handle.js';
 import {
   createSandboxProvider,
   fileCallLimitsFor,
+  ownWorkingDirectory,
   readProcParents,
   resolveSandboxConfig,
   type HostSandboxOption,
@@ -195,6 +196,12 @@ describe('resolveSandboxConfig', () => {
     expect(config).not.toMatchObject({ token: 'test' });
   });
 
+  it('rejects a vercel eagerStart that is not a boolean', () => {
+    expect(() =>
+      resolveSandboxConfig({ type: 'vercel', eagerStart: 'yes' }),
+    ).toThrow(InvalidOptionError);
+  });
+
   it('rejects pre-created vercel sandboxes', () => {
     expect(() => resolveSandboxConfig({ type: 'vercel', sandbox: {} })).toThrow(
       InvalidOptionError,
@@ -209,7 +216,11 @@ describe('resolveSandboxConfig', () => {
     expect(
       limitsFor({ type: 'host', rootDir: '/work', isolation: 'external' }),
     ).toEqual({ reads: 1, writes: 1 });
-    expect(limitsFor({ type: 'vercel' })).toEqual({ reads: 16, writes: 4 });
+    expect(limitsFor({ type: 'vercel' })).toEqual({
+      reads: 16,
+      writes: 4,
+      batch: { files: 1000, bytes: 4 * 1024 * 1024 },
+    });
     expect(limitsFor({ type: 'custom', provider })).toEqual({
       reads: 1,
       writes: 1,
@@ -225,6 +236,25 @@ describe('resolveSandboxConfig', () => {
           maxConcurrentFileCalls,
         }),
       ).toThrow(/maxConcurrentFileCalls/);
+    }
+  });
+
+  it('takes an absolute directory for a custom provider', () => {
+    const provider = createSandboxProvider({ type: 'virtual' });
+    const resolve = (defaultWorkingDirectory: unknown) =>
+      resolveSandboxConfig({
+        type: 'custom',
+        provider,
+        defaultWorkingDirectory,
+      });
+    expect(resolve('/home/user')).toEqual({
+      type: 'custom',
+      provider,
+      defaultWorkingDirectory: '/home/user',
+    });
+    expect(resolve(undefined)).toEqual({ type: 'custom', provider });
+    for (const invalid of ['', 'home/user', 'C:\\work', null, 1]) {
+      expect(() => resolve(invalid)).toThrow(/defaultWorkingDirectory/);
     }
   });
 
@@ -952,6 +982,35 @@ describe('host sandbox command paths in a root without /workspace', () => {
   });
 });
 
+describe('ownWorkingDirectory', () => {
+  it.each([
+    {},
+    { image: 'vercel/sandbox/universal' },
+    { image: 'vercel/sandbox/node:24' },
+    { image: 'vercel/sandbox/python:3.14' },
+    { image: 'vercel/sandbox/arch:latest' },
+  ])('chooses /vercel with %j', settings => {
+    expect(ownWorkingDirectory({ type: 'vercel', ...settings })).toBe(
+      '/vercel',
+    );
+  });
+
+  it.each([
+    { runtime: 'node24' },
+    { image: 'vercel/sandbox/node:al-24' },
+    { image: 'vercel/sandbox/node@sha256:0123' },
+    { image: 'vercel/sandbox/future:1' },
+    { image: 'team/app' },
+    { source: { type: 'snapshot', snapshotId: 'x' } },
+    { template: {} },
+    { mounts: {} },
+  ])('asks the sandbox with %j', settings => {
+    expect(ownWorkingDirectory({ type: 'vercel', ...settings })).toBe(
+      undefined,
+    );
+  });
+});
+
 describe('vercel sandbox provider', () => {
   it.each([{ runtime: 'node24' }, { image: 'vercel/sandbox/node:24' }])(
     'loads the optional provider lazily with %j',
@@ -978,6 +1037,7 @@ describe('vercel sandbox provider', () => {
         ports: [3000],
         timeout: 60_000,
         name: 'legacy-template-name',
+        eagerStart: true,
         teamId: 'team_1',
       });
 
@@ -987,6 +1047,7 @@ describe('vercel sandbox provider', () => {
       ).resolves.toBe(mockSession);
       // `name` named the legacy bootstrap template; it must not become the
       // live sandbox name, which follows the legacy session naming instead.
+      // `eagerStart` is a setting of runcell.
       expect(createVercelNetworkSandboxSession).toHaveBeenCalledWith({
         ...environment,
         ports: [3000],

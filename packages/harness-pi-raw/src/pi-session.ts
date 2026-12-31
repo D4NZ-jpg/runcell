@@ -39,11 +39,21 @@ import {
   engineObservation,
   type PiEngineEvent,
 } from './pi-telemetry';
-import { getPiTerminalError, parseNativeEvent } from './pi-events';
+import {
+  getPiTerminalError,
+  parseNativeEvent,
+  streamedToolCall,
+  type PiSessionEvent,
+} from './pi-events';
 import { HARNESS_ID } from './pi-harness-id';
 import { createPiModelResolver } from './pi-model-resolver';
 import type { PiFileMutations } from './pi-file-mutations';
-import { mirrorNewWorkspace, type PiNewWorkspace } from './pi-new-workspace';
+import {
+  createPiSeededFiles,
+  mirrorNewWorkspace,
+  type PiNewWorkspace,
+  type PiSeededFiles,
+} from './pi-new-workspace';
 import { trimCompactedToolResults } from './pi-journal-trim';
 import { createPiPathMapper, isInsidePath } from './pi-paths';
 import { createPiRemoteOps, type PiRemoteOps } from './pi-remote-ops';
@@ -987,6 +997,17 @@ export async function createPiSession(
    */
   let mirrorFresh = true;
   /*
+   * Whether anything can have changed the workspace in the sandbox. Until a
+   * builtin tool uses the sandbox, a new one holds what the mirror got from the
+   * host, and a sync would only make it start for nothing.
+   */
+  let sandboxUsed = newWorkspace === undefined;
+
+  const seededFiles = createPiSeededFiles(
+    newWorkspace?.files ?? [],
+    paths.sandboxWorkDir,
+  );
+  /*
    * Set by `doSuspendTurn` before it aborts the in-flight host turn at a slice
    * boundary. The turn's catch settles silently when this is set, so the stream
    * closes cleanly (no spurious `error` chunk) — the next slice rerun-continues
@@ -1187,16 +1208,22 @@ export async function createPiSession(
     userTools: ReadonlyArray<HarnessV1ToolSpec>,
   ): ToolDefinition[] {
     return [
-      ...PI_NATIVE_BUILTIN_NAMES.map(native =>
-        waitForSandboxFirst(
+      ...PI_NATIVE_BUILTIN_NAMES.map(native => {
+        const definition = waitForSandboxFirst(
           buildBuiltinToolDefinition({
             native,
             remoteOps,
             pi,
           }),
           newWorkspace,
-        ),
-      ),
+          () => {
+            sandboxUsed = true;
+          },
+        );
+        return native === 'read' && newWorkspace
+          ? readSeededFilesFirst(definition, { newWorkspace, seededFiles, pi })
+          : definition;
+      }),
       ...userTools.map(spec =>
         buildUserToolDefinition(spec, {
           pending: pendingToolResults,
@@ -1318,6 +1345,9 @@ export async function createPiSession(
       if (!translatorState) return;
       const event = parseNativeEvent(rawEvent);
       if (!event) return;
+      if (newWorkspace?.expectSandbox && willUseSandbox(event)) {
+        newWorkspace.expectSandbox();
+      }
       if (event.type === 'tool_execution_end' && event.toolCallId) {
         dropUnusedEarlyToolResult(event.toolCallId);
       }
@@ -1351,6 +1381,30 @@ export async function createPiSession(
         failDuplicateToolCall(event.toolCallId);
       }
     });
+  }
+
+  /**
+   * Whether the model is writing a call that will use the sandbox and that no
+   * extension can block.
+   */
+  function willUseSandbox(event: PiSessionEvent): boolean {
+    const call = streamedToolCall(event);
+    if (!PI_NATIVE_BUILTIN_NAMES.some(builtin => builtin === call?.name)) {
+      return false;
+    }
+    if (call?.name === 'read' && !seededFiles.isEmpty) {
+      // Until the arguments are complete, the path can still become a seeded
+      // one.
+      const { file_path } = (call.arguments ?? {}) as { file_path?: unknown };
+      if (!call.isComplete || seededFiles.find(file_path) !== undefined) {
+        return false;
+      }
+    }
+    return (
+      !resourceLoader
+        .getExtensions()
+        .extensions.some(({ handlers }) => handlers.get('tool_call')?.length)
+    );
   }
 
   /** Whether `model` gains from real turns and no extension code can miss them. */
@@ -1430,7 +1484,7 @@ export async function createPiSession(
 
     if (mirrorFresh) {
       mirrorFresh = false;
-    } else {
+    } else if (sandboxUsed) {
       await syncHostWorkspace();
     }
     const { mirrorVersion } = hostRootState;
@@ -2146,15 +2200,71 @@ function readImageToolResult(
 function waitForSandboxFirst(
   definition: ToolDefinition,
   newWorkspace: PiNewWorkspace | undefined,
+  onUse: () => void,
 ): ToolDefinition {
   if (!newWorkspace) return definition;
   return {
     ...definition,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
+      onUse();
       await newWorkspace.waitForSandbox(toolCallId, signal);
       return definition.execute(toolCallId, params, signal, onUpdate, ctx);
     },
   };
+}
+
+/**
+ * Serves a `read` of a seeded file from the bytes on the host while no sandbox
+ * was started, so that a run that only reads such files needs none.
+ */
+function readSeededFilesFirst(
+  definition: ToolDefinition,
+  {
+    newWorkspace,
+    seededFiles,
+    pi,
+  }: {
+    newWorkspace: PiNewWorkspace;
+    seededFiles: PiSeededFiles;
+    pi: PiCodingAgentModule;
+  },
+): ToolDefinition {
+  return {
+    ...definition,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const input = params as ReadToolInput;
+      const path = seededFiles.find(input.file_path);
+      const content =
+        path === undefined
+          ? undefined
+          : newWorkspace.claimHostRead(toolCallId, path);
+      if (content === undefined) {
+        return definition.execute(toolCallId, params, signal, onUpdate, ctx);
+      }
+      const buffer =
+        typeof content === 'string'
+          ? Buffer.from(content, 'utf8')
+          : // Not a copy: a file can be large, and `read` does not change it.
+            Buffer.from(content.buffer, content.byteOffset, content.byteLength);
+      return toReadToolResult(pi, buffer, input);
+    },
+  };
+}
+
+interface ReadToolInput {
+  file_path: string;
+  offset?: number;
+  limit?: number;
+}
+
+function toReadToolResult(
+  pi: PiCodingAgentModule,
+  buffer: Buffer,
+  { file_path: filePath, ...range }: ReadToolInput,
+): AgentToolResult<unknown> {
+  const imageMimeType = detectImageMimeType(buffer);
+  if (imageMimeType) return readImageToolResult(buffer, imageMimeType);
+  return asPiToolResult(formatReadOutput({ ...range, pi, buffer, filePath }));
 }
 
 function buildBuiltinToolDefinition(input: {
@@ -2182,17 +2292,7 @@ function buildBuiltinToolDefinition(input: {
         }),
         async execute(_toolCallId, params) {
           const buffer = await input.remoteOps.readBuffer(params.file_path);
-          const imageMimeType = detectImageMimeType(buffer);
-          if (imageMimeType) return readImageToolResult(buffer, imageMimeType);
-          return asPiToolResult(
-            formatReadOutput({
-              pi: input.pi,
-              buffer,
-              filePath: params.file_path,
-              ...(params.offset !== undefined ? { offset: params.offset } : {}),
-              ...(params.limit !== undefined ? { limit: params.limit } : {}),
-            }),
-          );
+          return toReadToolResult(input.pi, buffer, params);
         },
       });
     case 'write':
