@@ -13,8 +13,13 @@ import { shellQuote } from './shell.js';
  * to inline the env as `KEY='value'; export KEY` prefixes — plain assignment
  * and `export` work correctly in just-bash. The assignment is kept separate
  * from `export` because just-bash tilde-expands `export KEY='~/x'` even though
- * the value is quoted. Everything else on the session is passed through
- * untouched.
+ * the value is quoted.
+ *
+ * just-bash 2 also removes the whitespace at the start of every line of a
+ * script before it parses it. Heredocs and quoted text inside `bash -c` lose
+ * their indentation that way, with exit code 0. The wrapper sends such commands
+ * as one line that `eval` decodes. Everything else on the session is passed
+ * through untouched.
  */
 
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -31,6 +36,17 @@ function inlineEnv(
   return `${exports.join('; ')}; ${command}`;
 }
 
+const INDENTED_LINE_PATTERN = /\n[^\S\n]/;
+
+function keepIndentation(command: string): string {
+  if (!INDENTED_LINE_PATTERN.test(command)) return command;
+  const encoded = command
+    .replaceAll('\\', '\\\\')
+    .replaceAll("'", "\\'")
+    .replaceAll('\n', '\\n');
+  return `eval $'${encoded}'`;
+}
+
 interface RunLikeOptions {
   command: string;
   env?: Record<string, string>;
@@ -38,10 +54,11 @@ interface RunLikeOptions {
 
 /**
  * Wrap any object whose `run`/`spawn` take `{ command, env }` so the env is
- * inlined into the command. Recurses through `restricted()` so the reduced
- * session view gets the same treatment. Implemented as a Proxy because the
- * session surface (readonly props, optional capabilities) varies by provider
- * version — explicit delegation would silently drop members on upgrades.
+ * inlined into the command and the command keeps its indentation. Recurses
+ * through `restricted()` so the reduced session view gets the same treatment.
+ * Implemented as a Proxy because the session surface (readonly props, optional
+ * capabilities) varies by provider version — explicit delegation would silently
+ * drop members on upgrades.
  */
 function withInlinedEnv<T extends object>(target: T): T {
   return new Proxy(target, {
@@ -53,7 +70,7 @@ function withInlinedEnv<T extends object>(target: T): T {
         return (options: RunLikeOptions) =>
           original.call(obj, {
             ...options,
-            command: inlineEnv(options.command, options.env),
+            command: keepIndentation(inlineEnv(options.command, options.env)),
           });
       }
       if (prop === 'restricted') {
@@ -91,7 +108,7 @@ function loadJustBashSandbox(): Promise<JustBashSandboxModule> {
 }
 
 /**
- * `createJustBashNetworkSandboxSession` with the env-inlining workaround
+ * `createJustBashNetworkSandboxSession` with the env and indentation workarounds
  * applied. Drop-in replacement for the upstream factory.
  */
 export async function createPatchedJustBashSandboxSession(

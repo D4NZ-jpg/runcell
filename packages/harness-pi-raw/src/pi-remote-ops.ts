@@ -201,6 +201,12 @@ export function createPiRemoteOps(options: PiRemoteOpsOptions): PiRemoteOps {
         if (index === -1) {
           throw new Error(`Text to replace was not found in ${inputPath}`);
         }
+        if (current.lastIndexOf(oldText) !== index) {
+          throw new Error(
+            `Text to replace appears more than once in ${inputPath}. ` +
+              'Include more of the surrounding text so that it matches one place.',
+          );
+        }
         const updated = `${current.slice(0, index)}${newText}${current.slice(
           index + oldText.length,
         )}`;
