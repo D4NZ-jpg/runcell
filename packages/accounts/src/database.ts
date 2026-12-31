@@ -57,6 +57,15 @@ export interface AccountRow {
   leases: number;
 }
 
+/** An account, and where it was read. */
+export interface LocatedAccountRow extends AccountRow {
+  /**
+   * The database and schema. A pool can reach those of several tenants, for
+   * example by the async context, and their accounts can have the same id.
+   */
+  home: string;
+}
+
 export interface TableOptions {
   table?: string | undefined;
   credentialsTable?: string | undefined;
@@ -335,13 +344,15 @@ export function openDatabase({
   };
 
   return {
-    async accounts(id?: string): Promise<AccountRow[]> {
+    async accounts(id?: string): Promise<LocatedAccountRow[]> {
       const rows = await query(
-        `SELECT * FROM ${accounts}
+        `SELECT *, json_build_array(current_database(), current_schema(),
+           inet_server_addr(), inet_server_port())::text AS home
+         FROM ${accounts}
          ${id === undefined ? '' : 'WHERE id = $1'} ORDER BY name, id`,
         id === undefined ? [] : [id],
       );
-      return rows.map(toRow);
+      return rows.map(row => ({ ...toRow(row), home: String(row.home) }));
     },
 
     /**

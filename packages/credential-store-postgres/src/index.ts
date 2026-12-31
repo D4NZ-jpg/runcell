@@ -43,7 +43,12 @@ export interface PostgresPool {
 }
 
 export interface PostgresCredentialStoreOptions {
-  /** A `pg.Pool` (or structurally compatible pool). */
+  /**
+   * A `pg.Pool` (or structurally compatible pool). It must always reach the same
+   * table. The store shares reads and remembers logins by key, so with a pool
+   * that chooses a tenant's database or schema for each call, one tenant can
+   * get the login of another. Create one store for each tenant.
+   */
   pool: PostgresPool;
 
   /**

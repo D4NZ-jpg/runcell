@@ -577,6 +577,14 @@ check at a time. The events of one account keep their order. Those of different
 accounts follow the order in which the provider answers, not the order of the
 list.
 
+One `createAccounts()` can serve several tenants whose database or schema your
+pool chooses for each call, for example by the async context. It keeps their
+logins, slots and counts apart, also when copies of a database have accounts with
+the same id. Everything that a run or an admin request does must reach the same
+tenant. Run `accountsSql()` for each tenant: `ensureSchema` creates the tables
+only once. Two servers count as one if a proxy hides their addresses and the
+names of the database and the schema are the same: use one instance for each then.
+
 ## Upgrade from an earlier version
 
 The first process on this version adds the new columns to the accounts table,
