@@ -52,9 +52,14 @@ covered in [Credentials](./credentials.md).
 
 ## Models
 
-`model` accepts a model id, a display name, or a provider-qualified id. When
-the same model id exists under several providers, qualify it to pin the one
-you hold credentials for:
+`model` accepts a model id, a display name, or a provider-qualified id. The same
+model can exist under several providers. Without a provider, runcell uses the
+first one in Pi's catalog if you have credentials for it. If not, it uses one
+for which your `credentials` have a login or key, and then one with a key in the
+environment of the process.
+
+The choice can therefore differ between machines, and the price with it. In
+production, write the provider:
 
 ```ts
 createAgent({ model: 'anthropic/claude-sonnet-5-6' });
