@@ -4,6 +4,48 @@ All notable changes to `runcell` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.21.0 - 2026-12-31
+
+This release fixes two ways in which an agent could damage a file without an
+error, and updates the Pi engine and its model catalog.
+
+### Fixed
+
+- In the virtual sandbox, which is the default, commands lost the indentation of
+  their lines. `cat > a.py <<'EOF'` wrote a Python file without indentation and
+  returned exit code 0. Quoted text with several lines and `env` values had the
+  same problem. A syntax error in a command with indented lines now returns exit
+  code 1 instead of 2.
+- The package now contains the licenses of the code that it bundles, in
+  `THIRD_PARTY_NOTICES.md`: a modified copy of `@ai-sdk/harness-pi` (Apache-2.0)
+  and TypeBox (MIT). Earlier versions do not have them.
+
+### Changed
+
+- **Behavior change:** the `edit` tool refuses an edit whose `old_string` is in
+  the file more than once, and leaves the file as it was. Before, it changed the
+  first match without a warning. The error tells the model to include more of the
+  surrounding text.
+- The Pi engine dependency now requires `@earendil-works/pi-coding-agent`
+  ^1.12.0. New installations of 1.20.0 could already get it. Its model catalog is
+  different:
+  - 23 entries are gone, and a run with one of them fails with `Unknown model`.
+    Twelve are Amazon Bedrock IDs without a region prefix, such as
+    `anthropic.claude-sonnet-4-5-20250929-v1:0`. Use an ID with a region prefix,
+    such as `us.`. The others are from OpenRouter, Hugging Face, Vercel AI
+    Gateway, OpenCode and OpenCode Go.
+  - 61 models have new prices, most of them on OpenRouter and Hugging Face, so
+    `costUsd` can change for the same tokens.
+  - Some model names without a provider now select a different provider. Write
+    the provider, as in `anthropic/claude-sonnet-5-6`, to choose it yourself.
+  - It adds Claude Opus 5.6 and Claude Sonnet 5.6 on Amazon Bedrock, GitHub
+    Copilot and Cloudflare AI Gateway.
+- The optional Vercel sandbox peer is now `@ai-sdk/sandbox-vercel` 1.0.229.
+  If you use `type: 'vercel'`, update it together with `runcell`.
+- Updated `@ai-sdk/harness` to 2.0.17 and `@ai-sdk/sandbox-just-bash` to 1.0.229.
+- The `license` field is now `MIT AND Apache-2.0`, because of the bundled code.
+  The code of runcell itself is still MIT.
+
 ## 1.20.0 - 2026-12-30
 
 This release lowers the cost of Vercel sandboxes. Runs that need no sandbox no
