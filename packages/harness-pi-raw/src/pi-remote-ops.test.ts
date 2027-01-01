@@ -204,8 +204,8 @@ describe('createPiRemoteOps.writeFile', () => {
 });
 
 describe('createPiRemoteOps.editFile', () => {
-  it('replaces first occurrence and writes back', async () => {
-    const current = 'old text here, and old text again';
+  it('replaces the only occurrence and writes back', async () => {
+    const current = 'old text here, and more text';
     const sandboxEnv = makeMockSandbox({
       readBinary: () => new TextEncoder().encode(current),
     });
@@ -218,8 +218,44 @@ describe('createPiRemoteOps.editFile', () => {
     expect(sandboxEnv.writeCalls).toEqual([
       {
         path: `${sandboxWorkDir}/a.txt`,
-        content: 'new text here, and old text again',
+        content: 'new text here, and more text',
       },
+    ]);
+  });
+
+  it.each([
+    ['separate', 'old text here, and old text again', 'old text'],
+    ['overlapping', 'aaa', 'aa'],
+  ])(
+    'rejects %s matches and leaves the file unchanged',
+    async (_name, current, oldText) => {
+      const sandboxEnv = makeMockSandbox({
+        readBinary: () => new TextEncoder().encode(current),
+      });
+      const ops = createPiRemoteOps({
+        sandbox: sandboxEnv.sandbox,
+        paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
+        ...mutationOptions(),
+      });
+      await expect(ops.editFile('a.txt', oldText, 'new')).rejects.toThrow(
+        'Text to replace appears more than once in a.txt',
+      );
+      expect(sandboxEnv.writeCalls).toEqual([]);
+    },
+  );
+
+  it('fills an empty file when the text to replace is empty', async () => {
+    const sandboxEnv = makeMockSandbox({
+      readBinary: () => new Uint8Array(),
+    });
+    const ops = createPiRemoteOps({
+      sandbox: sandboxEnv.sandbox,
+      paths: createPiPathMapper({ hostWorkDir, sandboxWorkDir }),
+      ...mutationOptions(),
+    });
+    await ops.editFile('a.txt', '', 'content');
+    expect(sandboxEnv.writeCalls).toEqual([
+      { path: `${sandboxWorkDir}/a.txt`, content: 'content' },
     ]);
   });
 

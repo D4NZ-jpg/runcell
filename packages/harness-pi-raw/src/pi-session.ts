@@ -2317,7 +2317,8 @@ function buildBuiltinToolDefinition(input: {
       return defineTool({
         name: 'edit',
         label: 'edit',
-        description: 'Edit a file by exact-string replacement.',
+        description:
+          'Edit a file by exact-string replacement. old_string must match exactly one place in the file.',
         parameters: Type.Object({
           file_path: Type.String(),
           old_string: Type.String(),
