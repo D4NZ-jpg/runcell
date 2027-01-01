@@ -319,6 +319,7 @@ function normalizeSource(
       return { mode: 'pool', pool: value.pool };
 
     default: {
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-never -- Untyped callers can pass an unknown type at runtime.
       const { type } = value as { type?: unknown };
       throw new CredentialError(
         `Unsupported credentials type ${

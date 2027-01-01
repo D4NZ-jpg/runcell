@@ -30,7 +30,6 @@ import type {
   AgentSchema,
   RunOptionsBase,
   RunResult,
-  UIChatMessage,
   UIMessageStreamOptions,
 } from './types.js';
 
@@ -223,7 +222,7 @@ function validateRunOptions(options: RunInput): void {
         'run accepts either "prompt" or "messages", not both.',
       );
     }
-    const messages: readonly UIChatMessage[] = options.messages;
+    const messages = options.messages;
     if (!isNonEmptyArray(messages)) {
       throw new InvalidOptionError(
         'run "messages" must be a non-empty array of chat messages.',

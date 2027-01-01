@@ -321,7 +321,7 @@ export function concurrencyConformanceCases(
       name: 'renewal extends a held lease past its original expiry',
       run: withLimiter(1, ttl, async limiter => {
         const lease = await acquire(limiter);
-        let current: ConcurrencyLease = lease;
+        let current = lease;
         const end = Date.now() + ttl * 3;
         while (Date.now() < end) {
           await sleep(Math.max(10, Math.round(ttl / 4)));

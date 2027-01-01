@@ -4,7 +4,6 @@ import { z } from 'zod';
 import type { ResolvedAgentConfig } from './create-agent.js';
 import type { SandboxOption, SandboxProvider } from './sandbox.js';
 import type { AgentOptions, AgentSchema, RunOptions } from './types.js';
-import type { Thread } from './thread.js';
 
 /**
  * Exercises the thread continuation lifecycle end-to-end with a mocked harness.
@@ -295,7 +294,7 @@ function extendsGz(
 
 describe('thread continuation lifecycle', () => {
   it('captures a compressed journal on success and detaches (not destroys)', async () => {
-    const thread: Thread = createThread({ id: 'chat' });
+    const thread = createThread({ id: 'chat' });
     state.scripts = [okScript('one')];
 
     await defaultRuntime.run(makeInput('first', { thread }));

@@ -82,7 +82,7 @@ every `@earendil-works/pi-coding-agent` upgrade, including Dependabot PRs:
 8. Run the tests, the live tests (`RUNCELL_LIVE=1`), and the multi-process
    PostgreSQL tests (`RUNCELL_PG_TEST_URL`).
 
-Last review: Pi 1.11.0. The request call sites did not change since 1.6.0.
+Last review: Pi 1.12.0. The request call sites did not change since 1.6.0.
 `ModelRegistry` exposes `classify` and `generateImages` to extensions; the
 runtime's deferred-response methods are not exposed.
 Since 1.6.1, `after_provider_response` also fires for error responses and
