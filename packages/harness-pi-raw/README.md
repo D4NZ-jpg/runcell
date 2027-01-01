@@ -5,6 +5,16 @@ Internal runtime adapter used by `runcell`.
 This package is not part of the public API. Users should import and use
 `runcell` from `packages/agent` instead.
 
+## Origin and license
+
+This package is a modified copy of
+[`@ai-sdk/harness-pi`](https://github.com/vercel/ai/tree/main/packages/harness-pi)
+1.0.0-beta.17, Copyright 2023 Vercel, Inc., under the Apache License 2.0 (see
+`LICENSE`). Files that come from it have a notice at the top. Keep that notice.
+
+`runcell` bundles this package and TypeBox. When you bundle another third-party
+package, or copy its code, add it to `packages/agent/THIRD_PARTY_NOTICES.md`.
+
 ## Cache identity and observations
 
 `providerSessionId` supplies `SessionManager.create(..., { id })` for fresh

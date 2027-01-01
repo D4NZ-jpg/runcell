@@ -395,6 +395,22 @@ function smoke(workRoot) {
     }
     process.stdout.write('  PDF render worker packed ✓\n');
 
+    // The bundle contains third-party code whose licenses require a notice.
+    const notices = readFileSync(
+      path.join(distDir, '..', 'THIRD_PARTY_NOTICES.md'),
+      'utf8',
+    );
+    for (const text of [
+      'Copyright 2023 Vercel, Inc.',
+      'TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION',
+      'Haydn Paterson',
+    ]) {
+      if (!notices.includes(text)) {
+        throw new Error(`packed THIRD_PARTY_NOTICES.md is missing "${text}"`);
+      }
+    }
+    process.stdout.write('  third-party notices packed ✓\n');
+
     // The packed declarations must never reference private workspace
     // specifiers: with skipLibCheck the imports would silently degrade to
     // `any`, so check the installed .d.ts directly.

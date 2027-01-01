@@ -1,3 +1,8 @@
+/*!
+ * Derived from @ai-sdk/harness-pi 1.0.0-beta.17, Copyright 2023 Vercel, Inc.
+ * Licensed under the Apache License, Version 2.0. Modified by the Runcell
+ * authors. See THIRD_PARTY_NOTICES.md in the runcell package.
+ */
 /**
  * Pi VFS — global Node `fs` monkey-patch that redirects reads/writes against a
  * mount point (the session's sandbox working directory, e.g.
