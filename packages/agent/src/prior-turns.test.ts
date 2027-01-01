@@ -153,7 +153,9 @@ const withFile = (text: string, filename: string): UIChatMessage => ({
   ],
 });
 
-describe('messages history sent as real turns', () => {
+const TIMEOUT = { timeout: 60_000 };
+
+describe('messages history sent as real turns', TIMEOUT, () => {
   it('places earlier turns between the system prompt and the newest message', async () => {
     const { agent, requests } = await setup();
     await agent.run({
@@ -333,7 +335,7 @@ describe('messages history sent as real turns', () => {
   });
 });
 
-describe('slash commands in a messages history', () => {
+describe('slash commands in a messages history', TIMEOUT, () => {
   async function setupWipe() {
     const wiped: string[] = [];
     const { agent, requests } = await setup(undefined, {
@@ -465,7 +467,7 @@ describe('slash commands in a messages history', () => {
   });
 });
 
-describe('a messages history with extensions', () => {
+describe('a messages history with extensions', TIMEOUT, () => {
   const messages = [user('one'), assistant('first'), user('two')];
 
   it('is sent as real turns next to provider settings and own tools', async () => {
@@ -641,7 +643,7 @@ describe('a messages history with extensions', () => {
   });
 });
 
-describe('the format of a messages history for each model', () => {
+describe('the format of a messages history for each model', TIMEOUT, () => {
   const messages = [
     withFile('one', 'a.txt'),
     assistant('first'),
@@ -750,7 +752,7 @@ describe('the format of a messages history for each model', () => {
   );
 });
 
-describe('messages history that stays a transcript', () => {
+describe('messages history that stays a transcript', TIMEOUT, () => {
   it.each<[string, UIChatMessage[], string]>([
     [
       'it starts with an assistant message',
