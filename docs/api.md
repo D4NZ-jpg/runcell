@@ -381,7 +381,8 @@ import { createVercelNetworkSandboxSession } from '@ai-sdk/sandbox-vercel';
 const provider: SandboxProvider = {
   specificationVersion: 'harness-sandbox-v1',
   providerId: 'my-vercel',
-  createSession: () => createVercelNetworkSandboxSession({ runtime: 'node24' }),
+  createSession: () =>
+    createVercelNetworkSandboxSession({ image: 'vercel/sandbox/node:24' }),
 };
 ```
 
