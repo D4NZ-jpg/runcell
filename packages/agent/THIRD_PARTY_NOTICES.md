@@ -1,7 +1,8 @@
 # Third-party notices
 
-`runcell` is licensed under the MIT license (see `LICENSE`). Its published files
-also contain code from the projects below, under their own licenses.
+The code of runcell itself is licensed under the MIT license (see `LICENSE`).
+The published files also contain code from the projects below, under their own
+licenses.
 
 ## @ai-sdk/harness-pi
 
