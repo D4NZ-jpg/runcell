@@ -1,3 +1,8 @@
+/*!
+ * Derived from @ai-sdk/harness-pi 1.0.0-beta.17, Copyright 2023 Vercel, Inc.
+ * Licensed under the Apache License, Version 2.0. Modified by the Runcell
+ * authors. See THIRD_PARTY_NOTICES.md in the runcell package.
+ */
 export { FifoQueue } from './fifo-queue';
 export { createConcurrentCalls, forEachConcurrent } from './concurrent-calls';
 export { createPi } from './pi-harness';
