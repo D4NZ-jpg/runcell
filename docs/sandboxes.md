@@ -37,7 +37,7 @@ const reviewer = createAgent({ model: 'anthropic/claude-sonnet-5-6' });
 
 const sandbox = await createSandbox({
   type: 'vercel',
-  runtime: 'node24',
+  image: 'vercel/sandbox/node:24',
   ports: [3000],
 });
 try {
@@ -289,10 +289,44 @@ await agent.run({
 });
 ```
 
-With Vercel Sandbox 3, `image` selects an Ubuntu-based Managed Image. Legacy
-`runtime: 'node24'` settings still work; do not pass both `image` and `runtime`.
-When neither is set, Vercel uses its default image,
-`vercel/sandbox/universal`.
+`image` selects a managed image or one of your own. Without it, Vercel uses its
+default image, `vercel/sandbox/universal`.
+
+Use `image` instead of the older `runtime` setting, and do not pass both. With
+`runtime`, the first run in each process waits for a sandbox before the first
+model request. With `@vercel/sandbox` 5, only `node22`, `node24` and `node26`
+still work as `runtime`, and other values fail.
+
+#### Authentication
+
+`@vercel/sandbox` looks for credentials in this order:
+
+1. `token`, `teamId` and `projectId` in the sandbox settings. Pass all three.
+2. The Vercel OIDC token. On Vercel it is there when OIDC is on for the project.
+   On your computer, `npx vercel link` and `npx vercel env pull` write
+   `VERCEL_OIDC_TOKEN` to `.env.local`. Your app must load that file. The token
+   expires after 12 hours. Then run `npx vercel env pull` again.
+3. `VERCEL_TOKEN` and `VERCEL_PROJECT_ID`, with the team in `VERCEL_ORG_ID` or
+   `VERCEL_TEAM_ID`. This needs `@vercel/sandbox` 5.2.0 or later, and 5.4.0 or
+   later in an interactive terminal. `npm ls @vercel/sandbox` shows your version.
+
+Outside Vercel, for example in another CI or on your own server, use an
+[access token](https://vercel.com/docs/sandbox/concepts/authentication#access-tokens).
+This works with all versions:
+
+```ts
+await agent.run({
+  prompt,
+  sandbox: {
+    type: 'vercel',
+    token: process.env.VERCEL_TOKEN,
+    teamId: process.env.VERCEL_TEAM_ID,
+    projectId: process.env.VERCEL_PROJECT_ID,
+  },
+});
+```
+
+#### When the sandbox starts
 
 runcell creates the Vercel sandbox when a tool first needs it, once per run. A
 run that only answers with text, submits a result, or uses your own `tools`

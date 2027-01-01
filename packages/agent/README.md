@@ -100,7 +100,10 @@ await agent.run({
   prompt,
   sandbox: { type: 'host', rootDir, isolation: 'external' },
 });
-await agent.run({ prompt, sandbox: { type: 'vercel', runtime: 'node24' } });
+await agent.run({
+  prompt,
+  sandbox: { type: 'vercel', image: 'vercel/sandbox/node:24' },
+});
 await agent.run({ prompt, sandbox: { type: 'custom', provider } });
 ```
 
