@@ -4,6 +4,34 @@ All notable changes to `runcell` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.22.0 - 2027-01-01
+
+### Changed
+
+- **Behavior change:** a `model` without a provider, such as `gpt-5.5`, now uses a
+  provider for which you have credentials. Before, runcell took the first
+  provider in Pi's catalog, and with only an OpenAI key the run failed with
+  `No API key found for azure`. The order is now:
+  1. The first provider in the catalog, if it has credentials, as before.
+  2. A provider for which your `credentials` have a login or key.
+  3. A provider that has a key only in the environment of the process.
+
+  The provider, and the price, can therefore differ between machines. In
+  production, write the provider, as in `openai/gpt-5.5`. If `credentials` is a
+  list, a run can now use its first source for a model for which that source
+  failed before.
+
+### Performance
+
+- `dist/index.js` is 336 KB instead of 531 KB, because it contains only the parts
+  of TypeBox that runcell uses. The download from npm is 18% smaller.
+
+### Documentation
+
+- The Vercel example in the README uses `image` instead of `runtime`. With
+  `runtime`, the first run in each process waits for a sandbox, also when no tool
+  needs it. The sandbox docs now explain how to authenticate with Vercel.
+
 ## 1.21.0 - 2026-12-31
 
 This release fixes two ways in which an agent could damage a file without an
