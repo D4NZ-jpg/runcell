@@ -16,7 +16,15 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { Type } from 'typebox';
+// Named imports, because the `Type` namespace puts all of TypeBox in the bundle.
+import {
+  Boolean as BooleanType,
+  Number as NumberType,
+  Object as ObjectType,
+  Optional,
+  String as StringType,
+  Unsafe,
+} from 'typebox';
 import type {
   HarnessV1ContinueTurnOptions,
   HarnessV1ContinueTurnState,
@@ -2284,15 +2292,15 @@ function buildBuiltinToolDefinition(input: {
         name: 'read',
         label: 'read',
         description: `Read file contents. PNG, JPEG, GIF and WebP files are returned as images you can see. Text is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
-        parameters: Type.Object({
-          file_path: Type.String(),
-          offset: Type.Optional(
-            Type.Number({
+        parameters: ObjectType({
+          file_path: StringType(),
+          offset: Optional(
+            NumberType({
               description: 'Line number to start reading from (1-indexed).',
             }),
           ),
-          limit: Type.Optional(
-            Type.Number({ description: 'Maximum number of lines to read.' }),
+          limit: Optional(
+            NumberType({ description: 'Maximum number of lines to read.' }),
           ),
         }),
         async execute(_toolCallId, params) {
@@ -2305,9 +2313,9 @@ function buildBuiltinToolDefinition(input: {
         name: 'write',
         label: 'write',
         description: 'Write content to a file.',
-        parameters: Type.Object({
-          file_path: Type.String(),
-          content: Type.String(),
+        parameters: ObjectType({
+          file_path: StringType(),
+          content: StringType(),
         }),
         async execute(_toolCallId, params, signal) {
           await input.remoteOps.writeFile(
@@ -2324,10 +2332,10 @@ function buildBuiltinToolDefinition(input: {
         label: 'edit',
         description:
           'Edit a file by exact-string replacement. old_string must match exactly one place in the file.',
-        parameters: Type.Object({
-          file_path: Type.String(),
-          old_string: Type.String(),
-          new_string: Type.String(),
+        parameters: ObjectType({
+          file_path: StringType(),
+          old_string: StringType(),
+          new_string: StringType(),
         }),
         async execute(_toolCallId, params, signal) {
           await input.remoteOps.editFile(
@@ -2344,10 +2352,10 @@ function buildBuiltinToolDefinition(input: {
         name: 'bash',
         label: 'bash',
         description: `Execute a shell command. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first); when both are long, the end of each is kept. If you will need all of a long output, redirect it to a file under /tmp and page through that with head/tail/sed.`,
-        parameters: Type.Object({
-          command: Type.String(),
-          timeout: Type.Optional(
-            Type.Number({ description: 'Timeout in seconds.' }),
+        parameters: ObjectType({
+          command: StringType(),
+          timeout: Optional(
+            NumberType({ description: 'Timeout in seconds.' }),
           ),
         }),
         async execute(_toolCallId, params, signal) {
@@ -2372,14 +2380,14 @@ function buildBuiltinToolDefinition(input: {
         label: 'grep',
         description:
           'Search file contents with regex. glob filters basenames only; use path to select a directory.',
-        parameters: Type.Object({
-          pattern: Type.String(),
-          path: Type.Optional(Type.String()),
-          glob: Type.Optional(Type.String()),
-          ignoreCase: Type.Optional(Type.Boolean()),
-          literal: Type.Optional(Type.Boolean()),
-          context: Type.Optional(Type.Number()),
-          limit: Type.Optional(Type.Number()),
+        parameters: ObjectType({
+          pattern: StringType(),
+          path: Optional(StringType()),
+          glob: Optional(StringType()),
+          ignoreCase: Optional(BooleanType()),
+          literal: Optional(BooleanType()),
+          context: Optional(NumberType()),
+          limit: Optional(NumberType()),
         }),
         async execute(_toolCallId, params) {
           const out = await input.remoteOps.grepFiles(params.pattern, params);
@@ -2391,10 +2399,10 @@ function buildBuiltinToolDefinition(input: {
         name: 'find',
         label: 'find',
         description: 'Find files matching a glob pattern.',
-        parameters: Type.Object({
-          pattern: Type.String(),
-          path: Type.Optional(Type.String()),
-          limit: Type.Optional(Type.Number()),
+        parameters: ObjectType({
+          pattern: StringType(),
+          path: Optional(StringType()),
+          limit: Optional(NumberType()),
         }),
         async execute(_toolCallId, params) {
           const matches = await input.remoteOps.findFiles(
@@ -2410,9 +2418,9 @@ function buildBuiltinToolDefinition(input: {
         name: 'ls',
         label: 'ls',
         description: 'List directory entries.',
-        parameters: Type.Object({
-          path: Type.Optional(Type.String()),
-          limit: Type.Optional(Type.Number()),
+        parameters: ObjectType({
+          path: Optional(StringType()),
+          limit: Optional(NumberType()),
         }),
         async execute(_toolCallId, params) {
           const entries = await input.remoteOps.listDirectory(
@@ -2451,7 +2459,7 @@ function buildUserToolDefinition(
     label: spec.name,
     description: spec.description ?? `User-registered tool ${spec.name}`,
     // Pi treats `parameters` as opaque schema metadata at runtime.
-    parameters: Type.Unsafe(schema as object),
+    parameters: Unsafe(schema as object),
     async execute(toolCallId, _params, signal) {
       if (isDuplicate(toolCallId)) {
         return toPiUserToolResult(DUPLICATE_TOOL_CALL_RESULT);
