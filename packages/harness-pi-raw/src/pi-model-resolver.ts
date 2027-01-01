@@ -12,6 +12,29 @@ export function createPiModelResolver(
   modelRuntime: ModelRuntime,
   env: NodeJS.ProcessEnv = process.env,
 ) {
+  // The first entry may belong to a provider the caller has no credentials for.
+  // Then use one with a login or key that the caller supplied, before one with
+  // only a key in the host environment, which can bill another account. Without
+  // any credentials the first entry stays, so the error names its provider.
+  const findWithCredentials = async (
+    candidates: readonly PiModel[],
+  ): Promise<PiModel | undefined> => {
+    const first = candidates[0];
+    if (candidates.length < 2) return first;
+    // Started together, because a shared store answers them with one read.
+    const [supplied, checks] = await Promise.all([
+      modelRuntime.listCredentials(),
+      Promise.all(candidates.map(m => modelRuntime.checkAuth(m.provider))),
+    ]);
+    if (checks[0]) return first;
+    const usable = candidates.filter((_, index) => checks[index]);
+    return (
+      usable.find(m => supplied.some(c => c.providerId === m.provider)) ??
+      usable[0] ??
+      first
+    );
+  };
+
   return async (modelId: string | undefined): Promise<PiModel | undefined> => {
     if (!modelId) return undefined;
 
@@ -20,14 +43,14 @@ export function createPiModelResolver(
     const matches = (m: PiModel) => m.id === modelId || m.name === modelId;
     // A `provider/id` (or `provider/name`) form disambiguates ids that Pi's
     // catalog lists under multiple providers (e.g. `gpt-5.5` exists under
-    // `openai-codex`, `azure-openai-responses`, and others). Without this a
-    // bare id resolves to whichever provider happens to come first, which may
-    // be one the caller has no credentials for.
+    // `openai-codex`, `azure-openai-responses`, and others).
     const matchesQualified = (m: PiModel) =>
       `${m.provider}/${m.id}` === modelId ||
       `${m.provider}/${m.name}` === modelId;
 
-    const direct = models.find(matchesQualified) ?? models.find(matches);
+    const direct =
+      models.find(matchesQualified) ??
+      (await findWithCredentials(models.filter(matches)));
     // VERCEL_OIDC_TOKEN alone is the token Vercel injects into every
     // deployment, not a choice of the caller: it must not take a model away
     // from a provider that has credentials of its own.

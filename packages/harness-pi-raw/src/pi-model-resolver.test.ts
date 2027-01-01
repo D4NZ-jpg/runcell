@@ -9,11 +9,19 @@ import { createPiModelResolver } from './pi-model-resolver';
 
 type PiModel = ReturnType<ModelRuntime['getModels']>[number];
 
-function makeRuntime(models: PiModel[] = [], configured: string[] = []) {
+function makeRuntime(
+  models: PiModel[] = [],
+  configured: string[] = [],
+  supplied: string[] = [],
+) {
   return {
     getModels: () => models,
     checkAuth: async (provider: string) =>
-      configured.includes(provider) ? { type: 'api_key' } : undefined,
+      configured.includes(provider) || supplied.includes(provider)
+        ? { type: 'api_key' }
+        : undefined,
+    listCredentials: async () =>
+      supplied.map(providerId => ({ providerId, type: 'api_key' })),
   } as unknown as ModelRuntime;
 }
 
@@ -56,8 +64,40 @@ describe('createPiModelResolver', () => {
     };
     const resolve = createPiModelResolver(makeRuntime([azure, codex]), {});
     expect(await resolve('openai-codex/gpt-5.5')).toEqual(codex);
-    // A bare id still resolves to the first catalog entry.
+    // Without credentials, a bare id resolves to the first catalog entry.
     expect(await resolve('gpt-5.5')).toEqual(azure);
+  });
+
+  it('resolves a bare id or name to the first provider with credentials', async () => {
+    const shared = { ...sampleModel, id: 'gpt-5.5', name: 'GPT-5.5' };
+    const azure: PiModel = { ...shared, provider: 'azure' };
+    const openai: PiModel = { ...shared, provider: 'openai' };
+    const codex: PiModel = { ...shared, provider: 'openai-codex' };
+    const models = [azure, openai, codex];
+    const resolveWith = (
+      configured: string[],
+      modelId: string,
+      supplied: string[] = [],
+    ) =>
+      createPiModelResolver(
+        makeRuntime(models, configured, supplied),
+        {},
+      )(modelId);
+
+    expect(await resolveWith(['openai-codex', 'openai'], 'gpt-5.5')).toEqual(
+      openai,
+    );
+    expect(await resolveWith(['openai-codex'], 'GPT-5.5')).toEqual(codex);
+    expect(await resolveWith(['azure', 'openai'], 'gpt-5.5')).toEqual(azure);
+    // A login of the caller comes before a key in the host environment.
+    expect(await resolveWith(['openai'], 'gpt-5.5', ['openai-codex'])).toEqual(
+      codex,
+    );
+    expect(await resolveWith(['azure'], 'gpt-5.5', ['openai-codex'])).toEqual(
+      azure,
+    );
+    // A qualified id never moves to another provider.
+    expect(await resolveWith(['openai'], 'azure/gpt-5.5')).toEqual(azure);
   });
 
   it('prefers the gateway entry for a qualified id when AI_GATEWAY_API_KEY is set', async () => {
