@@ -100,8 +100,10 @@ export function trackSandbox(
 export interface SandboxObserver {
   /** The same provider, reporting how its one session starts. */
   observeStart: (provider: SandboxProvider) => SandboxProvider;
+  /** The same provider, reporting that a run got the sandbox of its caller. */
+  observeReuse: (provider: SandboxProvider) => SandboxProvider;
   used: () => void;
-  reused: () => void;
+  /** Does nothing if the run never got the sandbox. */
   released: () => void;
   /** Destroy the session, or stop it when it has no `destroy`. */
   dispose: (session: HarnessV1NetworkSandboxSession) => Promise<void>;
@@ -111,11 +113,13 @@ export interface SandboxObserver {
 type DetailOf<T> = T extends unknown ? Omit<T, keyof SandboxEventBase> : never;
 
 export function observeSandbox(
-  sandbox: TrackedSandbox,
+  /** Read for each event: a lazy handle can start another one. */
+  current: () => TrackedSandbox,
   listener: ((event: SandboxEvent) => void) | undefined,
   run?: { runId: string; parentRunId: string | undefined },
 ): SandboxObserver {
   const emit = (detail: DetailOf<SandboxEvent>) => {
+    const sandbox = current();
     safeEmit(listener, {
       sandboxId: sandbox.id,
       provider: sandbox.provider,
@@ -138,7 +142,7 @@ export function observeSandbox(
     emit({ type: 'starting' });
     try {
       const session = await open();
-      sandbox.startedAt = performance.now();
+      current().startedAt = performance.now();
       emit({ type: 'started', startupMs: since(startingAt), resumed });
       return session;
     } catch (error) {
@@ -152,6 +156,7 @@ export function observeSandbox(
   };
 
   let reusedAt: number | undefined;
+  let isReleased = false;
   return {
     observeStart: provider => {
       const resume = provider.resumeSession?.bind(provider);
@@ -173,18 +178,31 @@ export function observeSandbox(
       };
     },
     used() {
+      const sandbox = current();
       if (sandbox.isUsed || sandbox.startedAt === undefined) return;
       sandbox.isUsed = true;
       emit({ type: 'first-used', sinceStartedMs: since(sandbox.startedAt) });
     },
-    reused() {
-      reusedAt = performance.now();
-      emit({ type: 'reused' });
-    },
+    observeReuse: provider => ({
+      specificationVersion: provider.specificationVersion,
+      providerId: provider.providerId,
+      createSession: async options => {
+        const session = await provider.createSession(options);
+        // The start of a lazy handle can outlive the run that caused it.
+        if (!isReleased) {
+          reusedAt = performance.now();
+          emit({ type: 'reused' });
+        }
+        return session;
+      },
+    }),
     released() {
+      isReleased = true;
+      if (reusedAt === undefined) return;
       emit({ type: 'released', heldMs: since(reusedAt) });
     },
     async dispose(session) {
+      const sandbox = current();
       // `@ai-sdk/harness` types `destroy` as required, but `type: 'custom'`
       // providers are user code that may predate that.
       const { destroy } = session as { destroy?: unknown };

@@ -17,7 +17,6 @@ import type {
 import {
   createConcurrentCalls,
   createPi,
-  forEachConcurrent,
   getPiSessionUsageTotals,
   getUnfinishedPiTurn,
   loadPiCodingAgent,
@@ -86,10 +85,15 @@ import {
   type SandboxProvider,
 } from './sandbox.js';
 import {
+  createLazySandboxProvider,
   createReusedSandboxProvider,
+  getLazySandboxInternals,
   getSandboxInternals,
+  isSandboxHandle,
+  type LazySandboxInternals,
 } from './sandbox-handle.js';
 import { safeEmit } from './safe-emit.js';
+import { seedFiles } from './seed-files.js';
 import {
   observeSandbox,
   trackSandbox,
@@ -122,7 +126,6 @@ import type {
   ToolDefinition,
   ToolExecuteContext,
 } from './types.js';
-import { isTooLargeError, vercelWriteFiles } from './vercel-files.js';
 import { leaseThreadWorkDir, leaseWorkDir } from './workdir-lease.js';
 
 // `createAgent` validates and normalizes before calling the runtime, so a
@@ -686,7 +689,7 @@ function stableWorkDirCheck({
 }: RuntimeRunInput): ((name: string) => boolean) | undefined {
   if (
     runOptions.sessionId !== undefined ||
-    getSandboxInternals(runOptions.sandbox)
+    isSandboxHandle(runOptions.sandbox)
   ) {
     return undefined;
   }
@@ -845,7 +848,11 @@ async function runAttemptInWorkDir({
     statedWorkingDirectory,
     ownWorkingDirectory: ownDirectory,
     eagerStart = false,
+    unstartedHandle,
   } = resolveRunSandbox({ config, runOptions, workDirName });
+  // Later runs on the handle can need these files, also if this run does not
+  // start the sandbox. So the handle writes them, whoever starts it.
+  unstartedHandle?.addFiles(files);
   const sandboxObserver = observeSandbox(
     tracked,
     events?.onSandbox,
@@ -853,7 +860,10 @@ async function runAttemptInWorkDir({
   );
   const sandboxProvider = ownsSandbox
     ? sandboxObserver.observeStart(provider)
-    : provider;
+    : sandboxObserver.observeReuse(provider);
+  const disposeSession = ownsSandbox
+    ? sandboxObserver.dispose
+    : () => Promise.resolve();
   const expectedDirectory =
     directoryKey === undefined
       ? statedWorkingDirectory
@@ -894,7 +904,10 @@ async function runAttemptInWorkDir({
    */
   const seenToolCalls = new Set<string>();
   const repeatableToolCalls = new Set<string>();
-  const filesByPath = new Map(files.map(file => [file.path, file]));
+  const workspaceFiles = unstartedHandle
+    ? [...unstartedHandle.files.values()]
+    : files;
+  const filesByPath = new Map(workspaceFiles.map(file => [file.path, file]));
   /** The files whose bytes are a copy, because a read got them on the host. */
   const hostReadFiles = new Set<NormalizedFile>();
   const pi = createPi({
@@ -930,7 +943,7 @@ async function runAttemptInWorkDir({
       ? {}
       : {
           newWorkspace: {
-            files: files.map(file => ({
+            files: workspaceFiles.map(file => ({
               path: file.path,
               content: file.kind === 'text' ? file.text : file.bytes,
             })),
@@ -940,7 +953,12 @@ async function runAttemptInWorkDir({
               await startingSandbox?.settled(abortSignal);
             },
             claimHostRead: (toolCallId, filePath) => {
-              if (!startingSandbox || startingSandbox.isStarted) {
+              if (
+                !startingSandbox ||
+                startingSandbox.isStarted ||
+                // Another run may have changed the file by now.
+                unstartedHandle?.isStarted
+              ) {
                 return undefined;
               }
               const file = filesByPath.get(filePath);
@@ -1004,7 +1022,9 @@ async function runAttemptInWorkDir({
           abortSignal?.throwIfAborted();
         };
         if (startingSandbox) {
-          await startingSandbox.setUp(write);
+          await startingSandbox.setUp(
+            unstartedHandle ? () => Promise.resolve() : write,
+          );
           return;
         }
         try {
@@ -1034,7 +1054,7 @@ async function runAttemptInWorkDir({
     runContext.sandboxFailure = sandboxFailure.signal;
     startingSandbox = startSandbox({
       provider: sandboxProvider,
-      disposeSession: sandboxObserver.dispose,
+      disposeSession,
       sessionId,
       workingDirectory: expectedDirectory,
       ownWorkDir:
@@ -1044,6 +1064,8 @@ async function runAttemptInWorkDir({
       eager: eagerStart,
       abortSignal: runOptions.signal,
       onWorkingDirectory: directory => {
+        // The handle has done this, and the run starts again with it.
+        if (unstartedHandle) return;
         if (directoryKey !== undefined) {
           rememberWorkingDirectory(directoryKey, directory);
         } else if (directory !== expectedDirectory) {
@@ -1075,14 +1097,13 @@ async function runAttemptInWorkDir({
         resume: pinnedSessionId !== undefined && resumeFrom !== undefined,
         // Only a `vercel` sandbox with an id that is new has such a key.
         isVercelWithNewId: directoryKey !== undefined,
-        disposeSession: sandboxObserver.dispose,
+        disposeSession,
         ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
       });
     } catch (error) {
       runAttempt.progress.sandboxFailed = !runOptions.signal?.aborted;
       throw error;
     }
-    if (!ownsSandbox) sandboxObserver.reused();
     if (directoryKey !== undefined) {
       rememberWorkingDirectory(
         directoryKey,
@@ -1127,16 +1148,11 @@ async function runAttemptInWorkDir({
   // The harness never stops or destroys a sandbox it was handed, so runcell
   // disposes the sandboxes it owns.
   const endSandboxUse = async () => {
-    if (!ownsSandbox) {
-      sandboxObserver.released();
-      return;
-    }
     await bestEffort(async () => {
       if (startingSandbox) await startingSandbox.dispose();
-      else if (sandboxSession) {
-        await sandboxObserver.dispose(sandboxSession);
-      }
+      else if (sandboxSession) await disposeSession(sandboxSession);
     });
+    if (!ownsSandbox) sandboxObserver.released();
   };
   /** Report the error that the run rejects with. */
   const reportFailure = async (failure: Error) => {
@@ -2077,7 +2093,7 @@ export function resolveRunSandbox({
   workDirName?: string | undefined;
 }): {
   provider: SandboxProvider;
-  tracked: TrackedSandbox;
+  tracked: () => TrackedSandbox;
   sessionId: string | undefined;
   ownsSandbox: boolean;
   /** Whether the workspace files can still exist after the run. */
@@ -2098,12 +2114,34 @@ export function resolveRunSandbox({
   ownWorkingDirectory?: string | undefined;
   /** Whether such a sandbox is created before anything needs it. */
   eagerStart?: boolean;
+  /**
+   * Set when the run may start before the sandbox of this lazy handle. Runs on
+   * a handle whose start has begun wait for it, like runs on a live one.
+   */
+  unstartedHandle?: LazySandboxInternals;
 } {
-  const reused = getSandboxInternals(runOptions.sandbox);
+  const lazy = getLazySandboxInternals(runOptions.sandbox);
+  if (lazy && !lazy.live) {
+    const directory = lazy.isStarted ? undefined : lazy.workingDirectory();
+    return {
+      provider: createLazySandboxProvider(lazy),
+      tracked: () => lazy.tracked,
+      sessionId: lazy.sessionToken,
+      ownsSandbox: false,
+      outlivesRun: true,
+      fileCallLimits: lazy.fileCallLimits,
+      stopGrepEarly: lazy.stopGrepEarly,
+      ...(directory === undefined
+        ? {}
+        : { statedWorkingDirectory: directory, unstartedHandle: lazy }),
+    };
+  }
+
+  const reused = lazy?.live ?? getSandboxInternals(runOptions.sandbox);
   if (reused) {
     return {
       provider: createReusedSandboxProvider(reused),
-      tracked: reused.tracked,
+      tracked: () => reused.tracked,
       sessionId: reused.sessionToken,
       ownsSandbox: false,
       outlivesRun: true,
@@ -2113,9 +2151,10 @@ export function resolveRunSandbox({
   }
 
   const sandboxConfig = runSandboxConfig({ config, runOptions });
+  const tracked = trackSandbox(sandboxConfig.type, 'run');
   return {
     provider: createSandboxProvider(sandboxConfig, workDirName),
-    tracked: trackSandbox(sandboxConfig.type, 'run'),
+    tracked: () => tracked,
     sessionId: runOptions.sessionId,
     ownsSandbox: true,
     outlivesRun:
@@ -2390,144 +2429,6 @@ function formatPathSegment(
     return String(segment.key);
   }
   return String(segment);
-}
-
-/**
- * Directories per `mkdir -p` command when seeding files. Bounds the command
- * length so deep trees with long names stay well under shell argument limits.
- */
-const SEED_MKDIR_BATCH_SIZE = 200;
-
-async function seedFiles({
-  session,
-  workDir,
-  files,
-  limits,
-  abortSignal,
-}: {
-  session: SandboxContext['session'];
-  workDir: string;
-  files: NormalizedFile[];
-  limits: FileCallLimits;
-  abortSignal?: AbortSignal;
-}): Promise<void> {
-  // Every `session.run` is a shell spawn (host) or an HTTP round trip
-  // (remote), so create all parent directories in a few commands up front
-  // instead of one per file. Directories are created explicitly because not
-  // every sandbox backend creates parents on write.
-  const parentDirs = [
-    ...new Set(
-      files.map(file =>
-        path.posix.dirname(path.posix.join(workDir, file.path)),
-      ),
-    ),
-  ];
-  let madeParentDirs = true;
-  for (let i = 0; i < parentDirs.length; i += SEED_MKDIR_BATCH_SIZE) {
-    // Checked here too, because not every session honours the signal.
-    abortSignal?.throwIfAborted();
-    const batch = parentDirs.slice(i, i + SEED_MKDIR_BATCH_SIZE);
-    const { exitCode } = await session.run({
-      command: `mkdir -p ${batch.map(shellQuote).join(' ')}`,
-      ...(abortSignal ? { abortSignal } : {}),
-    });
-    if (exitCode !== 0) madeParentDirs = false;
-  }
-
-  const writeSeedFile = async (file: NormalizedFile): Promise<void> => {
-    abortSignal?.throwIfAborted();
-    const filePath = path.posix.join(workDir, file.path);
-    if (file.kind === 'text') {
-      await session.writeTextFile({
-        path: filePath,
-        content: file.text,
-        ...(abortSignal ? { abortSignal } : {}),
-      });
-    } else {
-      await session.writeBinaryFile({
-        path: filePath,
-        content: file.bytes,
-        ...(abortSignal ? { abortSignal } : {}),
-      });
-    }
-  };
-  // The call for a single file makes its parent directory again, so it is also
-  // the way to write if a directory is missing.
-  const { batch: batchLimits, writes: maxConcurrentWrites } = limits;
-  const writeFiles =
-    batchLimits && madeParentDirs ? vercelWriteFiles(session) : undefined;
-  const rounds = maxConcurrentWrites === 1 ? [files] : toSeedRounds(files);
-  for (const round of rounds) {
-    if (!batchLimits || !writeFiles) {
-      await forEachConcurrent(round, maxConcurrentWrites, writeSeedFile);
-      continue;
-    }
-    await forEachConcurrent(
-      toSeedBatches(round, batchLimits),
-      maxConcurrentWrites,
-      async batch => {
-        abortSignal?.throwIfAborted();
-        try {
-          await writeFiles(
-            batch.map(file => ({
-              path: path.posix.join(workDir, file.path),
-              content:
-                file.kind === 'text' ? Buffer.from(file.text) : file.bytes,
-            })),
-            abortSignal ? { signal: abortSignal } : undefined,
-          );
-        } catch (error) {
-          if (!isTooLargeError(error)) throw error;
-          for (const file of batch) await writeSeedFile(file);
-        }
-      },
-    );
-  }
-}
-
-/** A file above the byte limit gets a batch of its own. */
-function toSeedBatches(
-  files: NormalizedFile[],
-  limits: { files: number; bytes: number },
-): NormalizedFile[][] {
-  const batches: NormalizedFile[][] = [];
-  let batch: NormalizedFile[] = [];
-  let batchBytes = 0;
-  for (const file of files) {
-    const bytes =
-      file.kind === 'text'
-        ? Buffer.byteLength(file.text)
-        : file.bytes.byteLength;
-    if (
-      batch.length === 0 ||
-      batch.length === limits.files ||
-      batchBytes + bytes > limits.bytes
-    ) {
-      batch = [];
-      batchBytes = 0;
-      batches.push(batch);
-    }
-    batch.push(file);
-    batchBytes += bytes;
-  }
-  return batches;
-}
-
-/**
- * Split files into rounds that are written one after the other. Paths that
- * differ only in case or Unicode form go into different rounds: a filesystem
- * that stores them as one file keeps the last one, whatever finishes first.
- */
-function toSeedRounds(files: NormalizedFile[]): NormalizedFile[][] {
-  const rounds: NormalizedFile[][] = [];
-  const roundsByPath = new Map<string, number>();
-  for (const file of files) {
-    const key = file.path.normalize('NFC').toLowerCase();
-    const round = roundsByPath.get(key) ?? 0;
-    roundsByPath.set(key, round + 1);
-    (rounds[round] ??= []).push(file);
-  }
-  return rounds;
 }
 
 /**

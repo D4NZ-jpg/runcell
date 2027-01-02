@@ -16,7 +16,13 @@ import { createPatchedJustBashSandboxSession } from './just-bash-env.js';
 import { IndexedInMemoryFs } from './just-bash-indexed-fs.js';
 import type { CustomSandboxOption, SandboxProvider } from './sandbox.js';
 import type { SandboxEvent } from './sandbox-events.js';
-import { createSandbox } from './sandbox-handle.js';
+import {
+  createLazySandbox,
+  createLazySandboxProvider,
+  createSandbox,
+  getLazySandboxInternals,
+  type LazySandboxOptions,
+} from './sandbox-handle.js';
 import { createThread } from './thread.js';
 import type { AgentOptions } from './types.js';
 
@@ -535,17 +541,18 @@ describe(
   },
 );
 
-describe('onSandbox', { timeout: 60_000 }, () => {
-  const record = () => {
-    const seen: SandboxEvent[] = [];
-    return {
-      seen,
-      events: { onSandbox: (event: SandboxEvent) => void seen.push(event) },
-      types: () => seen.map(event => event.type),
-      last: () => seen.at(-1),
-    };
+/** Collects what `onSandbox` reports. */
+const record = () => {
+  const seen: SandboxEvent[] = [];
+  return {
+    seen,
+    events: { onSandbox: (event: SandboxEvent) => void seen.push(event) },
+    types: () => seen.map(event => event.type),
+    last: () => seen.at(-1),
   };
+};
 
+describe('onSandbox', { timeout: 60_000 }, () => {
   it('reports nothing for a run that starts no sandbox', async () => {
     const { provider, calls } = createProvider();
     const { seen, events } = record();
@@ -758,5 +765,397 @@ describe('onSandbox', { timeout: 60_000 }, () => {
 
     expect(ofRun.types()).toHaveLength(4);
     expect(ofRun.seen).toEqual(ofAgent.seen);
+  });
+});
+
+describe('createLazySandbox', { timeout: 60_000 }, () => {
+  const lazy = (provider: SandboxProvider, options?: LazySandboxOptions) =>
+    createLazySandbox(
+      { type: 'custom', provider, defaultWorkingDirectory: DIRECTORY },
+      options,
+    );
+  const read = (file: string): ToolCall => ({
+    name: 'read',
+    arguments: { file_path: file },
+  });
+
+  it('starts nothing for text-only runs, nor when it is destroyed unused', async () => {
+    const { provider, calls } = createProvider();
+    const { seen, events } = record();
+    const initialize = vi.fn();
+    const sandbox = lazy(provider, { events, initialize });
+    const agent = agentWith(provider, { events });
+    const thread = createThread();
+    model.script.answers = ['one', 'two'];
+    expect((await agent.run({ prompt: 'a', sandbox, thread })).text).toBe(
+      'one',
+    );
+    expect((await agent.run({ prompt: 'b', sandbox, thread })).text).toBe(
+      'two',
+    );
+    expect(JSON.stringify(model.requests[1])).toContain('one');
+    expect(sandbox.id).toBeUndefined();
+    await sandbox.destroy();
+
+    expect(calls).toHaveLength(0);
+    expect(initialize).not.toHaveBeenCalled();
+    expect(seen).toEqual([]);
+    await expect(sandbox.exec('true')).rejects.toThrow(
+      new InvalidOptionError('Sandbox has been destroyed.'),
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it('starts one sandbox for simultaneous runs and calls of the caller', async () => {
+    const { provider, calls, counts } = createProvider();
+    const { seen, events } = record();
+    const initialize = vi.fn<NonNullable<LazySandboxOptions['initialize']>>(
+      async workspace => {
+        await workspace.writeFile('ready.txt', 'ready');
+      },
+    );
+    const sandbox = lazy(provider, { events, initialize });
+    const agent = agentWith(provider, { events });
+    model.script.reply = request =>
+      request.messages.some(message => message.role === 'tool')
+        ? 'done'
+        : [bash('cat ready.txt')];
+    const [one, two, text] = await Promise.all([
+      agent.run({ prompt: 'one', sandbox }),
+      agent.run({ prompt: 'two', sandbox }),
+      sandbox.readTextFile('ready.txt'),
+    ]);
+
+    expect([one.text, two.text, text]).toEqual(['done', 'done', 'ready']);
+    const results = model.requests
+      .flatMap(request => request.messages)
+      .filter(message => message.role === 'tool');
+    expect(results).toHaveLength(2);
+    for (const result of results) {
+      expect(JSON.stringify(result.content)).toContain('ready');
+    }
+    expect(calls).toHaveLength(1);
+    expect(initialize).toHaveBeenCalledTimes(1);
+    expect(sandbox.id).toEqual(expect.any(String));
+    await sandbox.destroy();
+    expect(counts).toEqual({ created: 1, destroyed: 1, stopped: 0 });
+
+    const count = (type: SandboxEvent['type']) =>
+      seen.filter(event => event.type === type).length;
+    expect(new Set(seen.map(event => event.sandboxId)).size).toBe(1);
+    expect(count('started')).toBe(1);
+    expect(count('first-used')).toBe(1);
+    expect(count('reused')).toBe(2);
+    expect(count('released')).toBe(2);
+    expect(count('disposed')).toBe(1);
+  });
+
+  it('starts early on request, and does not count the preparation as use', async () => {
+    const { provider, calls } = createProvider();
+    const { events, types, last } = record();
+    const sandbox = lazy(provider, {
+      events,
+      initialize: workspace => workspace.writeFile('a.txt', 'a'),
+    });
+    await Promise.all([sandbox.start(), sandbox.start()]);
+    await sandbox.start();
+
+    expect(calls).toHaveLength(1);
+    expect(sandbox.id).toEqual(expect.any(String));
+    expect(types()).toEqual(['starting', 'started']);
+    await sandbox.destroy();
+    expect(last()).toMatchObject({ type: 'disposed', used: false });
+  });
+
+  it('keeps the files of a run that did not start it for later runs', async () => {
+    const { provider, calls } = createProvider();
+    const sandbox = lazy(provider, {
+      initialize: async workspace => {
+        await workspace.writeFile('in.txt', 'from initialize');
+        await workspace.writeFile('other.txt', 'other');
+      },
+    });
+    const agent = agentWith(provider);
+    const bytes = new TextEncoder().encode('first');
+    model.script.answers = ['hello', [read('in.txt')], 'seen'];
+    await agent.run({
+      prompt: 'one',
+      sandbox,
+      files: [{ path: 'in.txt', bytes }],
+    });
+    bytes.fill(0);
+    await agent.run({ prompt: 'two', sandbox });
+    expect(JSON.stringify(model.requests.at(-1)?.messages)).toContain('first');
+    expect(calls).toHaveLength(0);
+
+    expect(await sandbox.readTextFile('in.txt')).toBe('first');
+    expect(await sandbox.readTextFile('other.txt')).toBe('other');
+    expect(calls).toHaveLength(1);
+    await sandbox.destroy();
+  });
+
+  it('reads a file from the sandbox once another user has started it', async () => {
+    const { provider } = createProvider();
+    const sandbox = lazy(provider);
+    model.script.answers = [[read('in.txt')], 'done'];
+    const asked = createSignal();
+    const answer = createSignal();
+    const lookup = {
+      description: 'Wait.',
+      schema: z.object({}),
+      execute: async () => {
+        asked.send();
+        await answer.sent;
+        return 'ok';
+      },
+    };
+    model.script.answers.unshift([{ name: 'lookup', arguments: {} }]);
+    const run = agentWith(provider, { tools: { lookup } }).run({
+      prompt: 'go',
+      sandbox,
+      files: [{ path: 'in.txt', text: 'old' }],
+    });
+    await asked.sent;
+    await sandbox.writeFile('in.txt', 'new');
+    answer.send();
+    await run;
+
+    const result = model.requests
+      .at(-1)
+      ?.messages.filter(message => message.role === 'tool')
+      .at(-1);
+    expect(JSON.stringify(result?.content)).toContain('new');
+    await sandbox.destroy();
+  });
+
+  it('keeps the sandbox of a cancelled run for the next one', async () => {
+    const creating = createSignal();
+    const create = createSignal();
+    const { provider, calls, counts } = createProvider({
+      beforeCreate: () => {
+        creating.send();
+        return create.sent;
+      },
+    });
+    const { seen, events } = record();
+    const initialize = vi.fn();
+    const sandbox = lazy(provider, { events, initialize });
+    const agent = agentWith(provider, { events });
+    const controller = new AbortController();
+    model.script.answers = [[bash('true')], [bash('true')], 'done'];
+    const run = failureOf(
+      agent.run({ prompt: 'one', sandbox, signal: controller.signal }),
+    );
+    await creating.sent;
+    controller.abort();
+    expect(await run).toBeInstanceOf(TurnError);
+
+    create.send();
+    expect((await agent.run({ prompt: 'two', sandbox })).text).toBe('done');
+    await sandbox.destroy();
+    expect(calls).toHaveLength(1);
+    expect(initialize).toHaveBeenCalledTimes(1);
+    expect(counts).toEqual({ created: 1, destroyed: 1, stopped: 0 });
+    // The cancelled run never got the sandbox.
+    expect(seen.map(event => event.type)).toEqual([
+      'starting',
+      'started',
+      'reused',
+      'first-used',
+      'released',
+      'disposed',
+    ]);
+  });
+
+  it.each(['provider', 'initialize'])(
+    'tries again after the %s failed, without leaving a sandbox',
+    async source => {
+      let failures = 1;
+      const failOnce = () => {
+        if (failures-- > 0) throw new Error('not now');
+      };
+      const { provider, calls, counts } = createProvider(
+        source === 'provider' ? { beforeCreate: failOnce } : {},
+      );
+      const { seen, events } = record();
+      const sandbox = lazy(provider, {
+        events,
+        initialize: () => {
+          if (source === 'initialize') failOnce();
+        },
+      });
+      const agent = agentWith(provider);
+      model.script.answers = [[bash('true')], [bash('cat in.txt')], 'done'];
+      const error = await failureOf(
+        agent.run({
+          prompt: 'one',
+          sandbox,
+          files: [{ path: 'in.txt', text: 'kept' }],
+        }),
+      );
+      expect(error).toBeInstanceOf(TurnError);
+      expect((error as Error).message).toContain('not now');
+      expect(sandbox.id).toBeUndefined();
+      expect(counts.created).toBe(counts.destroyed);
+
+      await agent.run({ prompt: 'two', sandbox });
+      expect(JSON.stringify(model.requests.at(-1))).toContain('kept');
+      await sandbox.destroy();
+      expect(calls).toHaveLength(2);
+      expect(calls[0]?.sessionId).not.toBe(calls[1]?.sessionId);
+      expect(counts.created).toBe(counts.destroyed);
+      expect(new Set(seen.map(event => event.sandboxId)).size).toBe(2);
+    },
+  );
+
+  it.each(['creation', 'initialize'])(
+    'destroys a sandbox whose handle is destroyed during the %s',
+    async phase => {
+      const reached = createSignal();
+      const go = createSignal();
+      const { provider, counts } = createProvider(
+        phase === 'creation'
+          ? {
+              beforeCreate: () => {
+                reached.send();
+                return go.sent;
+              },
+            }
+          : {},
+      );
+      let signal: AbortSignal | undefined;
+      const sandbox = lazy(provider, {
+        initialize: (_, context) => {
+          signal = context.signal;
+          reached.send();
+          // Ignores the signal and never ends.
+          return new Promise(() => undefined);
+        },
+      });
+      const use = failureOf(sandbox.exec('true'));
+      await reached.sent;
+      const destroyed = sandbox.destroy();
+      go.send();
+      await destroyed;
+
+      expect(await use).toEqual(
+        new InvalidOptionError('Sandbox has been destroyed.'),
+      );
+      if (phase === 'initialize') expect(signal?.aborted).toBe(true);
+      expect(counts).toEqual({ created: 1, destroyed: 1, stopped: 0 });
+    },
+  );
+
+  it('repeats a cleanup that the provider did not confirm', async () => {
+    let refuse = true;
+    const { provider, counts } = createProvider({
+      beforeDestroy: () => {
+        if (refuse) throw new Error('unavailable');
+      },
+    });
+    const sandbox = lazy(provider, {
+      initialize: () => {
+        throw new Error('broken');
+      },
+    });
+    await expect(sandbox.start()).rejects.toThrow('broken');
+    expect(counts).toMatchObject({ created: 1, destroyed: 0 });
+    refuse = false;
+    await sandbox.destroy();
+    expect(counts).toMatchObject({ created: 1, destroyed: 1 });
+  });
+
+  it('rejects an initialize that waits for its own handle', async () => {
+    const { provider, counts } = createProvider();
+    const sandbox = lazy(provider, {
+      initialize: async () => {
+        await sandbox.exec('true');
+      },
+    });
+    await expect(sandbox.start()).rejects.toThrow(/must use the sandbox/);
+    expect(counts).toEqual({ created: 1, destroyed: 1, stopped: 0 });
+  });
+
+  it('starts before the model when it cannot know the directory', async () => {
+    const { provider, calls } = createProvider();
+    const sandbox = createLazySandbox({ type: 'custom', provider });
+    model.script.answers = ['hello'];
+    await agentWith(provider).run({ prompt: 'go', sandbox });
+    expect(calls).toHaveLength(1);
+    expect(sandbox.id).toEqual(expect.any(String));
+    await sandbox.destroy();
+  });
+
+  it('refuses a provider that reports another directory than stated', async () => {
+    const { provider, counts } = createProvider();
+    const sandbox = createLazySandbox({
+      type: 'custom',
+      provider,
+      defaultWorkingDirectory: '/elsewhere',
+    });
+    model.script.answers = [[bash('true')]];
+    const error = await failureOf(
+      agentWith(provider).run({ prompt: 'go', sandbox }),
+    );
+    expect((error as Error).message).toContain('/elsewhere');
+    expect(counts).toEqual({ created: 1, destroyed: 1, stopped: 0 });
+    await sandbox.destroy();
+  });
+
+  it('works with the virtual sandbox, in the directory that the model was told', async () => {
+    const { events, types } = record();
+    const sandbox = createLazySandbox('virtual', { events });
+    const { provider } = createProvider();
+    const agent = agentWith(provider);
+    model.script.answers = ['hello', [bash('pwd; echo a > a.txt')], 'done'];
+    await agent.run({ prompt: 'one', sandbox });
+    expect(types()).toEqual([]);
+    await agent.run({ prompt: 'two', sandbox });
+    expect(await sandbox.readTextFile('a.txt')).toBe('a\n');
+
+    const pwd = /\/home\/user\/pi-[\w-]+/;
+    const told = pwd.exec(JSON.stringify(model.requests[0]))?.[0];
+    const result = model.requests[2]?.messages.at(-1);
+    expect(told).toBeDefined();
+    expect(JSON.stringify(result?.content)).toContain(told);
+    await sandbox.destroy();
+  });
+
+  it('does not start for a run that is already cancelled', async () => {
+    const { provider, calls } = createProvider({
+      beforeCreate: () => {
+        throw new Error('not now');
+      },
+    });
+    const internals = getLazySandboxInternals(
+      createLazySandbox({ type: 'custom', provider }),
+    );
+    if (!internals) throw new Error('Expected a lazy handle.');
+    const reason = new Error('cancelled');
+    await expect(
+      createLazySandboxProvider(internals).createSession({
+        abortSignal: AbortSignal.abort(reason),
+      }),
+    ).rejects.toBe(reason);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('observes a failure of an initialize that destroys its handle', async () => {
+    const { provider, counts } = createProvider();
+    const sandbox = lazy(provider, {
+      initialize: () => {
+        void sandbox.destroy();
+        return Promise.reject(new Error('late'));
+      },
+    });
+    await expect(sandbox.start()).rejects.toThrow('has been destroyed');
+    await sandbox.destroy();
+    expect(counts).toEqual({ created: 1, destroyed: 1, stopped: 0 });
+  });
+
+  it('rejects an initialize that is not a function', () => {
+    expect(() =>
+      createLazySandbox('virtual', { initialize: 'x' as never }),
+    ).toThrow(InvalidOptionError);
   });
 });

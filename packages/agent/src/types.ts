@@ -14,7 +14,7 @@ import type {
 import type { CredentialAccount, Credentials } from './credentials.js';
 import type { FileInput } from './files.js';
 import type { SandboxOption } from './sandbox.js';
-import type { Sandbox } from './sandbox-handle.js';
+import type { LazySandbox, Sandbox } from './sandbox-handle.js';
 import type { Thread } from './thread.js';
 
 export type AgentSchema<TOutput = unknown> = StandardSchemaV1<unknown, TOutput>;
@@ -315,11 +315,12 @@ export interface RunOptionsBase<W extends string = string> {
   files?: FileInput[];
   /**
    * Where this run executes. Pass a live {@link Sandbox} handle to reuse an
-   * existing workspace you own (runcell will not destroy it), or a sandbox
+   * existing workspace you own (runcell will not destroy it), a
+   * {@link LazySandbox} that starts when a tool first needs it, or a sandbox
    * option for an ephemeral, runcell-managed sandbox. Defaults to the
    * agent-level sandbox.
    */
-  sandbox?: Sandbox | SandboxOption;
+  sandbox?: Sandbox | LazySandbox | SandboxOption;
   /**
    * Conversation to continue. When provided, prior turns are replayed as
    * context and the new user + agent turns are appended to it in place.

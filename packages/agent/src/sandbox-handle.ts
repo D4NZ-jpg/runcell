@@ -1,6 +1,8 @@
 import type { HarnessV1NetworkSandboxSession } from '@ai-sdk/harness';
 import { forEachConcurrent, HARNESS_ID } from '@local/harness-pi-raw';
+import { unlessAborted } from './abort.js';
 import { InvalidOptionError } from './errors.js';
+import type { NormalizedFile } from './files.js';
 import {
   createSandboxProvider,
   createVirtualSandboxProvider,
@@ -18,8 +20,16 @@ import {
   type TrackedSandbox,
 } from './sandbox-events.js';
 import { assertSafeWorkspacePath } from './paths.js';
+import {
+  expectedWorkingDirectory,
+  makeWorkDir,
+  rememberWorkingDirectory,
+  workingDirectoryKey,
+} from './sandbox-start.js';
+import { seedFiles } from './seed-files.js';
 import { shellQuote } from './shell.js';
 import type { AgentEvents } from './types.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
@@ -144,6 +154,40 @@ export interface CreateSandboxOptions {
 }
 
 /**
+ * A caller-owned sandbox that starts at its first use: an operation of this
+ * handle, a tool of a run that needs the sandbox, or {@link LazySandbox.start}.
+ * All of them share one start. After a failed one, the next use tries again
+ * with a new sandbox.
+ */
+export interface LazySandbox extends Omit<Sandbox, 'id'> {
+  /** Identifier of the sandbox, or `undefined` until it has started. */
+  readonly id: string | undefined;
+  /**
+   * Start the sandbox now. Resolves when it is ready, `initialize` included.
+   * Does nothing more if it has already started.
+   */
+  start(): Promise<void>;
+  /**
+   * Dispose the sandbox, also one that is still starting. If nothing started
+   * it, nothing starts now. Idempotent, like {@link Sandbox.destroy}.
+   */
+  destroy(): Promise<void>;
+}
+
+export interface LazySandboxOptions extends CreateSandboxOptions {
+  /**
+   * Prepares the workspace, once, before anything else uses the sandbox. If it
+   * fails, the sandbox is destroyed, and the next use starts a new one and
+   * calls this again. Use the `sandbox` that it gets and not the handle, which
+   * waits for this function. `signal` aborts when the handle is destroyed.
+   */
+  initialize?: (
+    sandbox: Omit<Sandbox, 'destroy'>,
+    context: { signal: AbortSignal },
+  ) => Promise<void> | void;
+}
+
+/**
  * Create a caller-owned sandbox handle on any configured backend. The handle
  * can be passed to multiple {@link Agent.run} calls to share one live
  * workspace; the caller must eventually call {@link Sandbox.destroy}.
@@ -218,43 +262,134 @@ async function createHandleFromProvider(
   const fileCallLimits = fileCallLimitsFor(config);
   const sessionToken = randomUUID();
   const tracked = trackSandbox(config.type, 'caller');
-  const observer = observeSandbox(tracked, onSandbox);
+  const observer = observeSandbox(() => tracked, onSandbox);
   const session = await observer
     .observeStart(provider)
     .createSession({ sessionId: sessionToken });
   try {
-    // Match the working directory the harness composes for this session, so
-    // the handle and later agent runs operate on exactly the same files.
-    const workDir = path.posix.join(
-      session.defaultWorkingDirectory,
-      `${HARNESS_ID}-${sessionToken}`,
-    );
-    const setup = await session.run({
-      command: `mkdir -p ${shellQuote(workDir)}`,
-    });
-    if (setup.exitCode !== 0) {
-      throw commandError('Failed to create sandbox workspace', setup);
-    }
-
-    const sandbox = new SessionSandbox(
+    return await openWorkspace({
       session,
-      capabilitiesFor(config),
-      workDir,
-      fileCallLimits.reads,
+      root: session.defaultWorkingDirectory,
+      config,
       observer,
-    );
-    internalsRegistry.set(sandbox, {
-      reusedSession: guardSession(session),
       tracked,
       sessionToken,
       fileCallLimits,
       stopGrepEarly,
     });
-    return sandbox;
   } catch (error) {
     await observer.dispose(session).catch(() => undefined);
     throw error;
   }
+}
+
+/** Make the workspace of a handle in `root` and wrap its session. */
+async function openWorkspace({
+  session,
+  root,
+  config,
+  observer,
+  tracked,
+  sessionToken,
+  fileCallLimits,
+  stopGrepEarly,
+}: Omit<SandboxInternals, 'reusedSession'> & {
+  session: HarnessV1NetworkSandboxSession;
+  root: string;
+  config: SandboxConfig;
+  observer: SandboxObserver;
+}): Promise<SessionSandbox> {
+  // Match the working directory the harness composes for this session, so
+  // the handle and later agent runs operate on exactly the same files.
+  const workDir = path.posix.join(root, workspaceName(sessionToken));
+  const setup = await session.run({
+    command: `mkdir -p ${shellQuote(workDir)}`,
+  });
+  if (setup.exitCode !== 0) {
+    throw commandError('Failed to create sandbox workspace', setup);
+  }
+
+  const sandbox = new SessionSandbox(
+    session,
+    capabilitiesFor(config),
+    workDir,
+    fileCallLimits.reads,
+    observer,
+  );
+  internalsRegistry.set(sandbox, {
+    reusedSession: guardSession(session, root),
+    tracked,
+    sessionToken,
+    fileCallLimits,
+    stopGrepEarly,
+  });
+  return sandbox;
+}
+
+function workspaceName(sessionToken: string): string {
+  return `${HARNESS_ID}-${sessionToken}`;
+}
+
+/**
+ * Create a caller-owned handle like {@link createSandbox}, without starting a
+ * sandbox. Runs on it ask the model first, and only a tool that needs the
+ * sandbox starts it.
+ */
+export function createLazySandbox(
+  option: SandboxOption = { type: 'virtual' },
+  { initialize, events }: LazySandboxOptions = {},
+): LazySandbox {
+  if (initialize !== undefined && typeof initialize !== 'function') {
+    throw new InvalidOptionError('"initialize" must be a function.');
+  }
+  return new LazySessionSandbox(
+    resolveSandboxConfig(option),
+    initialize,
+    events?.onSandbox,
+  );
+}
+
+/** What a run needs of a lazy handle. Internal. */
+export interface LazySandboxInternals {
+  readonly sessionToken: string;
+  readonly fileCallLimits: FileCallLimits;
+  readonly stopGrepEarly: boolean;
+  /** The sandbox of the latest start. */
+  readonly tracked: TrackedSandbox;
+  /** Whether a start has begun and has not failed. */
+  readonly isStarted: boolean;
+  /** The reuse state, once the sandbox is ready. */
+  readonly live: SandboxInternals | undefined;
+  /**
+   * Where the workspace will be, if a run can ask the model before the start.
+   * The same for every run from the first one on.
+   */
+  workingDirectory(): string | undefined;
+  /** What the start writes after `initialize`, by path. */
+  readonly files: ReadonlyMap<string, NormalizedFile>;
+  /** Add the files of a run. Only before the start. */
+  addFiles(files: readonly NormalizedFile[]): void;
+  /** Start the sandbox, or wait for the start that has begun. */
+  open(): Promise<SandboxInternals>;
+}
+
+const lazyRegistry = new WeakMap<LazySandbox, LazySandboxInternals>();
+
+/** The state of a handle from {@link createLazySandbox}. Internal. */
+export function getLazySandboxInternals(
+  sandbox: unknown,
+): LazySandboxInternals | undefined {
+  return typeof sandbox === 'object' && sandbox !== null
+    ? lazyRegistry.get(sandbox as LazySandbox)
+    : undefined;
+}
+
+/** Whether the caller owns this sandbox, started or not. Internal. */
+export function isSandboxHandle(sandbox: unknown): boolean {
+  return (
+    getSandboxInternals(sandbox) !== undefined ||
+    getLazySandboxInternals(sandbox) !== undefined
+  );
 }
 
 function capabilitiesFor(config: SandboxConfig): SandboxCapabilities {
@@ -347,6 +482,29 @@ export function createReusedSandboxProvider(
 }
 
 /**
+ * The same for a lazy handle, which the first session starts. An abort ends
+ * only the wait: the start goes on for the other users of the handle, and the
+ * handle knows its sandbox. Internal.
+ */
+export function createLazySandboxProvider(
+  internals: LazySandboxInternals,
+): SandboxProvider {
+  return {
+    specificationVersion: 'harness-sandbox-v1',
+    providerId: 'runcell-lazy-sandbox',
+    createSession: async options => {
+      // Before the start, which a cancelled run must not cause.
+      options?.abortSignal?.throwIfAborted();
+      const opened = internals.open();
+      const { reusedSession } = await (options?.abortSignal
+        ? unlessAborted(opened, options.abortSignal)
+        : opened);
+      return reusedSession;
+    },
+  };
+}
+
+/**
  * A view of a session with `stop`/`destroy` neutralized so nothing inside an
  * agent run (harness, adapter, or runcell's own cleanup) can dispose a
  * caller-owned sandbox. All other members forward to the session with the
@@ -357,12 +515,15 @@ export function createReusedSandboxProvider(
  */
 function guardSession(
   session: HarnessV1NetworkSandboxSession,
+  root: string,
 ): HarnessV1NetworkSandboxSession {
   return new Proxy({} as HarnessV1NetworkSandboxSession, {
     get(_target, prop) {
       if (prop === 'stop' || prop === 'destroy') {
         return () => Promise.resolve();
       }
+      // Runs put the workspace below this directory, as the handle did.
+      if (prop === 'defaultWorkingDirectory') return root;
       const value = Reflect.get(session, prop, session) as unknown;
       return typeof value === 'function'
         ? (value as (...args: unknown[]) => unknown).bind(session)
@@ -372,6 +533,24 @@ function guardSession(
       return prop === 'stop' || prop === 'destroy' || prop in session;
     },
   });
+}
+
+class KeyedLocks {
+  private readonly tails = new Map<string, Promise<unknown>>();
+
+  run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.tails.get(key) ?? Promise.resolve();
+    const result = previous.then(fn);
+    // Keep the chain alive even if fn rejects, so later calls still run.
+    this.tails.set(
+      key,
+      result.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return result;
+  }
 }
 
 /**
@@ -384,10 +563,10 @@ class SessionSandbox implements Sandbox {
   readonly capabilities: SandboxCapabilities;
 
   private readonly session: HarnessV1NetworkSandboxSession;
-  private readonly workDir: string;
+  readonly workDir: string;
   private readonly maxConcurrentReads: number;
   private readonly observer: SandboxObserver;
-  private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly locks = new KeyedLocks();
   private destroyed = false;
   private destroyPromise: Promise<void> | undefined;
 
@@ -519,21 +698,26 @@ class SessionSandbox implements Sandbox {
   }
 
   lock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const previous = this.locks.get(key) ?? Promise.resolve();
-    // Re-check at execution time: the handle may be destroyed while queued.
-    const result = previous.then(() => {
+    // Checked at execution time: the handle may be destroyed while queued.
+    return this.locks.run(key, () => {
       this.assertActive();
       return fn();
     });
-    // Keep the chain alive even if fn rejects, so later lock calls still run.
-    this.locks.set(
-      key,
-      result.then(
-        () => undefined,
-        () => undefined,
-      ),
+  }
+
+  /** The same workspace for its preparation, which is not a use of it. */
+  withoutEvents(): SessionSandbox {
+    return new SessionSandbox(
+      this.session,
+      this.capabilities,
+      this.workDir,
+      this.maxConcurrentReads,
+      {
+        ...this.observer,
+        used: () => undefined,
+        dispose: () => Promise.resolve(),
+      },
     );
-    return result;
   }
 
   destroy(): Promise<void> {
@@ -558,6 +742,264 @@ class SessionSandbox implements Sandbox {
 
   private resolve(filePath: string): string {
     return path.posix.join(this.workDir, assertSafeWorkspacePath(filePath));
+  }
+}
+
+/** The handle whose `initialize` is calling, if any. */
+const initializing = new AsyncLocalStorage<{
+  handle: LazySandbox;
+  isOver: boolean;
+}>();
+
+class LazySessionSandbox implements LazySandbox {
+  readonly capabilities: SandboxCapabilities;
+  exposeUrl?: (port: number) => Promise<string>;
+
+  private readonly provider: SandboxProvider;
+  private readonly fileCallLimits: FileCallLimits;
+  private readonly stopGrepEarly: boolean;
+  private readonly sessionToken = randomUUID();
+  private readonly locks = new KeyedLocks();
+  private readonly files = new Map<string, NormalizedFile>();
+  private readonly end = new AbortController();
+  /** Cleanups that the provider did not confirm; `destroy` repeats them. */
+  private readonly failedCleanups: (() => Promise<void>)[] = [];
+  private tracked: TrackedSandbox;
+  private opening: Promise<SessionSandbox> | undefined;
+  private live: SessionSandbox | undefined;
+  private directory: string | undefined;
+  private destroyPromise: Promise<void> | undefined;
+
+  constructor(
+    private readonly config: SandboxConfig,
+    private readonly initialize: LazySandboxOptions['initialize'],
+    private readonly onSandbox: AgentEvents['onSandbox'],
+  ) {
+    this.capabilities = capabilitiesFor(config);
+    this.provider = createSandboxProvider(
+      config,
+      workspaceName(this.sessionToken),
+    );
+    this.fileCallLimits = fileCallLimitsFor(config);
+    this.stopGrepEarly = config.type === 'virtual';
+    this.tracked = trackSandbox(config.type, 'caller');
+    if (this.capabilities.ports) {
+      this.exposeUrl = async port => {
+        const sandbox = await this.open();
+        if (!sandbox.exposeUrl) throw new Error('The sandbox has no ports.');
+        return sandbox.exposeUrl(port);
+      };
+    }
+    lazyRegistry.set(this, this.internals());
+  }
+
+  get id(): string | undefined {
+    return this.live?.id;
+  }
+
+  async start(): Promise<void> {
+    await this.open();
+  }
+
+  async exec(command: string, options?: ExecOptions): Promise<ExecResult> {
+    return (await this.open()).exec(command, options);
+  }
+
+  async readFile(filePath: string): Promise<Uint8Array | null> {
+    return (await this.open()).readFile(filePath);
+  }
+
+  async readTextFile(filePath: string): Promise<string | null> {
+    return (await this.open()).readTextFile(filePath);
+  }
+
+  async writeFile(
+    filePath: string,
+    content: Uint8Array | string,
+  ): Promise<void> {
+    return (await this.open()).writeFile(filePath, content);
+  }
+
+  async remove(filePath: string): Promise<void> {
+    return (await this.open()).remove(filePath);
+  }
+
+  async snapshot(): Promise<SandboxSnapshot> {
+    return (await this.open()).snapshot();
+  }
+
+  /** Needs no sandbox, so it starts none. */
+  lock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    return this.locks.run(key, () => {
+      this.end.signal.throwIfAborted();
+      return fn();
+    });
+  }
+
+  destroy(): Promise<void> {
+    this.destroyPromise ??= (async () => {
+      this.end.abort(new InvalidOptionError('Sandbox has been destroyed.'));
+      lazyRegistry.delete(this);
+      const live = await this.opening?.catch(() => undefined);
+      const cleanups = [
+        ...this.failedCleanups,
+        ...(live ? [() => live.destroy()] : []),
+      ];
+      const results = await Promise.allSettled(
+        cleanups.map(cleanup => cleanup()),
+      );
+      for (const result of results) {
+        if (result.status === 'rejected') throw result.reason;
+      }
+    })();
+    return this.destroyPromise;
+  }
+
+  private async open(): Promise<SessionSandbox> {
+    this.end.signal.throwIfAborted();
+    const caller = initializing.getStore();
+    if (caller?.handle === this && !caller.isOver) {
+      throw new InvalidOptionError(
+        'The "initialize" function of a lazy sandbox must use the sandbox that it gets, not the handle.',
+      );
+    }
+    if (!this.opening) {
+      const opening = this.begin();
+      this.opening = opening;
+      // Registered before any caller waits, so a caller that tries again after
+      // the failure begins a new start.
+      opening.catch(() => {
+        this.opening = undefined;
+      });
+    }
+    return this.opening;
+  }
+
+  private async begin(): Promise<SessionSandbox> {
+    const { signal } = this.end;
+    const tracked = trackSandbox(this.config.type, 'caller');
+    this.tracked = tracked;
+    const observer = observeSandbox(() => tracked, this.onSandbox);
+    // Without the signal: a cancelled request can still create a sandbox, and
+    // nothing would know that it exists. A new id for each start, because the
+    // sandbox of a failed one can still have the earlier id.
+    const session = await observer
+      .observeStart(this.provider)
+      .createSession({ sessionId: randomUUID() });
+    try {
+      signal.throwIfAborted();
+      const sandbox = await openWorkspace({
+        session,
+        root: await this.chooseRoot(session),
+        config: this.config,
+        observer,
+        tracked,
+        sessionToken: this.sessionToken,
+        fileCallLimits: this.fileCallLimits,
+        stopGrepEarly: this.stopGrepEarly,
+      });
+      signal.throwIfAborted();
+      await this.runInitialize(sandbox.withoutEvents());
+      await seedFiles({
+        session,
+        workDir: sandbox.workDir,
+        files: [...this.files.values()],
+        limits: this.fileCallLimits,
+        abortSignal: signal,
+      });
+      signal.throwIfAborted();
+      this.files.clear();
+      this.live = sandbox;
+      return sandbox;
+    } catch (error) {
+      const cleanup = () => observer.dispose(session);
+      await cleanup().catch(() => this.failedCleanups.push(cleanup));
+      throw error;
+    }
+  }
+
+  private async runInitialize(sandbox: SessionSandbox): Promise<void> {
+    const { initialize } = this;
+    if (!initialize) return;
+    const { signal } = this.end;
+    const scope = { handle: this, isOver: false };
+    try {
+      const initialized = initializing.run(scope, async () =>
+        initialize(sandbox, { signal }),
+      );
+      // Nothing waits for it if it has destroyed the handle already.
+      initialized.catch(() => undefined);
+      // Does not wait for a function that ignores the signal.
+      await unlessAborted(initialized, signal);
+    } finally {
+      scope.isOver = true;
+    }
+  }
+
+  /** The directory for the workspace: the one that runs expect, if possible. */
+  private async chooseRoot(
+    session: HarnessV1NetworkSandboxSession,
+  ): Promise<string> {
+    const { config, directory: expected } = this;
+    const actual = session.defaultWorkingDirectory;
+    let root = actual;
+    if (expected !== undefined && expected !== actual) {
+      if (config.type === 'custom') {
+        throw new InvalidOptionError(
+          `The custom sandbox reports the default working directory ${actual}, but its option "defaultWorkingDirectory" is ${expected}.`,
+        );
+      }
+      const workDir = path.posix.join(
+        expected,
+        workspaceName(this.sessionToken),
+      );
+      if (await makeWorkDir(session, workDir)) root = expected;
+    }
+    if (config.type === 'vercel') {
+      const key = workingDirectoryKey(config);
+      if (key !== undefined) rememberWorkingDirectory(key, root);
+    }
+    return root;
+  }
+
+  private internals(): LazySandboxInternals {
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const handle = this;
+    return {
+      sessionToken: handle.sessionToken,
+      fileCallLimits: handle.fileCallLimits,
+      stopGrepEarly: handle.stopGrepEarly,
+      files: handle.files,
+      get tracked() {
+        return handle.tracked;
+      },
+      get isStarted() {
+        return handle.opening !== undefined;
+      },
+      get live() {
+        return getSandboxInternals(handle.live);
+      },
+      workingDirectory: () =>
+        (handle.directory ??= expectedWorkingDirectory(handle.config)),
+      addFiles: files => {
+        for (const file of files) {
+          // Last in the order of writing, also when the path is not new.
+          handle.files.delete(file.path);
+          handle.files.set(
+            file.path,
+            // A copy: the caller can change its array before the start.
+            file.kind === 'text'
+              ? file
+              : { ...file, bytes: new Uint8Array(file.bytes) },
+          );
+        }
+      },
+      open: async () => {
+        const live = getSandboxInternals(await handle.open());
+        if (!live) throw new InvalidOptionError('Sandbox has been destroyed.');
+        return live;
+      },
+    };
   }
 }
 
