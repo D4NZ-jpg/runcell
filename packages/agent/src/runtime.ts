@@ -125,6 +125,7 @@ import { leaseThreadWorkDir, leaseWorkDir } from './workdir-lease.js';
 type RuntimeRunOptions = RunOptionsBase & {
   prompt: string;
   schema?: AgentSchema;
+  repairInstructions?: string;
 };
 
 /**
@@ -819,6 +820,7 @@ async function runAttemptInWorkDir({
     onReject: issues => {
       rejectedSubmissionIssues = issues;
     },
+    repairInstructions: runOptions.repairInstructions,
   });
 
   // Read before the engine loads, so that the run keeps the keys it started with.
@@ -1257,7 +1259,10 @@ async function runAttemptInWorkDir({
           prompt:
             attempt === 0
               ? joinSections(threadContext, runOptions.prompt)
-              : repairPrompt(rejectedSubmissionIssues),
+              : repairPrompt(
+                  rejectedSubmissionIssues,
+                  runOptions.repairInstructions,
+                ),
           abortSignal: turnAbortSignal,
         });
 
@@ -2147,22 +2152,29 @@ function recordThreadTurn(
 
 const REPAIR_ISSUES_MAX_LENGTH = 4000;
 
+/** A long issue list is cut, so what the model reads stays bounded. */
+function boundIssues(issues: string): string {
+  return issues.length > REPAIR_ISSUES_MAX_LENGTH
+    ? `${issues.slice(0, REPAIR_ISSUES_MAX_LENGTH)} […]`
+    : issues;
+}
+
 /**
  * The repair turn names the fields of the last rejected submission so the
- * model corrects them instead of guessing; a long issue list is cut to keep
- * the prompt bounded.
+ * model corrects them instead of guessing.
  */
-function repairPrompt(rejectedIssues: string | undefined): string {
+function repairPrompt(
+  rejectedIssues: string | undefined,
+  instructions: string | undefined,
+): string {
   const base =
     'Call submitResult now with a valid structured result for the previous task.';
-  if (rejectedIssues === undefined) {
-    return base;
-  }
-  const issues =
-    rejectedIssues.length > REPAIR_ISSUES_MAX_LENGTH
-      ? `${rejectedIssues.slice(0, REPAIR_ISSUES_MAX_LENGTH)} […]`
-      : rejectedIssues;
-  return `${base} The previous submitResult call was rejected by schema validation: ${issues}`;
+  return joinSections(
+    rejectedIssues === undefined
+      ? base
+      : `${base} The previous submitResult call was rejected by schema validation: ${rejectedIssues}`,
+    instructions,
+  );
 }
 
 function createTools({
@@ -2172,6 +2184,7 @@ function createTools({
   builtinTools,
   onSubmit,
   onReject,
+  repairInstructions,
 }: {
   tools: AgentOptions['tools'];
   runContext: RunContext;
@@ -2179,6 +2192,7 @@ function createTools({
   builtinTools?: AgentOptions['tools'];
   onSubmit: (value: unknown) => void;
   onReject: (issues: string) => void;
+  repairInstructions: string | undefined;
 }): ToolSet {
   const out: ToolSet = {};
 
@@ -2203,9 +2217,11 @@ function createTools({
         const validation = schema['~standard'].validate(input);
         const accept = (result: StandardSchemaV1.Result<unknown>) => {
           if (result.issues !== undefined) {
-            const issues = formatStandardSchemaIssues(result.issues);
+            const issues = boundIssues(
+              formatStandardSchemaIssues(result.issues),
+            );
             onReject(issues);
-            throw new Error(issues);
+            throw new Error(joinSections(issues, repairInstructions));
           }
           onSubmit(result.value);
           return { ok: true };

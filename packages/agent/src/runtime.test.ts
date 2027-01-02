@@ -4029,6 +4029,151 @@ describe('defaultRuntime', () => {
     expect(prompt.length).toBeLessThan(4200);
   });
 
+  describe('repairInstructions', () => {
+    const repairInstructions = 'Change only the named fields. Keep row order.';
+    const repairBase =
+      'Call submitResult now with a valid structured result for the previous task.';
+    const rejected =
+      ' The previous submitResult call was rejected by schema validation: ';
+    const row = z.object({ id: z.number(), name: z.string() });
+    const asyncRow = row.refine(value => Promise.resolve(value.id > 0), {
+      path: ['id'],
+      error: 'must be positive',
+    });
+
+    it.each([
+      {
+        kind: 'synchronous',
+        schema: row,
+        wrong: { id: 'x', name: 'a' },
+        issues: 'id: Invalid input: expected number, received string',
+      },
+      {
+        kind: 'asynchronous',
+        schema: asyncRow,
+        wrong: { id: -1, name: 'a' },
+        issues: 'id: must be positive',
+      },
+    ])(
+      'follow the issues of a $kind validator in both places the model reads them',
+      async ({ schema, wrong, issues }) => {
+        const toolErrors: string[] = [];
+        const state = installRuntimeMocks([
+          async function* (agent) {
+            try {
+              await agent.settings.tools['submitResult']?.execute(wrong, {
+                toolCallId: 'submit',
+              });
+            } catch (error) {
+              toolErrors.push((error as Error).message);
+            }
+            yield* [];
+          },
+          async function* (agent) {
+            await agent.submitAsync({ id: 1, name: 'a' });
+            yield* [];
+          },
+        ]);
+        const runtime = await loadRuntime();
+
+        const result = await runtime.run(
+          createRuntimeInput(schema, { runOptions: { repairInstructions } }),
+        );
+
+        expect(result.data).toEqual({ id: 1, name: 'a' });
+        expect(toolErrors).toEqual([`${issues}\n\n${repairInstructions}`]);
+        expect(
+          state.instances[0]?.streamCalls.map(call => call.prompt),
+        ).toEqual([
+          'do it',
+          `${repairBase}${rejected}${issues}\n\n${repairInstructions}`,
+        ]);
+      },
+    );
+
+    it('come with only the latest issues after successive failures', async () => {
+      const state = installRuntimeMocks([
+        agent => {
+          agent.submit({ id: 'x', name: 'a' });
+          return [];
+        },
+        agent => {
+          agent.submit({ id: 1, name: 2 });
+          return [];
+        },
+        agent => {
+          agent.submit({ id: 1, name: 'a' });
+          return [];
+        },
+      ]);
+      const runtime = await loadRuntime();
+
+      await runtime.run(
+        createRuntimeInput(row, {
+          config: { maxRepairs: 2 },
+          runOptions: { repairInstructions },
+        }),
+      );
+
+      expect(state.instances[0]?.streamCalls[2]?.prompt).toBe(
+        `${repairBase}${rejected}name: Invalid input: expected string, received number\n\n${repairInstructions}`,
+      );
+    });
+
+    it('reach the repair turn when no result was submitted', async () => {
+      const state = installRuntimeMocks([
+        () => [],
+        agent => {
+          agent.submit({ id: 1, name: 'a' });
+          return [];
+        },
+      ]);
+      const runtime = await loadRuntime();
+
+      await runtime.run(
+        createRuntimeInput(row, { runOptions: { repairInstructions } }),
+      );
+
+      expect(state.instances[0]?.streamCalls[1]?.prompt).toBe(
+        `${repairBase}\n\n${repairInstructions}`,
+      );
+    });
+
+    it('stay whole when a long issue list is cut', async () => {
+      const toolErrors: string[] = [];
+      const state = installRuntimeMocks([
+        async function* (agent) {
+          try {
+            await agent.settings.tools['submitResult']?.execute(
+              Array.from({ length: 500 }, () => ({ id: 'x', name: 'a' })),
+              { toolCallId: 'submit' },
+            );
+          } catch (error) {
+            toolErrors.push((error as Error).message);
+          }
+          yield* [];
+        },
+        agent => {
+          agent.submit([]);
+          return [];
+        },
+      ]);
+      const runtime = await loadRuntime();
+
+      await runtime.run(
+        createRuntimeInput(z.array(row), {
+          runOptions: { repairInstructions },
+        }),
+      );
+
+      const prompt = state.instances[0]?.streamCalls[1]?.prompt ?? '';
+      for (const text of [prompt, toolErrors[0] ?? '']) {
+        expect(text.endsWith(` […]\n\n${repairInstructions}`)).toBe(true);
+        expect(text.length).toBeLessThan(4300);
+      }
+    });
+  });
+
   it('accumulates per-turn usage and cost across repair turns', async () => {
     const finishPart = (input: number, output: number, costUsd: number) => ({
       type: 'finish',

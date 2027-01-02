@@ -33,7 +33,10 @@ import type {
   UIMessageStreamOptions,
 } from './types.js';
 
-type RunInput = RunOptionsBase & { schema?: AgentSchema };
+type RunInput = RunOptionsBase & {
+  schema?: AgentSchema;
+  repairInstructions?: string;
+};
 
 const RESERVED_TOOL_NAMES = new Set([
   'read',
@@ -258,6 +261,21 @@ function validateRunOptions(options: RunInput): void {
     throw new InvalidOptionError(
       'run "schema" must be Standard Schema-compatible.',
     );
+  }
+  if (options.repairInstructions !== undefined) {
+    if (
+      typeof options.repairInstructions !== 'string' ||
+      options.repairInstructions.trim().length === 0
+    ) {
+      throw new InvalidOptionError(
+        'run "repairInstructions" must be a non-empty string.',
+      );
+    }
+    if (options.schema === undefined) {
+      throw new InvalidOptionError(
+        'run "repairInstructions" requires a "schema".',
+      );
+    }
   }
   if (options.files !== undefined) {
     normalizeFiles(options.files);
