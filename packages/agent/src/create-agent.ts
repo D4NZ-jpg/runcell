@@ -15,7 +15,7 @@ import {
   type MessagesRunOptions,
 } from './runtime.js';
 import { resolveSandboxConfig, type SandboxConfig } from './sandbox.js';
-import { getSandboxInternals } from './sandbox-handle.js';
+import { isSandboxHandle } from './sandbox-handle.js';
 import { getThreadInternals } from './thread.js';
 import {
   uiChatMessageFileParts,
@@ -280,11 +280,8 @@ function validateRunOptions(options: RunInput): void {
   if (options.files !== undefined) {
     normalizeFiles(options.files);
   }
-  // A live sandbox handle is reused as-is; a sandbox option is validated eagerly.
-  if (
-    options.sandbox !== undefined &&
-    getSandboxInternals(options.sandbox) === undefined
-  ) {
+  // A sandbox handle is used as it is; a sandbox option is validated eagerly.
+  if (options.sandbox !== undefined && !isSandboxHandle(options.sandbox)) {
     resolveSandboxConfig(options.sandbox);
   }
   if (

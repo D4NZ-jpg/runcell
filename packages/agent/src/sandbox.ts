@@ -34,6 +34,9 @@ import { promisify } from 'node:util';
 import { InvalidOptionError } from './errors.js';
 
 const HOST_VIRTUAL_ROOT = '/workspace';
+
+/** Where just-bash starts. */
+export const VIRTUAL_HOME = '/home/user';
 /** The home directory of Vercel's managed images. */
 const VERCEL_HOME = '/vercel';
 /** Where the work directory of a run can be in a Vercel sandbox. */

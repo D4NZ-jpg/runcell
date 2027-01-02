@@ -16,7 +16,7 @@ import { createAgent } from './create-agent.js';
 import type { CredentialStore } from './credentials.js';
 import { TurnError } from './errors.js';
 import type { FileInput } from './files.js';
-import { createSandbox } from './sandbox-handle.js';
+import { createLazySandbox, createSandbox } from './sandbox-handle.js';
 import {
   createSandboxProvider,
   resolveSandboxConfig,
@@ -2451,6 +2451,61 @@ describe('a Vercel sandbox that is still starting', { timeout: 60_000 }, () => {
       Array.from({ length: 20 }, () => 'done'),
     );
     expect(api.createdCount()).toBe(21);
+    expect(api.sandboxes.size).toBe(0);
+  });
+});
+
+describe('a lazy handle on Vercel', { timeout: 60_000 }, () => {
+  const toldDirectory = (body: string | undefined) =>
+    /\/[\w/]+\/pi-[\w-]+/.exec(body ?? '')?.[0];
+
+  it('creates one sandbox for all runs, at the first tool, where the model was told', async () => {
+    // A managed image: runcell knows the directory without a first sandbox.
+    const { runtime: _runtime, ...managed } = settings;
+    const sandbox = createLazySandbox(managed);
+    const agent = createTestAgent();
+    provider.script.answers = ['hello'];
+    await agent.run({ prompt: 'one', sandbox });
+    expect(api.calls).toEqual([]);
+
+    provider.script.answers = [bash('pwd; echo a > a.txt'), 'done'];
+    await agent.run({ prompt: 'two', sandbox });
+    const told = toldDirectory(provider.requests[1]?.body);
+    expect(told).toMatch(/^\/vercel\/pi-/);
+    expect(provider.requests[2]?.body).toContain(`${told}\\n`);
+
+    provider.script.answers = [bash('cat a.txt'), 'done'];
+    await agent.run({ prompt: 'three', sandbox });
+    expect(toldDirectory(provider.requests[3]?.body)).toBe(told);
+    expect(await sandbox.readTextFile('a.txt')).toBe('a\n');
+    expect(api.createdCount()).toBe(1);
+    await sandbox.destroy();
+    expect(api.sandboxes.size).toBe(0);
+  });
+
+  it('starts the run again, with the same sandbox, when the directory is another one', async () => {
+    await warmUp({
+      cwd: '/other',
+      // The sandbox refuses the directory that runcell expects.
+      editCommand: command =>
+        command.includes('sudo -n mkdir') ? 'exit 1' : command,
+    });
+    const created = api.createdCount();
+    const sandbox = createLazySandbox(settings);
+    provider.script.answers = [bash('pwd'), bash('pwd'), 'done'];
+    const { result, error } = await observe(createTestAgent(), {
+      prompt: 'go',
+      sandbox,
+      files: [{ path: 'in.txt', text: 'in' }],
+    });
+
+    expect(error).toBeUndefined();
+    expect(result?.text).toBe('done');
+    expect(api.createdCount() - created).toBe(1);
+    const told = toldDirectory(provider.requests.at(-1)?.body);
+    expect(told).toMatch(/^\/other\/pi-/);
+    expect(await sandbox.readTextFile('in.txt')).toBe('in');
+    await sandbox.destroy();
     expect(api.sandboxes.size).toBe(0);
   });
 });

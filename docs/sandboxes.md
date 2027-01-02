@@ -54,6 +54,65 @@ uses the same workspace, and runcell does not stop or destroy the caller-owned
 session between runs. Omitting the option defaults to a virtual sandbox:
 `createSandbox()` is equivalent to `createSandbox({ type: 'virtual' })`.
 
+### Start it only when something needs it
+
+`createSandbox()` starts the sandbox at once. If some of your runs answer
+without a tool, use `createLazySandbox()`. It returns a handle immediately and
+starts nothing:
+
+```ts
+import { createLazySandbox } from 'runcell';
+
+const sandbox = createLazySandbox(
+  { type: 'vercel' },
+  {
+    async initialize(workspace, { signal }) {
+      await workspace.writeFile('catalog.csv', await loadCatalog({ signal }));
+    },
+  },
+);
+try {
+  await agent.run({ prompt: 'Is this question in scope?', sandbox }); // no VM
+  await agent.run({ prompt: 'Analyze catalog.csv.', sandbox }); // starts one
+} finally {
+  await sandbox.destroy(); // starts nothing if nothing used the handle
+}
+```
+
+- **What starts it:** a tool that needs the sandbox, an operation of the handle
+  such as `exec` or `readFile`, or `start()`. Simultaneous first uses share one
+  start and one call of `initialize`. `lock()` starts nothing.
+- **Start it early:** call `await sandbox.start()`. To prepare it while the model
+  answers, call `sandbox.start()` without `await`, and handle its rejection.
+- **`id`:** `undefined` until the sandbox is ready, `initialize` included.
+- **Order:** first `initialize`, then the `files` of your runs. The handle keeps
+  a copy of these files in memory until the start, also those of a run that used
+  no tool. Later runs on the handle therefore find them.
+- **A failed start:** runcell destroys the sandbox. The next use starts a new one
+  and calls `initialize` again. If the provider does not confirm the cleanup,
+  `destroy()` repeats it.
+- **A cancelled run:** the run stops waiting, but the start goes on for the other
+  users of the handle. `destroy()` also ends a sandbox that is still starting.
+
+In `initialize`, use the sandbox that it gets. The handle itself waits for
+`initialize`, so runcell rejects its use there.
+
+The model does not know what `initialize` writes until it looks. If it must know
+a file before its first request, such as `AGENTS.md` or a skill, pass the file in
+`files`, or call `start()` before the run.
+
+Runcell must tell the model the path of its workspace. Where it cannot know this
+path, the first run on the handle starts the sandbox before the model request:
+
+| Sandbox   | The first run starts it before the model request             |
+| --------- | ------------------------------------------------------------ |
+| `virtual` | never                                                        |
+| `vercel`  | in the [same cases as without a handle][vercel-start]        |
+| `custom`  | unless the option states `defaultWorkingDirectory`           |
+| `host`    | always, because `rootDir` can hold files the model must know |
+
+[vercel-start]: #when-the-sandbox-starts
+
 ## The Sandbox handle
 
 A handle is a live resource you can use without an agent:
@@ -650,7 +709,8 @@ Each event also has `sandboxId`, `provider`, `owner`, `runId`, `parentRunId`, an
 
 **One lifetime per sandbox.** The start and the disposal go only to the owner:
 the run that created the sandbox, or the listener of `createSandbox()`. Runs on
-your handle report `reused` and `released` with the same `sandboxId`. You can
+your handle report `reused` and `released` with the same `sandboxId`. A run that
+never needed the sandbox of a lazy handle reports neither. You can
 therefore use one listener for both and add up `lifetimeMs`. `first-used` comes
 once per sandbox, from the run or the handle that caused it. A run that moves to
 another login can report more than one `reused` and `released`.
@@ -661,6 +721,8 @@ another login can report more than one `reused` and `released`.
   files in `rootDir` stay.
 - `stopped`: a `custom` provider has no `destroy`, and confirmed a stop.
 - `unknown`: the provider returned an error. The sandbox can still be running.
+  A lazy handle repeats a failed cleanup of its start in `destroy()`, which adds
+  a second `disposed` with the same `sandboxId`. Use the last one.
 
 If there is no `disposed` event, the outcome is also unknown: for example, the
 process ended first. After an abort, `started` and `disposed` can come after the
@@ -677,3 +739,4 @@ can contain your `sessionId`. Errors in a listener do not change the run.
 | ----------------------------------- | -------------- | --------------- | ------------------------- |
 | nothing / `'virtual'` / mode option | runcell        | runcell         | no                        |
 | a `Sandbox` handle                  | you            | **you**         | yes                       |
+| a `LazySandbox` handle              | its first use  | **you**         | yes                       |

@@ -72,6 +72,7 @@ export { createSandboxProvider, resolveSandboxConfig } from './sandbox.js';
 
 export {
   createSandbox,
+  createLazySandbox,
   createVirtualSandbox,
   restoreSandbox,
 } from './sandbox-handle.js';
@@ -84,6 +85,8 @@ export type {
   ExecResult,
   VirtualSandboxOptions,
   CreateSandboxOptions,
+  LazySandbox,
+  LazySandboxOptions,
 } from './sandbox-handle.js';
 export type { SandboxEvent } from './sandbox-events.js';
 

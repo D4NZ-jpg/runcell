@@ -33,9 +33,13 @@ class Provider implements SandboxProvider {
 
 function observe() {
   const events: SandboxEvent[] = [];
-  const observer = observeSandbox(trackSandbox('custom', 'run'), event => {
-    events.push(event);
-  });
+  const sandbox = trackSandbox('custom', 'run');
+  const observer = observeSandbox(
+    () => sandbox,
+    event => {
+      events.push(event);
+    },
+  );
   return { events, observer };
 }
 

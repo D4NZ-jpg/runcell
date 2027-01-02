@@ -94,23 +94,23 @@ run(options: RunOptionsBase): Promise<RunResult<undefined>>;
 
 ### Run options
 
-| Option               | Type                                  | Description                                                                                                                                                                                   |
-| -------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `prompt`             | `string`                              | The task prompt. Supply either `prompt` or `messages`.                                                                                                                                        |
-| `messages`           | `readonly UIChatMessage[]`            | A UI chat history (AI SDK `UIMessage` shape). Must end with a user message. Earlier turns are sent before it. File parts on every user message become workspace files under `attachments/`.   |
-| `conversationId`     | `string`                              | Stable, application-scoped identity for provider cache affinity. Does not store history or reuse a workspace. See below.                                                                      |
-| `maxAttachmentBytes` | `number`                              | Per-attachment size limit for `file` parts in `messages`. Defaults to 20 MB.                                                                                                                  |
-| `schema`             | `AgentSchema`                         | Structured output contract ([Standard Schema](https://standardschema.dev)). Omit for a plain turn.                                                                                            |
-| `repairInstructions` | `string`                              | How to correct a result that the schema rejected. Requires `schema`. See [Repair turns](./structured-output.md#repair-turns).                                                                 |
-| `files`              | `FileInput[]`                         | Files seeded into the workspace before the run. Relative paths only.                                                                                                                          |
-| `sandbox`            | `Sandbox \| SandboxOption`            | A caller-owned handle that Runcell does not destroy, or an ephemeral mode option.                                                                                                             |
-| `thread`             | `Thread`                              | Conversation to continue. A successful or aborted run mutates it in place; see [Threads](./threads.md#failed-and-aborted-runs).                                                               |
-| `events`             | `AgentEvents`                         | Per-run lifecycle callbacks, invoked in addition to the agent-level ones.                                                                                                                     |
-| `pi`                 | `{ thinkingLevel?: PiThinkingLevel }` | Per-run thinking-level override. The only accepted key is `thinkingLevel`. It wins for this run only.                                                                                         |
-| `sessionId`          | `string`                              | Id of the session and sandbox. With a `thread` that has a stored continuation, runcell resumes the sandbox. If it is gone, Vercel runs get an empty one. Use one id for one run at a time.    |
-| `signal`             | `AbortSignal`                         | Cancels the run.                                                                                                                                                                              |
-| `timeoutMs`          | `number`                              | Total run budget in milliseconds. The run aborts at the end of the budget. Time spent waiting for a concurrency slot counts against it. Children stay within their parent's remaining budget. |
-| `concurrency`        | `RunConcurrencyOptions`               | Per-run `{ workload?, metadata? }`. The agent's limiter sets the type of `workload`. Needs a limiter on the agent or the parent run. See [Concurrency limits](./concurrency.md).              |
+| Option               | Type                                      | Description                                                                                                                                                                                   |
+| -------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `prompt`             | `string`                                  | The task prompt. Supply either `prompt` or `messages`.                                                                                                                                        |
+| `messages`           | `readonly UIChatMessage[]`                | A UI chat history (AI SDK `UIMessage` shape). Must end with a user message. Earlier turns are sent before it. File parts on every user message become workspace files under `attachments/`.   |
+| `conversationId`     | `string`                                  | Stable, application-scoped identity for provider cache affinity. Does not store history or reuse a workspace. See below.                                                                      |
+| `maxAttachmentBytes` | `number`                                  | Per-attachment size limit for `file` parts in `messages`. Defaults to 20 MB.                                                                                                                  |
+| `schema`             | `AgentSchema`                             | Structured output contract ([Standard Schema](https://standardschema.dev)). Omit for a plain turn.                                                                                            |
+| `repairInstructions` | `string`                                  | How to correct a result that the schema rejected. Requires `schema`. See [Repair turns](./structured-output.md#repair-turns).                                                                 |
+| `files`              | `FileInput[]`                             | Files seeded into the workspace before the run. Relative paths only.                                                                                                                          |
+| `sandbox`            | `Sandbox \| LazySandbox \| SandboxOption` | A caller-owned handle that Runcell does not destroy, or an ephemeral mode option.                                                                                                             |
+| `thread`             | `Thread`                                  | Conversation to continue. A successful or aborted run mutates it in place; see [Threads](./threads.md#failed-and-aborted-runs).                                                               |
+| `events`             | `AgentEvents`                             | Per-run lifecycle callbacks, invoked in addition to the agent-level ones.                                                                                                                     |
+| `pi`                 | `{ thinkingLevel?: PiThinkingLevel }`     | Per-run thinking-level override. The only accepted key is `thinkingLevel`. It wins for this run only.                                                                                         |
+| `sessionId`          | `string`                                  | Id of the session and sandbox. With a `thread` that has a stored continuation, runcell resumes the sandbox. If it is gone, Vercel runs get an empty one. Use one id for one run at a time.    |
+| `signal`             | `AbortSignal`                             | Cancels the run.                                                                                                                                                                              |
+| `timeoutMs`          | `number`                                  | Total run budget in milliseconds. The run aborts at the end of the budget. Time spent waiting for a concurrency slot counts against it. Children stay within their parent's remaining budget. |
+| `concurrency`        | `RunConcurrencyOptions`                   | Per-run `{ workload?, metadata? }`. The agent's limiter sets the type of `workload`. Needs a limiter on the agent or the parent run. See [Concurrency limits](./concurrency.md).              |
 
 The per-run `pi` object accepts only `thinkingLevel`. Extensions stay
 agent-level. Invalid values make `run()` throw `InvalidOptionError` before the
@@ -264,6 +264,14 @@ and workspace. Runcell does not destroy caller-owned handles.
 
 If provider session creation succeeds but workspace setup fails, runcell
 destroys the session before rejecting.
+
+### `createLazySandbox(option?: SandboxOption, options?: LazySandboxOptions): LazySandbox`
+
+Creates a caller-owned handle that starts at its first use. It has the operations
+of [`Sandbox`](#sandbox), and `start()`. Its `id` is `undefined` until the sandbox
+is ready. `options.initialize(sandbox, { signal })` prepares the workspace once,
+and `options.events.onSandbox` is the same as for `createSandbox()`. See
+[Start it only when something needs it](./sandboxes.md#start-it-only-when-something-needs-it).
 
 ### `createVirtualSandbox(options?): Promise<Sandbox>`
 

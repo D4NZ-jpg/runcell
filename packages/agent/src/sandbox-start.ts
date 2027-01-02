@@ -3,7 +3,13 @@ import type { HarnessV1NetworkSandboxSession } from '@ai-sdk/harness';
 import type { HarnessAgentSandboxCreator } from '@ai-sdk/harness/agent';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import { unlessAborted } from './abort.js';
-import type { SandboxProvider, VercelSandboxOption } from './sandbox.js';
+import {
+  ownWorkingDirectory,
+  VIRTUAL_HOME,
+  type SandboxConfig,
+  type SandboxProvider,
+  type VercelSandboxOption,
+} from './sandbox.js';
 
 /**
  * The sandbox reports another default working directory than the one the model
@@ -71,6 +77,31 @@ export function rememberWorkingDirectory(key: string, directory: string): void {
   const [oldest] = workingDirectories.keys();
   if (workingDirectories.size > MAX_WORKING_DIRECTORIES && oldest) {
     workingDirectories.delete(oldest);
+  }
+}
+
+/**
+ * The default working directory that a new sandbox will report, if that is
+ * known before it exists. Not for `host`: its directory can already hold files
+ * that the model must know from the start.
+ */
+export function expectedWorkingDirectory(
+  config: SandboxConfig,
+): string | undefined {
+  switch (config.type) {
+    case 'virtual':
+      return VIRTUAL_HOME;
+    case 'host':
+      return undefined;
+    case 'vercel': {
+      const key = workingDirectoryKey(config);
+      return (
+        (key === undefined ? undefined : knownWorkingDirectory(key)) ??
+        ownWorkingDirectory(config)
+      );
+    }
+    case 'custom':
+      return config.defaultWorkingDirectory;
   }
 }
 
@@ -262,7 +293,7 @@ export function startSandbox({
 }
 
 /** Make a directory outside the default one. Resolves to whether it is usable. */
-async function makeWorkDir(
+export async function makeWorkDir(
   session: HarnessV1NetworkSandboxSession,
   workDir: string,
 ): Promise<boolean> {
