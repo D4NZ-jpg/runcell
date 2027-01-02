@@ -1537,6 +1537,212 @@ describe('createPiSession', () => {
     );
   });
 
+  describe('one terminal result per tool call', () => {
+    type Listener = (event: unknown) => void;
+    const error = { output: { error: 'lookup failed' }, isError: true };
+    const success = { output: { weather: 'sunny' } };
+
+    /**
+     * A session whose turns run one `weather` call each. `beforeExecute` holds
+     * Pi between the start event and `execute`; `beforeEnd` holds it between
+     * the settled tool and the end event.
+     */
+    async function startWeatherSession(
+      name: string,
+      {
+        beforeExecute = async () => {},
+        beforeEnd = async () => {},
+        signal,
+      }: {
+        beforeExecute?: (turn: number) => Promise<void>;
+        beforeEnd?: (turn: number) => Promise<void>;
+        signal?: AbortSignal;
+      },
+    ) {
+      const listeners: Listener[] = [];
+      const modelResults: unknown[] = [];
+      const emitted: Record<string, unknown>[] = [];
+      let turn = 0;
+      const send = (event: unknown) => {
+        for (const listener of listeners) listener(event);
+      };
+      const prompt = vi.fn(async () => {
+        const current = turn++;
+        const tool = piMock.customTools.find(tool => tool.name === 'weather');
+        if (!tool) throw new Error('Expected weather tool.');
+        const call = { toolCallId: 'call_0', toolName: 'weather' };
+        send({ type: 'tool_execution_start', ...call, args: {} });
+        await beforeExecute(current);
+        const result = (await tool.execute(
+          'call_0',
+          {},
+          signal,
+          undefined,
+          undefined as never,
+        )) as { isError?: boolean };
+        modelResults.push(result);
+        await beforeEnd(current);
+        send({
+          type: 'tool_execution_end',
+          ...call,
+          result,
+          isError: result.isError === true,
+        });
+      });
+      piMock.session = createPiAgentSession({
+        prompt,
+        subscribe: vi.fn((listener: Listener) => {
+          listeners.push(listener);
+          return () => {};
+        }),
+      });
+      const session = await openPiSession({
+        sessionId: `session-${name}`,
+        sessionWorkDir: `/sandbox/work-${name}`,
+      });
+      return {
+        modelResults,
+        startTurn: () =>
+          session.doPromptTurn({
+            prompt: 'go',
+            tools: [{ name: 'weather' }] as HarnessV1ToolSpec[],
+            emit: part => {
+              emitted.push(part as unknown as Record<string, unknown>);
+            },
+          }),
+        calls: () => emitted.filter(part => part['type'] === 'tool-call'),
+        callerResults: () =>
+          emitted
+            .filter(part => part['type'] === 'tool-result')
+            .map(part => ({
+              output: part['result'],
+              ...(part['isError'] ? { isError: true } : {}),
+            })),
+      };
+    }
+
+    const modelResult = (result: { output: unknown; isError?: boolean }) => ({
+      content: [{ type: 'text', text: JSON.stringify(result.output) }],
+      details: undefined,
+      ...(result.isError ? { isError: true } : {}),
+    });
+
+    it.each([
+      ['error then success', error, success],
+      ['success then error', success, error],
+    ])('keeps the first early result: %s', async (name, first, second) => {
+      const gate = createDeferred<void>();
+      const run = await startWeatherSession(`early-${name.replaceAll(' ', '-')}`, {
+        beforeExecute: () => gate.promise,
+      });
+      const control = await run.startTurn();
+      await vi.waitFor(() => expect(run.calls()).toHaveLength(1));
+      await control.submitToolResult({ toolCallId: 'call_0', ...first });
+      await control.submitToolResult({ toolCallId: 'call_0', ...second });
+      gate.resolve();
+      await control.done;
+
+      expect(run.modelResults).toEqual([modelResult(first)]);
+      expect(run.callerResults()).toEqual([first]);
+    });
+
+    it.each([
+      ['error then success', error, success],
+      ['success then error', success, error],
+    ])('keeps the first late result: %s', async (name, first, second) => {
+      const executing = createDeferred<void>();
+      const gate = createDeferred<void>();
+      const run = await startWeatherSession(`late-${name.replaceAll(' ', '-')}`, {
+        beforeExecute: async () => {
+          setTimeout(() => executing.resolve(), 0);
+        },
+        beforeEnd: () => gate.promise,
+      });
+      const control = await run.startTurn();
+      await executing.promise;
+      await control.submitToolResult({ toolCallId: 'call_0', ...first });
+      await control.submitToolResult({ toolCallId: 'call_0', ...second });
+      gate.resolve();
+      await control.done;
+
+      expect(run.modelResults).toEqual([modelResult(first)]);
+      expect(run.callerResults()).toEqual([first]);
+    });
+
+    it('keeps the cancellation when the host result arrives after it', async () => {
+      const piAbort = new AbortController();
+      const settled = createDeferred<void>();
+      const gate = createDeferred<void>();
+      const run = await startWeatherSession('cancelled-first', {
+        signal: piAbort.signal,
+        beforeEnd: () => {
+          settled.resolve();
+          return gate.promise;
+        },
+      });
+      const control = await run.startTurn();
+      await vi.waitFor(() => expect(run.calls()).toHaveLength(1));
+      piAbort.abort();
+      await settled.promise;
+      await control.submitToolResult({ toolCallId: 'call_0', ...success });
+      gate.resolve();
+      await control.done;
+
+      const cancelled = {
+        output: { error: 'Operation aborted' },
+        isError: true,
+      };
+      expect(run.modelResults).toEqual([modelResult(cancelled)]);
+      expect(run.callerResults()).toEqual([
+        { output: JSON.stringify(cancelled.output), isError: true },
+      ]);
+    });
+
+    it('ignores a result of an earlier turn when a later turn reuses the id', async () => {
+      const gate = createDeferred<void>();
+      const run = await startWeatherSession('reused-id', {
+        beforeExecute: turn => (turn === 1 ? gate.promise : Promise.resolve()),
+      });
+      const first = await run.startTurn();
+      await first.submitToolResult({ toolCallId: 'call_0', ...success });
+      await first.done;
+
+      const second = await run.startTurn();
+      await vi.waitFor(() => expect(run.calls()).toHaveLength(2));
+      await first.submitToolResult({ toolCallId: 'call_0', output: 'stale' });
+      await second.submitToolResult({ toolCallId: 'call_0', ...error });
+      gate.resolve();
+      await second.done;
+
+      expect(run.modelResults).toEqual([
+        modelResult(success),
+        modelResult(error),
+      ]);
+      expect(run.callerResults()).toEqual([success, error]);
+    });
+
+    it('drops a result that arrives after its turn ended without the call', async () => {
+      const run = await startWeatherSession('interrupted-turn', {
+        beforeExecute: async turn => {
+          if (turn === 0) throw new Error('interrupted');
+        },
+      });
+      const first = await run.startTurn();
+      await first.done;
+      await first.submitToolResult({ toolCallId: 'call_0', output: 'stale' });
+
+      const second = await run.startTurn();
+      await vi.waitFor(() => expect(run.calls()).toHaveLength(2));
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(run.modelResults).toEqual([]);
+      await second.submitToolResult({ toolCallId: 'call_0', ...success });
+      await second.done;
+
+      expect(run.modelResults).toEqual([modelResult(success)]);
+      expect(run.callerResults()).toEqual([success]);
+    });
+  });
+
   it('settles a waiting tool when the turn is aborted', async () => {
     const piAbort = new AbortController();
     let resolvedToolResult: unknown;

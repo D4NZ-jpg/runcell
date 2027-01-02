@@ -47,11 +47,12 @@ export interface PiTranslatorState {
    */
   hostToolResults: Map<string, unknown>;
   /**
-   * Tool-call ids of host tools Pi has started (`tool_execution_start`) and
-   * not yet ended. The session only keeps a host result that arrives before
-   * Pi awaits the tool for calls in this set; the harness also submits
-   * denials for extension tools it does not know, and those must not shadow
-   * the extension's own result.
+   * Tool-call ids of host tools Pi has started (`tool_execution_start`) that
+   * have no result yet: the host's, an abort, or the end of the call. The
+   * session only keeps a host result that arrives before Pi awaits the tool
+   * for calls in this set; the harness also submits denials for extension
+   * tools it does not know, and those must not shadow the extension's own
+   * result.
    */
   activeHostToolCalls: Set<string>;
   /**

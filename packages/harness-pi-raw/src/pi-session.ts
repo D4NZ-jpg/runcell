@@ -1088,6 +1088,7 @@ export async function createPiSession(
     }
     pendingToolResults.clear();
     earlyToolResults.clear();
+    translatorState?.activeHostToolCalls.clear();
   }
 
   function isDuplicateToolCall(toolCallId: string): boolean {
@@ -1163,6 +1164,7 @@ export async function createPiSession(
     done: Promise<void>;
     abortSignal?: AbortSignal;
   }): HarnessV1PromptControl {
+    const turnState = translatorState;
     const abortHandler = () => {
       silentAbort = input.abortSignal?.reason === PI_SILENT_TURN_ABORT_REASON;
       piSession?.abort().catch(() => {});
@@ -1184,12 +1186,19 @@ export async function createPiSession(
     }
 
     return {
+      /*
+       * The first result settles the call, for the model and for the caller.
+       * A call leaves `activeHostToolCalls` when it has its result, so a later
+       * delivery finds nothing to settle. Ids repeat between turns, so a
+       * control settles only calls of its own turn.
+       */
       async submitToolResult(args) {
+        if (turnState !== translatorState) return;
         if (isDuplicateToolCall(args.toolCallId)) return;
         const result = { output: args.output, isError: args.isError === true };
         const pending = pendingToolResults.get(args.toolCallId);
         if (!pending) {
-          if (translatorState?.activeHostToolCalls.has(args.toolCallId)) {
+          if (translatorState?.activeHostToolCalls.delete(args.toolCallId)) {
             keepHostToolResult(translatorState, args.toolCallId, args.output);
             earlyToolResults.set(args.toolCallId, result);
           } else {
@@ -1198,6 +1207,7 @@ export async function createPiSession(
           return;
         }
         pendingToolResults.delete(args.toolCallId);
+        translatorState?.activeHostToolCalls.delete(args.toolCallId);
         /*
          * Preserve the original output so the result projection can surface it
          * unchanged. The tool handler stringifies the output for the runtime
@@ -1243,6 +1253,9 @@ export async function createPiSession(
           early: earlyToolResults,
           isDuplicate: isDuplicateToolCall,
           settleOnAbort: () => !silentAbort,
+          onAborted: toolCallId => {
+            translatorState?.activeHostToolCalls.delete(toolCallId);
+          },
           defineTool,
         }),
       ),
@@ -1715,6 +1728,8 @@ export async function createPiSession(
       }
       currentEmit = undefined;
       earlyToolResults.clear();
+      // A call that the turn left behind must not accept a result any more.
+      translatorState?.activeHostToolCalls.clear();
     });
     activeTurn = done;
 
@@ -2440,12 +2455,15 @@ function buildUserToolDefinition(
     early,
     isDuplicate,
     settleOnAbort,
+    onAborted,
     defineTool,
   }: {
     pending: Map<string, PendingToolResult>;
     early: Map<string, HostToolResult>;
     isDuplicate: (toolCallId: string) => boolean;
     settleOnAbort: () => boolean;
+    /** The abort settled the call, so it takes no host result any more. */
+    onAborted: (toolCallId: string) => void;
     defineTool: PiCodingAgentModule['defineTool'];
   },
 ): ToolDefinition {
@@ -2475,6 +2493,7 @@ function buildUserToolDefinition(
         const abort = () => {
           if (!settleOnAbort()) return;
           pending.delete(toolCallId);
+          onAborted(toolCallId);
           resolve({ output: { error: 'Operation aborted' }, isError: true });
         };
         pending.set(toolCallId, {
