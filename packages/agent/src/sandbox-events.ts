@@ -58,6 +58,11 @@ export type SandboxEvent = SandboxEventBase &
     | { type: 'reused' }
     /** That run no longer uses it. The sandbox itself goes on. */
     | { type: 'released'; heldMs: number }
+    /**
+     * The caller let go of its handle, and the sandbox goes on. Also when an
+     * attached sandbox does not have the workspace.
+     */
+    | { type: 'detached'; heldMs: number }
     | {
         type: 'disposed';
         /**
@@ -67,9 +72,12 @@ export type SandboxEvent = SandboxEventBase &
          *   running.
          */
         outcome: 'destroyed' | 'stopped' | 'unknown';
-        /** From `started` until the provider answered. */
+        /**
+         * From `started` until the provider answered. For an attached sandbox,
+         * from its first start in any process, also if it was stopped between.
+         */
         lifetimeMs: number;
-        /** Whether there was a `first-used` event. */
+        /** Whether this handle or run reported a `first-used` event. */
         used: boolean;
       }
   );
@@ -80,15 +88,19 @@ export interface TrackedSandbox {
   readonly provider: SandboxConfig['type'];
   readonly owner: 'run' | 'caller';
   startedAt: number | undefined;
+  /** Epoch milliseconds of the first start, if another handle did it. */
+  readonly createdAt?: number;
   isUsed: boolean;
 }
 
 export function trackSandbox(
   provider: SandboxConfig['type'],
   owner: 'run' | 'caller',
+  existing?: { id: string; createdAt: number },
 ): TrackedSandbox {
   return {
     id: randomUUID(),
+    ...existing,
     provider,
     owner,
     startedAt: undefined,
@@ -100,11 +112,16 @@ export function trackSandbox(
 export interface SandboxObserver {
   /** The same provider, reporting how its one session starts. */
   observeStart: (provider: SandboxProvider) => SandboxProvider;
+  /** Report how an existing session is attached to. */
+  observeResume: (
+    resume: () => Promise<HarnessV1NetworkSandboxSession>,
+  ) => Promise<HarnessV1NetworkSandboxSession>;
   /** The same provider, reporting that a run got the sandbox of its caller. */
   observeReuse: (provider: SandboxProvider) => SandboxProvider;
   used: () => void;
   /** Does nothing if the run never got the sandbox. */
   released: () => void;
+  detached: () => void;
   /** Destroy the session, or stop it when it has no `destroy`. */
   dispose: (session: HarnessV1NetworkSandboxSession) => Promise<void>;
 }
@@ -177,6 +194,7 @@ export function observeSandbox(
           : {}),
       };
     },
+    observeResume: resume => start(resume, true, undefined),
     used() {
       const sandbox = current();
       if (sandbox.isUsed || sandbox.startedAt === undefined) return;
@@ -201,6 +219,9 @@ export function observeSandbox(
       if (reusedAt === undefined) return;
       emit({ type: 'released', heldMs: since(reusedAt) });
     },
+    detached() {
+      emit({ type: 'detached', heldMs: since(current().startedAt) });
+    },
     async dispose(session) {
       const sandbox = current();
       // `@ai-sdk/harness` types `destroy` as required, but `type: 'custom'`
@@ -219,7 +240,13 @@ export function observeSandbox(
         emit({
           type: 'disposed',
           outcome,
-          lifetimeMs: since(sandbox.startedAt),
+          lifetimeMs: Math.max(
+            since(sandbox.startedAt),
+            // The clock of the other machine can be ahead.
+            sandbox.createdAt === undefined
+              ? 0
+              : Date.now() - sandbox.createdAt,
+          ),
           used: sandbox.isUsed,
         });
       }

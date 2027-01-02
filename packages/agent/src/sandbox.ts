@@ -31,7 +31,7 @@ import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { Writable, type Readable } from 'node:stream';
 import { promisify } from 'node:util';
-import { InvalidOptionError } from './errors.js';
+import { InvalidOptionError, SandboxAttachError } from './errors.js';
 
 const HOST_VIRTUAL_ROOT = '/workspace';
 
@@ -529,6 +529,92 @@ export function createSandboxProvider(
   }
 }
 
+/**
+ * Get the existing session `sessionId`. Unlike `resumeSession` of the built-in
+ * providers, this never makes an empty one in its place.
+ *
+ * @throws {SandboxAttachError}
+ */
+export async function findSandboxSession(
+  config: SandboxConfig,
+  workDirName: string,
+  sessionId: string,
+): Promise<HarnessV1NetworkSandboxSession> {
+  try {
+    switch (config.type) {
+      case 'virtual':
+        break;
+      case 'host':
+        // `createSession` would make the directory.
+        await stat(config.rootDir);
+        return await new HostSandboxProvider(config, workDirName).createSession(
+          { sessionId },
+        );
+      case 'vercel':
+        return await new LazyVercelSandboxProvider(config).findSession({
+          sessionId,
+        });
+      case 'custom': {
+        const { provider } = config;
+        if (provider.resumeSession) {
+          return await provider.resumeSession({ sessionId });
+        }
+      }
+    }
+  } catch (error) {
+    if (
+      error instanceof SandboxAttachError ||
+      error instanceof InvalidOptionError
+    ) {
+      throw error;
+    }
+    const reason = attachFailureReason(config, error);
+    throw new SandboxAttachError(ATTACH_FAILURES[reason], {
+      reason,
+      cause: error,
+    });
+  }
+  throw unsupportedAttach(config.type);
+}
+
+export function unsupportedAttach(
+  type: SandboxConfig['type'],
+): SandboxAttachError {
+  return new SandboxAttachError(
+    type === 'custom'
+      ? 'This custom sandbox cannot be attached to, because its provider has no resumeSession.'
+      : `A ${type} sandbox cannot be attached to.`,
+    { reason: 'unsupported' },
+  );
+}
+
+const ATTACH_FAILURES = {
+  missing: 'The sandbox no longer exists.',
+  denied: 'The provider denied access to the sandbox.',
+  failed: 'The provider could not return the sandbox.',
+};
+
+function attachFailureReason(
+  config: SandboxConfig,
+  error: unknown,
+): keyof typeof ATTACH_FAILURES {
+  if (config.type === 'host') {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing';
+    return code === 'EACCES' || code === 'EPERM' ? 'denied' : 'failed';
+  }
+  if (config.type !== 'vercel') return 'failed';
+  const status = vercelErrorStatus(error);
+  // 410: it has stopped, and there is no snapshot from which it can start.
+  if (status === 404 || status === 410) return 'missing';
+  return status === 401 ||
+    status === 403 ||
+    (error instanceof Error &&
+      error.name === 'AI_HarnessSandboxAuthenticationError')
+    ? 'denied'
+    : 'failed';
+}
+
 function isAbsolutePosixPath(value: unknown): value is string {
   return typeof value === 'string' && path.posix.isAbsolute(value);
 }
@@ -638,6 +724,23 @@ class LazyVercelSandboxProvider implements SandboxProvider {
     sessionId: string;
     abortSignal?: AbortSignal;
   }): Promise<HarnessV1NetworkSandboxSession> => {
+    try {
+      return await this.findSession(options);
+    } catch (error) {
+      if (!isVercelNotFoundError(error)) throw error;
+    }
+    // runcell deletes the sandbox after each run, so the next run with the same
+    // id finds none. The journal in the thread restores the conversation.
+    const session = await this.createSession(options);
+    warnSandboxRecreatedOnce();
+    return session;
+  };
+
+  /** Get the sandbox with this id, and start it if it has stopped. */
+  findSession = async (options: {
+    sessionId: string;
+    abortSignal?: AbortSignal;
+  }): Promise<HarnessV1NetworkSandboxSession> => {
     const vercel = await this.module();
     const lookup: Record<string, unknown> = {};
     for (const key of VERCEL_LOOKUP_KEYS) {
@@ -648,21 +751,12 @@ class LazyVercelSandboxProvider implements SandboxProvider {
         lookup[key] = this.settings[key];
       }
     }
-    try {
-      const session = await vercel.resumeVercelNetworkSandboxSession({
-        ...lookup,
-        sandboxId: vercelSandboxName(options.sessionId),
-        ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
-      });
-      return this.withDestroy(session);
-    } catch (error) {
-      if (!isVercelNotFoundError(error)) throw error;
-    }
-    // runcell deletes the sandbox after each run, so the next run with the same
-    // id finds none. The journal in the thread restores the conversation.
-    const session = await this.createSession(options);
-    warnSandboxRecreatedOnce();
-    return session;
+    const session = await vercel.resumeVercelNetworkSandboxSession({
+      ...lookup,
+      sandboxId: vercelSandboxName(options.sessionId),
+      ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+    });
+    return this.withDestroy(session);
   };
 
   private withDestroy(

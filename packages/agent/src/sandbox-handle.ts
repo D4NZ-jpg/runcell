@@ -1,13 +1,15 @@
 import type { HarnessV1NetworkSandboxSession } from '@ai-sdk/harness';
 import { forEachConcurrent, HARNESS_ID } from '@local/harness-pi-raw';
 import { unlessAborted } from './abort.js';
-import { InvalidOptionError } from './errors.js';
+import { InvalidOptionError, SandboxAttachError } from './errors.js';
 import type { NormalizedFile } from './files.js';
 import {
   createSandboxProvider,
   createVirtualSandboxProvider,
   fileCallLimitsFor,
+  findSandboxSession,
   resolveSandboxConfig,
+  unsupportedAttach,
   type FileCallLimits,
   type SandboxConfig,
   type SandboxOption,
@@ -19,6 +21,10 @@ import {
   type SandboxObserver,
   type TrackedSandbox,
 } from './sandbox-events.js';
+import {
+  parseSandboxReference,
+  type SandboxReference,
+} from './sandbox-reference.js';
 import { assertSafeWorkspacePath } from './paths.js';
 import {
   expectedWorkingDirectory,
@@ -90,8 +96,24 @@ export interface Sandbox {
   lock<T>(key: string, fn: () => Promise<T>): Promise<T>;
 
   /**
-   * Dispose the sandbox. Idempotent; any further operation on the handle
-   * rejects with {@link InvalidOptionError}.
+   * Name this workspace, so that another process can attach to it with
+   * {@link attachSandbox}. The handle stays usable. Rejects with
+   * {@link SandboxAttachError} if {@link SandboxCapabilities.resume} is `false`.
+   */
+  reference(): Promise<SandboxReference>;
+
+  /**
+   * Let go of the sandbox without ending it, and resolve with its
+   * {@link Sandbox.reference}. Any further operation on this handle rejects, and
+   * `destroy` does nothing. The provider can bill the sandbox until somebody
+   * attaches to it and destroys it, or until its own timeout.
+   */
+  detach(): Promise<SandboxReference>;
+
+  /**
+   * Dispose the sandbox, also for the other handles that are attached to it.
+   * Idempotent; any further operation on the handle rejects with
+   * {@link InvalidOptionError}.
    */
   destroy(): Promise<void>;
 }
@@ -105,7 +127,7 @@ export interface SandboxCapabilities {
   ports: boolean;
   /** Has a native checkpoint that captures processes, not just files. */
   nativeSnapshot: boolean;
-  /** Can reattach to a previously created live instance. */
+  /** Another process can attach to it with {@link attachSandbox}. */
   resume: boolean;
 }
 
@@ -159,7 +181,10 @@ export interface CreateSandboxOptions {
  * All of them share one start. After a failed one, the next use tries again
  * with a new sandbox.
  */
-export interface LazySandbox extends Omit<Sandbox, 'id'> {
+export interface LazySandbox extends Omit<
+  Sandbox,
+  'id' | 'reference' | 'detach'
+> {
   /** Identifier of the sandbox, or `undefined` until it has started. */
   readonly id: string | undefined;
   /**
@@ -167,6 +192,16 @@ export interface LazySandbox extends Omit<Sandbox, 'id'> {
    * Does nothing more if it has already started.
    */
   start(): Promise<void>;
+  /**
+   * Like {@link Sandbox.reference}, or `undefined` until the sandbox has
+   * started.
+   */
+  reference(): Promise<SandboxReference | undefined>;
+  /**
+   * Like {@link Sandbox.detach}. Waits for a start that has begun. If there is
+   * no sandbox, resolves with `undefined`, and the handle is destroyed.
+   */
+  detach(): Promise<SandboxReference | undefined>;
   /**
    * Dispose the sandbox, also one that is still starting. If nothing started
    * it, nothing starts now. Idempotent, like {@link Sandbox.destroy}.
@@ -182,7 +217,7 @@ export interface LazySandboxOptions extends CreateSandboxOptions {
    * waits for this function. `signal` aborts when the handle is destroyed.
    */
   initialize?: (
-    sandbox: Omit<Sandbox, 'destroy'>,
+    sandbox: Omit<Sandbox, 'reference' | 'detach' | 'destroy'>,
     context: { signal: AbortSignal },
   ) => Promise<void> | void;
 }
@@ -204,6 +239,140 @@ export async function createSandbox(
     config,
     config.type === 'virtual',
     events?.onSandbox,
+  );
+}
+
+export interface AttachSandboxOptions extends CreateSandboxOptions {
+  /**
+   * What to do if the sandbox or its workspace no longer exists: reject
+   * (`'fail'`, the default), or create a new sandbox with an empty workspace
+   * (`'create'`). Every other failure always rejects.
+   */
+  ifMissing?: 'fail' | 'create';
+}
+
+export interface AttachedSandbox {
+  sandbox: Sandbox;
+  /** `true` for a new, empty workspace, which needs `ifMissing: 'create'`. */
+  isNew: boolean;
+}
+
+/**
+ * Attach to the workspace of a caller-owned sandbox, also one of another
+ * process. `option` must be the one that created the sandbox: it has the
+ * credentials, which the reference does not. The new handle owns the sandbox as
+ * much as every other one that is attached to it.
+ *
+ * @throws {SandboxAttachError} unless the handle has the same workspace.
+ */
+export async function attachSandbox(
+  reference: SandboxReference,
+  option: SandboxOption,
+  { ifMissing = 'fail', events }: AttachSandboxOptions = {},
+): Promise<AttachedSandbox> {
+  const isOneOf: readonly unknown[] = ['fail', 'create'];
+  if (!isOneOf.includes(ifMissing)) {
+    throw new InvalidOptionError('"ifMissing" must be "fail" or "create".');
+  }
+  const config = resolveSandboxConfig(option);
+  if (!capabilitiesFor(config).resume) throw unsupportedAttach(config.type);
+  const parsed = parseSandboxReference(reference);
+  if (parsed.type !== config.type) {
+    throw new InvalidOptionError(
+      `The reference names a ${parsed.type} sandbox, but the option is for ${config.type}.`,
+    );
+  }
+  try {
+    const sandbox = await attachToWorkspace(parsed, config, events?.onSandbox);
+    return { sandbox, isNew: false };
+  } catch (error) {
+    if (
+      ifMissing === 'create' &&
+      error instanceof SandboxAttachError &&
+      error.reason === 'missing'
+    ) {
+      const sandbox = await createSandbox(option, events ? { events } : {});
+      return { sandbox, isNew: true };
+    }
+    throw error;
+  }
+}
+
+async function attachToWorkspace(
+  { sandboxId, sessionId, workspace, createdAt }: SandboxReference,
+  config: SandboxConfig,
+  onSandbox: AgentEvents['onSandbox'],
+): Promise<Sandbox> {
+  const workDirName = path.posix.basename(workspace);
+  const tracked = trackSandbox(config.type, 'caller', {
+    id: sandboxId,
+    createdAt,
+  });
+  const observer = observeSandbox(() => tracked, onSandbox);
+  const session = await observer.observeResume(() =>
+    findSandboxSession(config, workDirName, sessionId),
+  );
+  try {
+    await assertWorkspaceExists(session, config, workspace);
+  } catch (error) {
+    // Not destroyed: the sandbox can have data elsewhere, or other users.
+    observer.detached();
+    throw error;
+  }
+  return registerHandle({
+    session,
+    workDir: workspace,
+    config,
+    observer,
+    tracked,
+    providerSessionId: sessionId,
+    // The same for every handle, so that runs put the workspace where it is.
+    sessionToken: workDirName.slice(`${HARNESS_ID}-`.length),
+    fileCallLimits: fileCallLimitsFor(config),
+    stopGrepEarly: false,
+  });
+}
+
+/**
+ * Only the workspace itself has its random name, so a sandbox without it is
+ * another one, or was emptied. A `host` workspace is the `rootDir`, which exists
+ * on every machine that has such a directory, so `reference` leaves a file there.
+ */
+async function assertWorkspaceExists(
+  session: HarnessV1NetworkSandboxSession,
+  config: SandboxConfig,
+  workDir: string,
+): Promise<void> {
+  const test =
+    config.type === 'host'
+      ? `[ -f ${shellQuote(workspaceMarker(workDir))} ]`
+      : `[ -d ${shellQuote(workDir)} ]`;
+  let exitCode: number;
+  try {
+    ({ exitCode } = await session.run({ command: test }));
+  } catch (error) {
+    throw new SandboxAttachError('The workspace could not be examined.', {
+      reason: 'failed',
+      cause: error,
+    });
+  }
+  if (exitCode === 0) return;
+  throw exitCode === 1
+    ? new SandboxAttachError(
+        'The sandbox exists, but it does not have the workspace.',
+        { reason: 'missing' },
+      )
+    : new SandboxAttachError('The workspace could not be examined.', {
+        reason: 'failed',
+        cause: new Error(`The command ended with exit code ${exitCode}.`),
+      });
+}
+
+function workspaceMarker(workDir: string): string {
+  return path.posix.join(
+    workDir,
+    AGENT_STATE_DIR,
+    `workspace-${path.posix.basename(workDir)}`,
   );
 }
 
@@ -273,6 +442,7 @@ async function createHandleFromProvider(
       config,
       observer,
       tracked,
+      providerSessionId: sessionToken,
       sessionToken,
       fileCallLimits,
       stopGrepEarly,
@@ -283,45 +453,45 @@ async function createHandleFromProvider(
   }
 }
 
-/** Make the workspace of a handle in `root` and wrap its session. */
-async function openWorkspace({
-  session,
-  root,
-  config,
-  observer,
-  tracked,
-  sessionToken,
-  fileCallLimits,
-  stopGrepEarly,
-}: Omit<SandboxInternals, 'reusedSession'> & {
+interface HandleParts {
   session: HarnessV1NetworkSandboxSession;
-  root: string;
+  workDir: string;
   config: SandboxConfig;
   observer: SandboxObserver;
-}): Promise<SessionSandbox> {
+  tracked: TrackedSandbox;
+  /** The id with which the provider made the sandbox. */
+  providerSessionId: string;
+  sessionToken: string;
+  fileCallLimits: FileCallLimits;
+  stopGrepEarly: boolean;
+}
+
+/** Make the workspace of a handle in `root` and wrap its session. */
+async function openWorkspace({
+  root,
+  ...parts
+}: Omit<HandleParts, 'workDir'> & { root: string }): Promise<SessionSandbox> {
   // Match the working directory the harness composes for this session, so
   // the handle and later agent runs operate on exactly the same files.
-  const workDir = path.posix.join(root, workspaceName(sessionToken));
-  const setup = await session.run({
+  const workDir = path.posix.join(root, workspaceName(parts.sessionToken));
+  const setup = await parts.session.run({
     command: `mkdir -p ${shellQuote(workDir)}`,
   });
   if (setup.exitCode !== 0) {
     throw commandError('Failed to create sandbox workspace', setup);
   }
+  return registerHandle({ ...parts, workDir });
+}
 
-  const sandbox = new SessionSandbox(
-    session,
-    capabilitiesFor(config),
-    workDir,
-    fileCallLimits.reads,
-    observer,
-  );
+function registerHandle(parts: HandleParts): SessionSandbox {
+  const { session, workDir, tracked } = parts;
+  const sandbox = new SessionSandbox(parts);
   internalsRegistry.set(sandbox, {
-    reusedSession: guardSession(session, root),
+    reusedSession: guardSession(session, path.posix.dirname(workDir)),
     tracked,
-    sessionToken,
-    fileCallLimits,
-    stopGrepEarly,
+    sessionToken: parts.sessionToken,
+    fileCallLimits: parts.fileCallLimits,
+    stopGrepEarly: parts.stopGrepEarly,
   });
   return sandbox;
 }
@@ -535,6 +705,9 @@ function guardSession(
   });
 }
 
+const DESTROYED = 'Sandbox has been destroyed.';
+const DETACHED = 'The sandbox handle has been detached.';
+
 class KeyedLocks {
   private readonly tails = new Map<string, Promise<unknown>>();
 
@@ -562,26 +735,23 @@ class SessionSandbox implements Sandbox {
   readonly id: string;
   readonly capabilities: SandboxCapabilities;
 
-  private readonly session: HarnessV1NetworkSandboxSession;
   readonly workDir: string;
+  private readonly session: HarnessV1NetworkSandboxSession;
   private readonly maxConcurrentReads: number;
   private readonly observer: SandboxObserver;
   private readonly locks = new KeyedLocks();
-  private destroyed = false;
+  private endedBy: 'destroy' | 'detach' | undefined;
   private destroyPromise: Promise<void> | undefined;
+  private detachPromise: Promise<SandboxReference> | undefined;
 
-  constructor(
-    session: HarnessV1NetworkSandboxSession,
-    capabilities: SandboxCapabilities,
-    workDir: string,
-    maxConcurrentReads: number,
-    observer: SandboxObserver,
-  ) {
+  constructor(private readonly parts: HandleParts) {
+    const { session, config, workDir, fileCallLimits, observer } = parts;
+    const capabilities = capabilitiesFor(config);
     this.session = session;
     this.id = session.id;
     this.capabilities = capabilities;
     this.workDir = workDir;
-    this.maxConcurrentReads = maxConcurrentReads;
+    this.maxConcurrentReads = fileCallLimits.reads;
     this.observer = observer;
     if (capabilities.ports) {
       this.exposeUrl = async (port: number) => {
@@ -707,26 +877,87 @@ class SessionSandbox implements Sandbox {
 
   /** The same workspace for its preparation, which is not a use of it. */
   withoutEvents(): SessionSandbox {
-    return new SessionSandbox(
-      this.session,
-      this.capabilities,
-      this.workDir,
-      this.maxConcurrentReads,
-      {
+    return new SessionSandbox({
+      ...this.parts,
+      observer: {
         ...this.observer,
         used: () => undefined,
+        detached: () => undefined,
         dispose: () => Promise.resolve(),
       },
-    );
+    });
+  }
+
+  async reference(): Promise<SandboxReference> {
+    this.assertActive();
+    const { config, tracked, providerSessionId } = this.parts;
+    const { type } = config;
+    if (!this.capabilities.resume || type === 'virtual') {
+      throw unsupportedAttach(type);
+    }
+    if (type === 'host') {
+      const marker = shellQuote(workspaceMarker(this.workDir));
+      const result = await this.session.run({
+        command: `mkdir -p "$(dirname ${marker})" && : > ${marker}`,
+      });
+      if (result.exitCode !== 0) {
+        throw commandError('Failed to mark the sandbox workspace', result);
+      }
+    }
+    const age = performance.now() - (tracked.startedAt ?? performance.now());
+    return {
+      version: 1,
+      type,
+      sandboxId: tracked.id,
+      sessionId: providerSessionId,
+      workspace: this.workDir,
+      createdAt: tracked.createdAt ?? Math.round(Date.now() - age),
+    };
+  }
+
+  detach(): Promise<SandboxReference> {
+    if (!this.detachPromise) {
+      const detached = this.letGo();
+      this.detachPromise = detached;
+      detached.catch(() => {
+        this.detachPromise = undefined;
+      });
+    }
+    return this.detachPromise;
+  }
+
+  private async letGo(): Promise<SandboxReference> {
+    const reference = await this.reference();
+    // `destroy` can have come first.
+    this.assertActive();
+    this.endedBy = 'detach';
+    internalsRegistry.delete(this);
+    this.observer.detached();
+    return reference;
   }
 
   destroy(): Promise<void> {
-    this.destroyPromise ??= (() => {
-      this.destroyed = true;
+    // The sandbox can belong to another worker by now.
+    if (this.endedBy === 'detach') return Promise.resolve();
+    this.destroyPromise ??= (async () => {
+      this.endedBy = 'destroy';
       internalsRegistry.delete(this);
-      return this.observer.dispose(this.session);
+      if (this.parts.config.type === 'host') await this.removeMarker();
+      await this.observer.dispose(this.session);
     })();
     return this.destroyPromise;
+  }
+
+  /** Nobody can attach to a `host` workspace after its end, as elsewhere. */
+  private async removeMarker(): Promise<void> {
+    const marker = shellQuote(workspaceMarker(this.workDir));
+    try {
+      await this.session.run({
+        command: `[ ! -f ${marker} ] || { rm -f ${marker}; rmdir "$(dirname ${marker})" 2>/dev/null; }`,
+      });
+    } catch {
+      // The files of the caller stay in any case.
+    }
   }
 
   private beginUse(): void {
@@ -735,9 +966,10 @@ class SessionSandbox implements Sandbox {
   }
 
   private assertActive(): void {
-    if (this.destroyed) {
-      throw new InvalidOptionError('Sandbox has been destroyed.');
-    }
+    if (this.endedBy === undefined) return;
+    throw new InvalidOptionError(
+      this.endedBy === 'destroy' ? DESTROYED : DETACHED,
+    );
   }
 
   private resolve(filePath: string): string {
@@ -769,6 +1001,8 @@ class LazySessionSandbox implements LazySandbox {
   private live: SessionSandbox | undefined;
   private directory: string | undefined;
   private destroyPromise: Promise<void> | undefined;
+  private detachPromise: Promise<SandboxReference | undefined> | undefined;
+  private isDetached = false;
 
   constructor(
     private readonly config: SandboxConfig,
@@ -836,9 +1070,48 @@ class LazySessionSandbox implements LazySandbox {
     });
   }
 
+  async reference(): Promise<SandboxReference | undefined> {
+    this.end.signal.throwIfAborted();
+    if (!this.capabilities.resume) throw unsupportedAttach(this.config.type);
+    return this.live?.reference();
+  }
+
+  detach(): Promise<SandboxReference | undefined> {
+    if (!this.detachPromise) {
+      const detached = this.letGo();
+      this.detachPromise = detached;
+      detached.catch(() => {
+        this.detachPromise = undefined;
+      });
+    }
+    return this.detachPromise;
+  }
+
+  private async letGo(): Promise<SandboxReference | undefined> {
+    this.end.signal.throwIfAborted();
+    if (!this.capabilities.resume) throw unsupportedAttach(this.config.type);
+    let live: SessionSandbox | undefined;
+    // Another user of the handle can try again after a failed start.
+    while (this.opening && !live) {
+      live = await this.opening.catch(() => undefined);
+    }
+    if (!live) {
+      await this.destroy();
+      return undefined;
+    }
+    const reference = await live.detach();
+    this.isDetached = true;
+    this.end.abort(new InvalidOptionError(DETACHED));
+    lazyRegistry.delete(this);
+    // `onSandbox` has reported these. Their errors must not hide the reference.
+    await Promise.allSettled(this.failedCleanups.map(cleanup => cleanup()));
+    return reference;
+  }
+
   destroy(): Promise<void> {
+    if (this.isDetached) return Promise.resolve();
     this.destroyPromise ??= (async () => {
-      this.end.abort(new InvalidOptionError('Sandbox has been destroyed.'));
+      this.end.abort(new InvalidOptionError(DESTROYED));
       lazyRegistry.delete(this);
       const live = await this.opening?.catch(() => undefined);
       const cleanups = [
@@ -883,9 +1156,10 @@ class LazySessionSandbox implements LazySandbox {
     // Without the signal: a cancelled request can still create a sandbox, and
     // nothing would know that it exists. A new id for each start, because the
     // sandbox of a failed one can still have the earlier id.
+    const providerSessionId = randomUUID();
     const session = await observer
       .observeStart(this.provider)
-      .createSession({ sessionId: randomUUID() });
+      .createSession({ sessionId: providerSessionId });
     try {
       signal.throwIfAborted();
       const sandbox = await openWorkspace({
@@ -894,6 +1168,7 @@ class LazySessionSandbox implements LazySandbox {
         config: this.config,
         observer,
         tracked,
+        providerSessionId,
         sessionToken: this.sessionToken,
         fileCallLimits: this.fileCallLimits,
         stopGrepEarly: this.stopGrepEarly,
@@ -996,7 +1271,7 @@ class LazySessionSandbox implements LazySandbox {
       },
       open: async () => {
         const live = getSandboxInternals(await handle.open());
-        if (!live) throw new InvalidOptionError('Sandbox has been destroyed.');
+        if (!live) throw new InvalidOptionError(DESTROYED);
         return live;
       },
     };

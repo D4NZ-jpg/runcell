@@ -314,6 +314,25 @@ interface HostRootState {
   mirrorVersion: number;
 }
 const hostRootStates = new Map<string, HostRootState>();
+
+/**
+ * Part of every host directory. The last session of a process removes its
+ * directory, and another process can have a session with the same id.
+ */
+const PROCESS_ID = randomUUID().slice(0, 8);
+
+/** Exported for testing. */
+export function hostRootFor(sessionId: string): string {
+  // Path-separator characters would otherwise turn a session id like
+  // `2026-05-29T17:54:27` into a sub-directory tree on disk.
+  const safeSessionId = sessionId.replace(/[\\/: ]/g, '-');
+  return path.join(
+    tmpdir(),
+    'ai-sdk-harness',
+    'pi',
+    `${safeSessionId}-${PROCESS_ID}`,
+  );
+}
 const hostRootRemovals = new Map<string, Promise<void>>();
 
 /*
@@ -693,11 +712,8 @@ export async function createPiSession(
     costUsd: 0,
   };
 
-  // Host-side mirror layout under tmpdir. Replace path-separator characters
-  // that would otherwise turn a session id like `2026-05-29T17:54:27` into a
-  // sub-directory tree on disk.
-  const safeSessionId = input.sessionId.replace(/[\\/: ]/g, '-');
-  const hostRoot = path.join(tmpdir(), 'ai-sdk-harness', 'pi', safeSessionId);
+  // Host-side mirror layout under tmpdir.
+  const hostRoot = hostRootFor(input.sessionId);
   const hostWorkDir = path.join(hostRoot, 'workspace');
   const hostAgentDir = input.settings.agentDir
     ? path.resolve(input.settings.agentDir)

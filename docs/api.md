@@ -273,6 +273,15 @@ is ready. `options.initialize(sandbox, { signal })` prepares the workspace once,
 and `options.events.onSandbox` is the same as for `createSandbox()`. See
 [Start it only when something needs it](./sandboxes.md#start-it-only-when-something-needs-it).
 
+### `attachSandbox(reference, option, options?): Promise<AttachedSandbox>`
+
+Attaches to the workspace of a handle from `createSandbox()` or
+`createLazySandbox()`, also from another process. `reference` comes from
+`sandbox.reference()` or `sandbox.detach()`, and `option` is the sandbox option
+that created it. Resolves to `{ sandbox, isNew }`. Rejects with
+`SandboxAttachError` if the workspace is gone, unless `options.ifMissing` is
+`'create'`. See [Attach from another worker](./sandboxes.md#attach-from-another-worker).
+
 ### `createVirtualSandbox(options?): Promise<Sandbox>`
 
 Creates a caller-owned in-memory sandbox. `options.env` sets environment
@@ -573,6 +582,7 @@ All runcell errors extend `RuncellError`:
 | `TurnError`             | The engine reported a terminal turn error, such as a provider failure or abort. The original error is `cause`. The reconciled usage is `usage`.                                                                                          |
 | `CredentialError`       | Credential configuration is unsafe or malformed (e.g. `local` in production). Raised by runcell after retried attempts, it carries their `usage`.                                                                                        |
 | `ExtensionError`        | A supplied Pi extension failed to load or registered a colliding tool. Raised before any model request. The original error is `cause`. Failures after the session started carry `usage`.                                                 |
+| `SandboxAttachError`    | A sandbox cannot be attached to. `reason` is `missing`, `denied`, `unsupported` or `failed`. See [Attach from another worker](./sandboxes.md#attach-from-another-worker).                                                                |
 | `NotImplementedError`   | Code called a capability that runcell declares but does not implement.                                                                                                                                                                   |
 | `ConcurrencyError`      | Base class of concurrency-limit failures: `ConcurrencyTimeoutError`, `ConcurrencyQueueFullError`, `ConcurrencyLimiterError`, `ConcurrencyLeaseLostError`, `ConcurrencyConfigError`. See [Concurrency limits](./concurrency.md#failures). |
 

@@ -26,6 +26,7 @@ export {
   CredentialError,
   ExtensionError,
   NotImplementedError,
+  SandboxAttachError,
   ConcurrencyError,
   ConcurrencyTimeoutError,
   ConcurrencyQueueFullError,
@@ -75,6 +76,7 @@ export { createSandboxProvider, resolveSandboxConfig } from './sandbox.js';
 export {
   createSandbox,
   createLazySandbox,
+  attachSandbox,
   createVirtualSandbox,
   restoreSandbox,
 } from './sandbox-handle.js';
@@ -89,8 +91,11 @@ export type {
   CreateSandboxOptions,
   LazySandbox,
   LazySandboxOptions,
+  AttachSandboxOptions,
+  AttachedSandbox,
 } from './sandbox-handle.js';
 export type { SandboxEvent } from './sandbox-events.js';
+export type { SandboxReference } from './sandbox-reference.js';
 
 export { createThread, threadFromJSON } from './thread.js';
 export type {

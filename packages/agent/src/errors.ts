@@ -311,6 +311,33 @@ export class ConcurrencyConfigError extends ConcurrencyError {
   }
 }
 
+/**
+ * Thrown when a sandbox cannot be attached to, or cannot be referenced for that.
+ * The error of the provider is the `cause`.
+ */
+export class SandboxAttachError extends RuncellError {
+  /**
+   * - `missing`: the sandbox, or its workspace, no longer exists. A `custom`
+   *   provider can throw this error with this reason from `resumeSession`.
+   * - `denied`: the provider refused the credentials of the sandbox option.
+   * - `unsupported`: this kind of sandbox cannot be attached to.
+   * - `failed`: anything else. The workspace can still exist.
+   */
+  readonly reason: 'missing' | 'denied' | 'unsupported' | 'failed';
+
+  constructor(
+    message: string,
+    options: {
+      reason: 'missing' | 'denied' | 'unsupported' | 'failed';
+      cause?: unknown;
+    },
+  ) {
+    super(message, 'cause' in options ? { cause: options.cause } : undefined);
+    this.name = 'SandboxAttachError';
+    this.reason = options.reason;
+  }
+}
+
 export class NotImplementedError extends RuncellError {
   constructor(message: string) {
     super(message);
