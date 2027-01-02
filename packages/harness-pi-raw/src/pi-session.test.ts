@@ -22,6 +22,7 @@ import type {
 import {
   createPiSession,
   getPiSessionUsageTotals,
+  hostRootFor,
   PI_SILENT_TURN_ABORT_REASON,
   PiExtensionError,
   type PiSessionSettings,
@@ -319,13 +320,7 @@ describe('createPiSession', () => {
 
   it('gives sessions with one id their own journal directory and removes it with the session', async () => {
     const input = { sessionId: 'session-shared-id' };
-    const sessionsDir = path.join(
-      tmpdir(),
-      'ai-sdk-harness',
-      'pi',
-      input.sessionId,
-      'sessions',
-    );
+    const sessionsDir = path.join(hostRootFor(input.sessionId), 'sessions');
     const first = await createTestPiSession(input);
     const second = await createTestPiSession(input);
     expect(fs.readdirSync(sessionsDir)).toHaveLength(2);
@@ -355,12 +350,7 @@ describe('createPiSession', () => {
     const write = createDeferred<void>();
     vi.mocked(sandbox.writeBinaryFile).mockReturnValue(write.promise);
     const sessionWorkDir = '/sandbox/work-stop-hangs';
-    const hostRoot = path.join(
-      tmpdir(),
-      'ai-sdk-harness',
-      'pi',
-      'session-stop-hangs',
-    );
+    const hostRoot = hostRootFor('session-stop-hangs');
     const session = await createPiSession({
       sessionId: 'session-stop-hangs',
       sandboxSession: sandbox,
@@ -2170,13 +2160,7 @@ describe('createPiSession', () => {
     piMock.session = createPiAgentSession();
     const sandbox = createSandboxSession();
     const sessionId = 'session-mid-session-config';
-    const hostWorkDir = path.join(
-      tmpdir(),
-      'ai-sdk-harness',
-      'pi',
-      sessionId,
-      'workspace',
-    );
+    const hostWorkDir = path.join(hostRootFor(sessionId), 'workspace');
     const session = await createPiSession({
       sessionId,
       sandboxSession: sandbox,
@@ -2361,12 +2345,7 @@ describe('createPiSession', () => {
   });
 
   it('waits for the previous mirror removal before reusing a session id', async () => {
-    const hostRoot = path.join(
-      tmpdir(),
-      'ai-sdk-harness',
-      'pi',
-      'session-mirror-race',
-    );
+    const hostRoot = hostRootFor('session-mirror-race');
     const hostWorkDir = path.join(hostRoot, 'workspace');
     const removalStarted = createDeferred<void>();
     const removal = createDeferred<void>();
@@ -2707,12 +2686,7 @@ describe('createPiSession', () => {
 
   it('unwinds the VFS mount and host tmpdir when initialization fails', async () => {
     const sessionWorkDir = '/sandbox/work-init-fail';
-    const hostRoot = path.join(
-      tmpdir(),
-      'ai-sdk-harness',
-      'pi',
-      'session-init-fail',
-    );
+    const hostRoot = hostRootFor('session-init-fail');
     const reload = vi
       .spyOn(DefaultResourceLoader.prototype, 'reload')
       .mockRejectedValueOnce(new Error('resource loader boom'));
