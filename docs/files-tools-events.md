@@ -198,6 +198,7 @@ const agent = createAgent({
 | `onError`              | the run fails after the session starts. Runcell attaches usage before the callback. The same object rejects the run                                        |
 | `onModelRequest`       | one provider-runtime call settles, with model, outcome, duration, and reported usage                                                                       |
 | `onEngineEvent`        | Pi schedules/finishes a retry or starts/ends compaction                                                                                                    |
+| `onSandbox`            | the sandbox of the run starts, is used first, or is disposed. See [Sandbox events](./sandboxes.md#sandbox-events)                                          |
 | `onCredentialFallback` | a credentials chain moves to its next source, or a pool moves the run to another login, with `from`, `to`, and `cause`                                     |
 | `onCredentialSelected` | a credential pool lends a login to the run, with `runId`, `parentRunId`, `provider`, `attempt`, `account`, and for a move the `previous` account and cause |
 

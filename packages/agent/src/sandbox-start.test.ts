@@ -31,6 +31,7 @@ describe('startSandbox', () => {
         providerId: 'test',
         createSession,
       },
+      disposeSession: async session => session.destroy(),
       sessionId: 'id',
       workingDirectory: '/root',
       ownWorkDir: undefined,

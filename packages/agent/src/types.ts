@@ -4,6 +4,7 @@ import type {
   ConcurrencyOptions,
   RunConcurrencyOptions,
 } from './concurrency.js';
+import type { SandboxEvent } from './sandbox-events.js';
 import type {
   ExtensionFactory,
   PiThinkingLevel,
@@ -163,6 +164,12 @@ export interface AgentEvents {
    * Events never contain prompts or credentials.
    */
   onConcurrency?: (event: ConcurrencyEvent) => void;
+  /**
+   * What happens to the sandbox of a run: start, first use, and disposal, or
+   * the reuse and release of a caller-owned one. After an abort, `disposed` can
+   * come after the run has settled.
+   */
+  onSandbox?: (event: SandboxEvent) => void;
 }
 
 /**

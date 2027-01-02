@@ -611,6 +611,66 @@ const nextConfig = {
 This keeps Node's module resolution in charge (optional peers stay optional)
 and avoids bundling the runtime into route chunks.
 
+## Sandbox events
+
+`onSandbox` tells you whether a sandbox started, how long it waited for its
+first use, and whether its cleanup succeeded. Runcell does not calculate a
+price.
+
+```ts
+import { createAgent, createSandbox, type SandboxEvent } from 'runcell';
+
+const events = {
+  onSandbox(event: SandboxEvent) {
+    if (event.type !== 'disposed') return;
+    metrics.record('sandbox_seconds', event.lifetimeMs / 1000);
+    if (!event.used) metrics.count('sandbox_unused');
+    if (event.outcome === 'unknown') metrics.count('sandbox_cleanup_unknown');
+  },
+};
+
+const agent = createAgent({ model, sandbox: { type: 'vercel' }, events });
+
+// For a handle that you own, pass the listener here too.
+const sandbox = await createSandbox({ type: 'vercel' }, { events });
+```
+
+| `type`         | When                                                            | Data                            |
+| -------------- | --------------------------------------------------------------- | ------------------------------- |
+| `starting`     | runcell asks the provider for a sandbox                         |                                 |
+| `started`      | the provider returned it                                        | `startupMs`, `resumed`          |
+| `start-failed` | the provider returned an error, or the run was aborted          | `startupMs`, `cancelled`        |
+| `first-used`   | a builtin tool, or your code through the handle, first needs it | `sinceStartedMs`                |
+| `reused`       | a run starts on a handle that you own                           |                                 |
+| `released`     | that run no longer uses the handle. The sandbox goes on         | `heldMs`                        |
+| `disposed`     | the provider answered the request to end the sandbox            | `outcome`, `lifetimeMs`, `used` |
+
+Each event also has `sandboxId`, `provider`, `owner`, `runId`, `parentRunId`, and
+`timestamp`.
+
+**One lifetime per sandbox.** The start and the disposal go only to the owner:
+the run that created the sandbox, or the listener of `createSandbox()`. Runs on
+your handle report `reused` and `released` with the same `sandboxId`. You can
+therefore use one listener for both and add up `lifetimeMs`. `first-used` comes
+once per sandbox, from the run or the handle that caused it. A run that moves to
+another login can report more than one `reused` and `released`.
+
+**Outcome of the cleanup:**
+
+- `destroyed`: the provider confirmed it. For `host`, only the session ends. The
+  files in `rootDir` stay.
+- `stopped`: a `custom` provider has no `destroy`, and confirmed a stop.
+- `unknown`: the provider returned an error. The sandbox can still be running.
+
+If there is no `disposed` event, the outcome is also unknown: for example, the
+process ended first. After an abort, `started` and `disposed` can come after the
+run has settled. With `cancelled: true`, the provider can still have created a
+sandbox that runcell does not know.
+
+**Private data.** Events contain no prompts, credentials, file contents, paths,
+or error texts. `sandboxId` is a random id and not the id at the provider, which
+can contain your `sessionId`. Errors in a listener do not change the run.
+
 ## Ownership rules, in one table
 
 | What you pass to `run`              | Who creates it | Who destroys it | Files persist across runs |

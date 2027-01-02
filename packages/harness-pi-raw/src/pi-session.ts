@@ -474,6 +474,12 @@ export interface PiSessionSettings {
   readonly stopGrepEarly?: boolean;
 
   /**
+   * Called each time a builtin tool is about to use the sandbox. A `read` that
+   * the host answers from a seeded file does not use it.
+   */
+  readonly onSandboxUse?: () => void;
+
+  /**
    * Admission gate for every provider request in the session. Cache warming
    * is turned off, so background requests take no slots.
    */
@@ -1242,6 +1248,7 @@ export async function createPiSession(
           () => {
             sandboxUsed = true;
           },
+          input.settings.onSandboxUse,
         );
         return native === 'read' && newWorkspace
           ? readSeededFilesFirst(definition, { newWorkspace, seededFiles, pi })
@@ -2229,13 +2236,15 @@ function waitForSandboxFirst(
   definition: ToolDefinition,
   newWorkspace: PiNewWorkspace | undefined,
   onUse: () => void,
+  onSandboxUse: (() => void) | undefined,
 ): ToolDefinition {
-  if (!newWorkspace) return definition;
+  if (!newWorkspace && !onSandboxUse) return definition;
   return {
     ...definition,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       onUse();
-      await newWorkspace.waitForSandbox(toolCallId, signal);
+      await newWorkspace?.waitForSandbox(toolCallId, signal);
+      onSandboxUse?.();
       return definition.execute(toolCallId, params, signal, onUpdate, ctx);
     },
   };

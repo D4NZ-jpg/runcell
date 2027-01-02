@@ -15,6 +15,8 @@ import { InvalidOptionError, TurnError } from './errors.js';
 import { createPatchedJustBashSandboxSession } from './just-bash-env.js';
 import { IndexedInMemoryFs } from './just-bash-indexed-fs.js';
 import type { CustomSandboxOption, SandboxProvider } from './sandbox.js';
+import type { SandboxEvent } from './sandbox-events.js';
+import { createSandbox } from './sandbox-handle.js';
 import { createThread } from './thread.js';
 import type { AgentOptions } from './types.js';
 
@@ -135,6 +137,8 @@ interface ProviderBehavior {
   /** One filesystem for all sandboxes. */
   shared?: IndexedInMemoryFs;
   withoutDestroy?: boolean;
+  /** Awaited before a sandbox counts as destroyed. An error fails it. */
+  beforeDestroy?: () => Promise<void> | void;
   onWrite?: () => Promise<void>;
 }
 
@@ -150,9 +154,9 @@ function createProvider(behavior: ProviderBehavior = {}) {
           if (property === 'destroy' && behavior.withoutDestroy) {
             return undefined;
           }
-          return () => {
+          return async () => {
+            await behavior.beforeDestroy?.();
             counts[property === 'stop' ? 'stopped' : 'destroyed'] += 1;
-            return Promise.resolve();
           };
         }
         const value = Reflect.get(target, property, target) as unknown;
@@ -530,3 +534,229 @@ describe(
     });
   },
 );
+
+describe('onSandbox', { timeout: 60_000 }, () => {
+  const record = () => {
+    const seen: SandboxEvent[] = [];
+    return {
+      seen,
+      events: { onSandbox: (event: SandboxEvent) => void seen.push(event) },
+      types: () => seen.map(event => event.type),
+      last: () => seen.at(-1),
+    };
+  };
+
+  it('reports nothing for a run that starts no sandbox', async () => {
+    const { provider, calls } = createProvider();
+    const { seen, events } = record();
+    // Runcell answers this call from the file that the caller passed.
+    const read = { name: 'read', arguments: { file_path: 'in.txt' } };
+    model.script.answers = [[read], 'hello'];
+    await agentWith(provider, { events }).run({
+      prompt: 'go',
+      files: [{ path: 'in.txt', text: 'in' }],
+    });
+
+    expect(calls).toHaveLength(0);
+    expect(seen).toEqual([]);
+  });
+
+  it('reports the one lifetime of a sandbox that a run owns', async () => {
+    const { provider } = createProvider();
+    const { seen, events, types } = record();
+    model.script.answers = [[bash('echo SECRET'), bash('true')], 'done'];
+    await agentWith(provider, { events }).run({
+      prompt: 'PROMPT',
+      files: [{ path: 'private.txt', text: 'CONTENT' }],
+    });
+
+    expect(types()).toEqual(['starting', 'started', 'first-used', 'disposed']);
+    expect(new Set(seen.map(event => event.sandboxId)).size).toBe(1);
+    expect(new Set(seen.map(event => event.runId)).size).toBe(1);
+    expect(seen[0]).toMatchObject({
+      provider: 'custom',
+      owner: 'run',
+      runId: expect.any(String) as string,
+    });
+    expect(seen[1]).toMatchObject({ resumed: false });
+    expect(seen[3]).toMatchObject({ outcome: 'destroyed', used: true });
+    expect(JSON.stringify(seen)).not.toMatch(
+      /SECRET|PROMPT|CONTENT|private|home|counting/,
+    );
+  });
+
+  it('shows a sandbox that nothing used, without the id of its session', async () => {
+    const { provider } = createProvider();
+    const { seen, events, types } = record();
+    model.script.answers = ['hello'];
+    await agentWith(provider, { events }).run({
+      prompt: 'go',
+      sessionId: 'customer-42',
+      files: [{ path: 'in.txt', text: 'in' }],
+    });
+
+    expect(types()).toEqual(['starting', 'started', 'disposed']);
+    expect(seen[2]).toMatchObject({ outcome: 'destroyed', used: false });
+    expect(JSON.stringify(seen)).not.toContain('customer-42');
+  });
+
+  it('reports the lifetime of a shared sandbox once, also to one listener', async () => {
+    const { provider, counts } = createProvider();
+    const { seen, events } = record();
+    const sandbox = await createSandbox(
+      { type: 'custom', provider },
+      { events },
+    );
+    const agent = agentWith(provider, { events });
+    model.script.answers = ['hello', [bash('true')], 'done'];
+    await agent.run({ prompt: 'one', sandbox });
+    await agent.run({ prompt: 'two', sandbox });
+    expect(counts.destroyed).toBe(0);
+    await sandbox.destroy();
+    await sandbox.destroy();
+
+    const runs = [...new Set(seen.map(event => event.runId))];
+    expect(runs).toHaveLength(3);
+    const [caller, one, two] = runs;
+    expect(caller).toBeUndefined();
+    expect(seen.map(event => [event.type, event.runId])).toEqual([
+      ['starting', caller],
+      ['started', caller],
+      ['reused', one],
+      ['released', one],
+      ['reused', two],
+      ['first-used', two],
+      ['released', two],
+      ['disposed', caller],
+    ]);
+    expect(new Set(seen.map(event => event.sandboxId)).size).toBe(1);
+    expect(seen.every(event => event.owner === 'caller')).toBe(true);
+    expect(seen.at(-1)).toMatchObject({ outcome: 'destroyed', used: true });
+  });
+
+  it('counts an operation of the caller on the handle as the first use', async () => {
+    const { provider } = createProvider();
+    const { seen, events, types } = record();
+    const sandbox = await createSandbox(
+      { type: 'custom', provider },
+      { events },
+    );
+    expect(types()).toEqual(['starting', 'started']);
+    await sandbox.writeFile('a.txt', 'a');
+    await sandbox.readTextFile('a.txt');
+    await sandbox.destroy();
+
+    expect(types()).toEqual(['starting', 'started', 'first-used', 'disposed']);
+    expect(seen[2]?.runId).toBeUndefined();
+  });
+
+  it('reports a failed start without the text of the error', async () => {
+    const { provider } = createProvider({
+      beforeCreate: () => {
+        throw new Error('token=SECRET');
+      },
+    });
+    const { seen, events, types } = record();
+    model.script.answers = [[bash('true')], 'done'];
+    const error = await failureOf(
+      agentWith(provider, { events }).run({ prompt: 'go' }),
+    );
+
+    expect(error).toBeInstanceOf(TurnError);
+    expect(types()).toEqual(['starting', 'start-failed']);
+    expect(seen[1]).toMatchObject({ cancelled: false });
+    expect(JSON.stringify(seen)).not.toContain('SECRET');
+  });
+
+  it('reports a sandbox that the provider creates after the run was aborted', async () => {
+    const creating = createSignal();
+    const create = createSignal();
+    const { provider, counts } = createProvider({
+      beforeCreate: () => {
+        creating.send();
+        return create.sent;
+      },
+    });
+    const { events, types, last } = record();
+    const controller = new AbortController();
+    model.script.answers = [[bash('true')]];
+    const run = failureOf(
+      agentWith(provider, { events }).run({
+        prompt: 'go',
+        signal: controller.signal,
+      }),
+    );
+    await creating.sent;
+    controller.abort();
+    expect(await run).toBeInstanceOf(TurnError);
+    expect(types()).toEqual(['starting']);
+
+    create.send();
+    await vi.waitFor(() => {
+      expect(last()).toMatchObject({
+        type: 'disposed',
+        outcome: 'destroyed',
+        used: false,
+      });
+    });
+    expect(types()).toEqual(['starting', 'started', 'disposed']);
+    expect(counts).toEqual({ created: 1, destroyed: 1, stopped: 0 });
+  });
+
+  it.each([
+    ['stopped', { withoutDestroy: true }],
+    [
+      'unknown',
+      {
+        beforeDestroy: () => {
+          throw new Error('token=SECRET');
+        },
+      },
+    ],
+  ])('reports the outcome %s of a disposal', async (outcome, behavior) => {
+    const { provider } = createProvider(behavior);
+    const { seen, events, last } = record();
+    model.script.answers = [[bash('true')], 'done'];
+    const result = await agentWith(provider, { events }).run({ prompt: 'go' });
+
+    expect(result.text).toBe('done');
+    expect(last()).toMatchObject({ type: 'disposed', outcome, used: true });
+    expect(JSON.stringify(seen)).not.toContain('SECRET');
+  });
+
+  it.each([
+    [
+      'throws',
+      () => {
+        throw new Error('observer');
+      },
+    ],
+    ['rejects', vi.fn().mockRejectedValue(new Error('observer'))],
+  ])('does not change a run when the listener %s', async (_, onSandbox) => {
+    const { provider, counts } = createProvider();
+    const sandbox = await createSandbox(
+      { type: 'custom', provider },
+      { events: { onSandbox } },
+    );
+    model.script.answers = [[bash('echo a > a.txt')], 'one', [bash('true')]];
+    const agent = agentWith(provider, { events: { onSandbox } });
+    expect((await agent.run({ prompt: 'go', sandbox })).text).toBe('one');
+    expect(await sandbox.readTextFile('a.txt')).toBe('a\n');
+    await sandbox.destroy();
+    expect((await agent.run({ prompt: 'go' })).text).toBe('done');
+    expect(counts).toEqual({ created: 2, destroyed: 2, stopped: 0 });
+  });
+
+  it('reports to the listeners of the agent and of the run', async () => {
+    const { provider } = createProvider();
+    const [ofAgent, ofRun] = [record(), record()];
+    model.script.answers = [[bash('true')], 'done'];
+    await agentWith(provider, { events: ofAgent.events }).run({
+      prompt: 'go',
+      events: ofRun.events,
+    });
+
+    expect(ofRun.types()).toHaveLength(4);
+    expect(ofRun.seen).toEqual(ofAgent.seen);
+  });
+});

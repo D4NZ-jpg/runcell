@@ -3,7 +3,6 @@ import type { HarnessV1NetworkSandboxSession } from '@ai-sdk/harness';
 import type { HarnessAgentSandboxCreator } from '@ai-sdk/harness/agent';
 import type { Experimental_SandboxSession } from '@ai-sdk/provider-utils';
 import { unlessAborted } from './abort.js';
-import { disposeSandboxSession } from './sandbox-handle.js';
 import type { SandboxProvider, VercelSandboxOption } from './sandbox.js';
 
 /**
@@ -108,6 +107,7 @@ export interface StartingSandbox {
  */
 export function startSandbox({
   provider,
+  disposeSession,
   sessionId,
   workingDirectory,
   ownWorkDir,
@@ -117,6 +117,7 @@ export function startSandbox({
   onFailure,
 }: {
   provider: SandboxProvider;
+  disposeSession: (session: HarnessV1NetworkSandboxSession) => Promise<void>;
   sessionId: string;
   /** What the sandbox is expected to report. */
   workingDirectory: string;
@@ -251,7 +252,7 @@ export function startSandbox({
         await unlessAborted(prepared, limit).catch(() => undefined);
       });
       const destroyed = started.then(async () => {
-        await disposeSandboxSession(await creation);
+        await disposeSession(await creation);
       });
       destroyed.catch(() => undefined);
       if (isCreating || isPreparing) await unlessAborted(started, stopWaiting);
