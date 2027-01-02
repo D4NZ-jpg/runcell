@@ -42,6 +42,23 @@ fields. Configure the budget with `maxRepairs` (default `1`):
 const agent = createAgent({ model, maxRepairs: 2 });
 ```
 
+The issues say which fields are wrong, but not what must stay the same. Use
+`repairInstructions` to tell the agent how to correct the result:
+
+```ts
+await agent.run({
+  prompt,
+  schema,
+  repairInstructions:
+    'Read the source again for the named fields. Change only those fields, and keep the order of the rows.',
+});
+```
+
+The agent gets these instructions after the validation issues, both when a
+submission is rejected and in each repair turn. They are guidance: the schema
+still decides whether the result is valid, and runcell does not check that the
+other values stayed the same.
+
 If the budget is exhausted, `run` rejects with `IncompleteResultError`. A
 structured run succeeds only after its result passes schema validation.
 

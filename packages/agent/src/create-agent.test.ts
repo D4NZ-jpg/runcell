@@ -632,6 +632,28 @@ describe('createAgent', () => {
   });
 });
 
+describe('repairInstructions', () => {
+  const agent = createAgent({ model: 'anthropic/test' });
+  const schema = z.object({ ok: z.boolean() });
+
+  it('rejects instructions that are not a non-empty string', async () => {
+    await expect(
+      agent.run({ prompt: 'go', schema, repairInstructions: ' ' }),
+    ).rejects.toThrow(
+      new InvalidOptionError(
+        'run "repairInstructions" must be a non-empty string.',
+      ),
+    );
+  });
+
+  it('rejects instructions without a schema', async () => {
+    const options = { prompt: 'go', repairInstructions: 'Keep row order.' };
+    await expect(agent.run(options)).rejects.toThrow(
+      new InvalidOptionError('run "repairInstructions" requires a "schema".'),
+    );
+  });
+});
+
 describe('messages input', () => {
   it('rejects messages with a thread before starting the runtime', async () => {
     const runtime = createRuntimeMock();

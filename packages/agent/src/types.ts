@@ -359,6 +359,14 @@ export interface RunOptions<
 > extends RunOptionsBase<W> {
   /** Schema the agent must satisfy via the hidden `submitResult` tool. */
   schema: TSchema;
+  /**
+   * How to correct a result, for example "Change only the named fields and
+   * keep the order of the rows". The model reads it after the validation
+   * issues, in the error of a rejected `submitResult` call and in every repair
+   * turn. It does not change what the schema accepts, and the model can still
+   * change other parts of the result.
+   */
+  repairInstructions?: string;
 }
 
 /**
