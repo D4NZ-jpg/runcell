@@ -659,7 +659,7 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
       };
       await expect(
         agent.run({ prompt: 'go', signal: controller.signal, ...options }),
-      ).rejects.toBe(reason);
+      ).rejects.toMatchObject({ name: 'TurnError', cause: reason });
       return release;
     }
 
@@ -690,7 +690,10 @@ describe('threads on Vercel sandboxes', { timeout: 30_000 }, () => {
           : Promise.resolve(undefined);
       await expect(
         agent.run({ prompt: 'go', timeoutMs: 500 }),
-      ).rejects.toMatchObject({ name: 'TimeoutError' });
+      ).rejects.toMatchObject({
+        name: 'TurnError',
+        cause: { name: 'TimeoutError' },
+      });
 
       release();
       await vi.waitFor(() => {
