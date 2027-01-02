@@ -34,6 +34,8 @@ export {
   ConcurrencyConfigError,
 } from './errors.js';
 export type { ConcurrencyErrorDetails } from './errors.js';
+export { getRunInterruption } from './interruption.js';
+export type { RunInterruption } from './interruption.js';
 
 export { createConcurrencyLimiter } from './concurrency-limiter.js';
 export type {

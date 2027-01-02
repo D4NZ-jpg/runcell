@@ -195,7 +195,7 @@ const agent = createAgent({
 | `onFileChange`         | the agent creates/modifies a workspace file                                                                                                                |
 | `onRepair`             | a repair turn starts (structured runs only)                                                                                                                |
 | `onFinish`             | a turn completes, with its finish reason                                                                                                                   |
-| `onError`              | the run fails after the session starts. Runcell attaches usage before the callback. The same object rejects the run                                        |
+| `onError`              | the run fails after the session starts, or is aborted at any time. Runcell attaches usage before the callback. The same object rejects the run             |
 | `onModelRequest`       | one provider-runtime call settles, with model, outcome, duration, and reported usage                                                                       |
 | `onEngineEvent`        | Pi schedules/finishes a retry or starts/ends compaction                                                                                                    |
 | `onSandbox`            | the sandbox of the run starts, is used first, or is disposed. See [Sandbox events](./sandboxes.md#sandbox-events)                                          |

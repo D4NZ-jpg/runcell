@@ -313,6 +313,10 @@ If the run fails, `textStream` still ends normally and `result` rejects with
 the same failure object delivered to `onError`. Handle errors where you `await
 result`; a `try`/`catch` around only the `for await` loop is not enough.
 
+This includes cancellation, `timeoutMs`, and a lost concurrency slot: the text
+stops, and only `result` tells you that it is not complete. See
+[Interrupted runs](./api.md#interrupted-runs).
+
 When the connection to the provider drops in the middle of an answer, the text
 that already streamed cannot be taken back. A run whose text is read, through
 `stream()` or `onText`, then fails instead of repeating the request. A `run()`
@@ -326,7 +330,7 @@ Pi extensions do not change this. They receive the partial text, then its
 that forwards text to a user must discard the partial text at that point.
 
 Use `getRunUsage(error)` to discover reconciled token and cost usage on
-failures after a session starts, and the usage of retried attempts on a
+failures after a session starts and on aborts, and the usage of retried attempts on a
 credential or extension failure raised after a credential fallback. Option
 failures, and preflight or initialization failures of a run that retried no
 attempt, occur before measurable work and do not carry usage.

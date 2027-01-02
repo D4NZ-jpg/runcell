@@ -51,17 +51,21 @@ import {
   type RunConcurrency,
 } from './concurrency-controller.js';
 import {
+  ConcurrencyLeaseLostError,
   ConcurrencyTimeoutError,
   CredentialError,
   defineUsage,
   ExtensionError,
   IncompleteResultError,
   InvalidOptionError,
+  RuncellError,
   TurnError,
   type ConcurrencyError,
 } from './errors.js';
+import { recordInterruption } from './interruption.js';
 import {
   createRunContext,
+  isRunBudgetReason,
   runInContext,
   type RunContext,
 } from './run-context.js';
@@ -291,6 +295,8 @@ async function runCredentialAttempts(
     // retrying after a tool ran would repeat its side effects.
     const canFallBack = (error: unknown) =>
       next !== undefined &&
+      // The reason of an abort can read like a credential error.
+      input.context.signal?.aborted !== true &&
       !progress.toolExecuted &&
       !progress.sandboxFailed &&
       isCredentialFailure(error);
@@ -372,6 +378,11 @@ async function runPoolAttempts(
       { attempt: selection.count + 1, triedKeys },
       chain.retried.usage,
     ).catch((error: unknown) => {
+      if (isEarlyAbort(error, context)) {
+        const failure = earlyAbortFailure(context, chain.retried.usage);
+        safeEmit(events?.onError, failure);
+        throw failure;
+      }
       if (!chain.canFallBack(error)) safeEmit(events?.onError, error);
       throw error;
     });
@@ -594,6 +605,55 @@ function loadHarnessAgent(): Promise<HarnessAgentModule> {
 async function runWithHarness(
   input: RuntimeRunInput & AttemptInput,
 ): Promise<RunResult<unknown>> {
+  const { attempt, context } = input;
+  try {
+    return await runInLeasedWorkDir(input);
+  } catch (error) {
+    if (!isEarlyAbort(error, context)) throw error;
+    const failure = earlyAbortFailure(context, attempt.priorUsage);
+    if (attempt.account) withAccount(failure, attempt.account);
+    const events = mergeEvents(
+      input.agentOptions.events,
+      input.runOptions.events,
+    );
+    safeEmit(events?.onError, failure);
+    throw failure;
+  }
+}
+
+/**
+ * Whether a run was aborted before it had a session. Everything later, and
+ * every failure that runcell found itself, already has an error of runcell.
+ */
+function isEarlyAbort(error: unknown, context: RunContext): boolean {
+  return context.signal?.aborted === true && !isInstance(error, RuncellError);
+}
+
+/** The same error that an abort gives once the run has a session. */
+function earlyAbortFailure(
+  { signal }: RunContext,
+  priorUsage: RunUsage | undefined,
+): TurnError {
+  const reason: unknown = signal?.reason;
+  const failure = new TurnError(failureMessage(reason), {
+    cause: reason,
+    usage: withPriorUsage(priorUsage, toRunUsage(newUsageTotals())),
+  });
+  recordInterruption(failure, {
+    type: abortType(reason),
+    text: '',
+    files: [],
+  });
+  return failure;
+}
+
+function abortType(reason: unknown): 'cancelled' | 'timeout' {
+  return isRunBudgetReason(reason) ? 'timeout' : 'cancelled';
+}
+
+async function runInLeasedWorkDir(
+  input: RuntimeRunInput & AttemptInput,
+): Promise<RunResult<unknown>> {
   const isTaken = stableWorkDirCheck(input);
   if (!isTaken) {
     return runWithExpectedWorkDir(input);
@@ -646,10 +706,7 @@ async function runWithExpectedWorkDir(
     if (signal?.aborted) {
       // Cancelled after the attempt left the report of its failure to this
       // restart, which would reject before it reports anything.
-      const failure = new TurnError(failureMessage(signal.reason), {
-        cause: signal.reason,
-        usage: copyUsage(progress.usage),
-      });
+      const failure = earlyAbortFailure(input.context, progress.usage);
       if (input.attempt.account) withAccount(failure, input.attempt.account);
       const events = mergeEvents(
         input.agentOptions.events,
@@ -727,13 +784,7 @@ async function runAttemptInWorkDir({
   const textParts = new Map<string, string>();
   const droppedTextIds = new Set<string>();
   let finishReason: string;
-  const usage: PiSessionUsageTotals = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    costUsd: 0,
-  };
+  const usage = newUsageTotals();
   let sandboxContext: SandboxContext | undefined;
   const submission: { hasValue: boolean; data: unknown } = {
     hasValue: false,
@@ -1187,11 +1238,7 @@ async function runAttemptInWorkDir({
       setup.aborted ||
       (runOptions.signal?.aborted === true && error === abortReason);
     if (!aborted) throw error;
-    const failure = toRunFailure(
-      abortReason,
-      withPriorUsage(runAttempt.priorUsage, toRunUsage(usage)),
-      undefined,
-    );
+    const failure = earlyAbortFailure(runContext, runAttempt.priorUsage);
     await reportFailure(failure);
     throw failure;
   }
@@ -1209,11 +1256,14 @@ async function runAttemptInWorkDir({
       finalizeRunUsage(usage, usageBaseline, sessionUsageTotals()),
     );
 
-  const complete = (data: unknown): RunResult<unknown> => {
-    const text = [...textParts]
+  const textSoFar = () =>
+    [...textParts]
       .filter(([id]) => !droppedTextIds.has(id))
       .map(([, part]) => part)
       .join('');
+
+  const complete = (data: unknown): RunResult<unknown> => {
+    const text = textSoFar();
     recordThreadTurn(threadInternals, runOptions.prompt, text, data);
     outcome.succeeded = true;
     return {
@@ -1449,6 +1499,26 @@ async function runAttemptInWorkDir({
             usage: failureUsage,
           })
         : toRunFailure(runError, failureUsage, ownFailure);
+    // The wait for a slot has its own timer for the deadline of the run, which
+    // can fire just before the signal aborts.
+    const queuedUntilDeadline =
+      isInstance(failure, ConcurrencyTimeoutError) &&
+      runContext.deadline !== undefined &&
+      Date.now() >= runContext.deadline - 5;
+    const interruptionType = callerAborted
+      ? abortType(runError)
+      : queuedUntilDeadline
+        ? 'timeout'
+        : isInstance(failure, ConcurrencyLeaseLostError)
+          ? 'lease-lost'
+          : undefined;
+    if (interruptionType) {
+      recordInterruption(failure, {
+        type: interruptionType,
+        text: textSoFar(),
+        files: [...changedFiles.values()],
+      });
+    }
     const { progress } = runAttempt;
     // The caller starts such a run again and reports nothing.
     if (!(mayRestart && canRestart(failure, progress))) {
@@ -2429,6 +2499,16 @@ function formatPathSegment(
     return String(segment.key);
   }
   return String(segment);
+}
+
+function newUsageTotals(): PiSessionUsageTotals {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    costUsd: 0,
+  };
 }
 
 /**

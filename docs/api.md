@@ -591,6 +591,47 @@ try {
 measurement flag before it returns `RunUsage`. For malformed or absent usage,
 it returns `undefined`.
 
+### Interrupted runs
+
+A run either resolves with a completed result or rejects. This is the same for
+`run()` and `stream()`, with and without a `schema`. `getRunInterruption(error)`
+tells you whether the run was interrupted, and what it had produced:
+
+```ts
+import { getRunInterruption } from 'runcell';
+
+try {
+  await agent.run({ prompt, signal, timeoutMs: 60_000 });
+} catch (error) {
+  const interruption = getRunInterruption(error);
+  if (!interruption) throw error; // another failure
+  console.log(interruption.type); // 'cancelled' | 'timeout' | 'lease-lost'
+  await saveDraft(interruption.text, interruption.files);
+}
+```
+
+| `type`       | Cause                                                                                | Error                                                             |
+| ------------ | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
+| `cancelled`  | The `signal` aborted, also one from `AbortSignal.timeout()`, or the parent run ended | `TurnError`, with the abort reason as `cause`                     |
+| `timeout`    | The `timeoutMs` of the run or of a parent run ended                                  | `TurnError`, or `ConcurrencyTimeoutError` if it waited for a slot |
+| `lease-lost` | The run lost its [concurrency slot](./concurrency.md#failures) during a request      | `ConcurrencyLeaseLostError`                                       |
+
+`text` and `files` are what runcell had when the run stopped. They are not a
+complete answer, and the workspace can hold more changes. They are not
+properties of the error, so loggers do not write them out. Pass the error that
+the run rejected with, or that `onError` got, and not one that wraps it.
+
+Which outcome wins when a run is interrupted near its end:
+
+- **With a `schema`:** the first valid `submitResult`. An abort before or during
+  its validation interrupts the run. A later one does not change the result.
+- **Without a `schema`:** the end of the last turn. An abort in `onFinish` still
+  interrupts the run. An abort during the cleanup does not change the result.
+
+An interrupted run does not move to another login.
+
+### Usage and causes
+
 Failures after session startup reject with one of Runcell's own error
 classes. Runtime-created `TurnError`, `IncompleteResultError` and
 `ExtensionError` carry the reconciled usage directly. Runcell wraps every other rejection value (harness
@@ -606,7 +647,8 @@ have optional `usage`: runtime-created failures after session startup carry
 it, and a `CredentialError` or `ExtensionError` raised before the session of
 a run that retried earlier attempts on other logins carries the usage of
 those attempts. Manually constructed instances do not receive misleading zero
-defaults. Option failures, and preflight or initialization failures of a run
+defaults. An abort before session startup also gives a `TurnError` with `usage`.
+Option failures, and other preflight or initialization failures of a run
 that retried no attempt, happen outside the measurable run lifecycle and do
 not carry usage.
 

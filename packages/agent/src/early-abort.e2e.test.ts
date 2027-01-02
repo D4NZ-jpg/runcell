@@ -194,7 +194,7 @@ describe('early cancellation (end to end)', { timeout: 30_000 }, () => {
     expect(onError.mock.calls).toEqual([[error]]);
   });
 
-  it('rejects with the abort reason when the signal is aborted before runcell creates the sandbox', async () => {
+  it('stops a run whose signal is aborted before runcell creates the sandbox', async () => {
     const provider = await startProvider();
     const onError = vi.fn();
     const agent = createAgent({
@@ -209,8 +209,9 @@ describe('early cancellation (end to end)', { timeout: 30_000 }, () => {
       .catch((cause: unknown) => cause);
 
     expect(provider.requests()).toBe(0);
-    expect(error).toBe(reason);
-    expect(onError).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(TurnError);
+    expect((error as TurnError).cause).toBe(reason);
+    expect(onError.mock.calls).toEqual([[error]]);
   });
 
   it('stops a run aborted during session setup', async () => {
