@@ -16,12 +16,17 @@ import { createAgent } from './create-agent.js';
 import type { CredentialStore } from './credentials.js';
 import { TurnError } from './errors.js';
 import type { FileInput } from './files.js';
-import { createLazySandbox, createSandbox } from './sandbox-handle.js';
+import {
+  attachSandbox,
+  createLazySandbox,
+  createSandbox,
+} from './sandbox-handle.js';
 import {
   createSandboxProvider,
   resolveSandboxConfig,
   type SandboxOption,
 } from './sandbox.js';
+import type { SandboxReference } from './sandbox-reference.js';
 import { createThread, threadFromJSON, type ThreadState } from './thread.js';
 import type { AgentOptions, AgentSchema, RunOptionsBase } from './types.js';
 import {
@@ -2509,3 +2514,61 @@ describe('a lazy handle on Vercel', { timeout: 60_000 }, () => {
     expect(api.sandboxes.size).toBe(0);
   });
 });
+
+describe(
+  'a workspace that another worker attached to',
+  { timeout: 60_000 },
+  () => {
+    it('goes on with the files and the thread of the first worker', async () => {
+      const first = await createSandbox(settings);
+      const thread = createThread();
+      provider.script.answers = [bash('echo one > a.txt'), 'written'];
+      await createTestAgent().run({ prompt: 'first', sandbox: first, thread });
+      const saved = JSON.stringify({
+        reference: await first.detach(),
+        thread,
+      });
+
+      const { reference, thread: state } = JSON.parse(saved) as {
+        reference: SandboxReference;
+        thread: ThreadState;
+      };
+      const { sandbox } = await attachSandbox(reference, settings);
+      provider.script.answers = [bash('pwd; cat a.txt'), 'read'];
+      const { text } = await createTestAgent().run({
+        prompt: 'second',
+        sandbox,
+        thread: threadFromJSON(state),
+      });
+      expect(text).toBe('read');
+      const last = provider.requests.at(-1)?.body ?? '';
+      expect(last).toContain(`${reference.workspace}\\none`);
+      expect(last).toContain('written');
+      expect(api.createdCount()).toBe(1);
+      await sandbox.destroy();
+      expect(api.sandboxes.size).toBe(0);
+    });
+
+    it('serves runs of two workers on one machine at the same time', async () => {
+      const first = await createSandbox(settings);
+      const { sandbox: second } = await attachSandbox(
+        await first.reference(),
+        settings,
+      );
+      provider.script.answers = [
+        bash('echo x >> both.txt'),
+        bash('echo x >> both.txt'),
+        'done',
+        'done',
+      ];
+      const runs = await Promise.all(
+        [first, second].map(sandbox =>
+          createTestAgent().run({ prompt: 'go', sandbox }),
+        ),
+      );
+      expect(runs.map(run => run.text)).toEqual(['done', 'done']);
+      expect(await first.readTextFile('both.txt')).toBe('x\nx\n');
+      await second.destroy();
+    });
+  },
+);

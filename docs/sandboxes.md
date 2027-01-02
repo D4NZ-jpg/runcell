@@ -133,6 +133,80 @@ Paths are relative to the sandbox workspace, the same directory the agent
 works in, so anything the agent writes is immediately visible to your code and
 vice versa.
 
+## Attach from another worker
+
+A job can go on in another process with the files of the first one. The first
+worker lets go of its handle with `detach()`, and stores the reference that it
+gets. The next worker attaches to the same workspace:
+
+```ts
+import { attachSandbox, createSandbox } from 'runcell';
+
+// Worker A
+const sandbox = await createSandbox({ type: 'vercel' });
+await agent.run({ prompt: 'Collect the data.', sandbox, thread });
+await db.save(jobId, { reference: await sandbox.detach(), thread });
+
+// Worker B
+const job = await db.load(jobId);
+const { sandbox } = await attachSandbox(job.reference, { type: 'vercel' });
+await agent.run({
+  prompt: 'Write the report.',
+  sandbox,
+  thread: threadFromJSON(job.thread),
+});
+await sandbox.destroy();
+```
+
+`reference()` returns the same value and keeps the handle usable. Store it at the
+start of a job if another worker must go on after a crash.
+
+**Access.** The reference is plain JSON without credentials, and alone it gives
+no access: worker B needs a sandbox option with access to the same account,
+`rootDir` or provider. Runcell does not know your users. Keep references on your
+server, and check who may use one before you attach.
+
+**If the workspace is gone**, `attachSandbox` rejects. It never gives you an empty
+workspace in its place, unless you ask for one:
+
+```ts
+const { sandbox, isNew } = await attachSandbox(reference, option, {
+  ifMissing: 'create',
+});
+if (isNew) await prepare(sandbox);
+```
+
+The `reason` of the `SandboxAttachError` says what happened:
+
+| `reason`      | Meaning                                                   | With `ifMissing: 'create'` |
+| ------------- | --------------------------------------------------------- | -------------------------- |
+| `missing`     | The sandbox or its workspace no longer exists             | a new, empty sandbox       |
+| `denied`      | The provider refused the credentials                      | rejects                    |
+| `unsupported` | `virtual`, or a `custom` provider without `resumeSession` | rejects                    |
+| `failed`      | Another error, as `cause`. The workspace can still exist  | rejects                    |
+
+**Cleanup.** After `detach()`, nothing ends the sandbox until a worker destroys
+it, and `destroy()` on the detached handle does nothing. Wait for your runs on a
+handle before you detach it. Workers can be attached at the same time. They share
+all files, `lock()` works only within one handle, and `destroy()` by one of them
+ends the sandbox for all.
+
+**By backend:**
+
+- **Vercel:** a sandbox runs until its `timeout`, and Vercel bills it until then.
+  Attaching after that starts it again from its snapshot, without its processes.
+  With `persistent: false`, or after the snapshot expired, it is `missing`.
+- **`host`:** the workspace is the `rootDir`, so the other worker needs the same
+  files there, for example on a shared volume. `reference()` and `detach()` write
+  a small file to `.pi-sessions` in it. A `rootDir` without this file is
+  `missing`, also if the directory exists.
+- **`custom`:** `resumeSession` gets the `sessionId` of `createSession`. It should
+  throw `new SandboxAttachError(message, { reason: 'missing' })` if the sandbox is
+  gone. If it makes a new one instead, runcell notices that the workspace is not
+  there and reports `missing`, but does not destroy that sandbox.
+
+To move files without the sandbox, use a [snapshot](#snapshot-and-restore).
+
 ## Snapshot and restore
 
 `snapshot()` captures the workspace **files** as a portable, JSON-serializable
@@ -702,6 +776,7 @@ const sandbox = await createSandbox({ type: 'vercel' }, { events });
 | `first-used`   | a builtin tool, or your code through the handle, first needs it | `sinceStartedMs`                |
 | `reused`       | a run starts on a handle that you own                           |                                 |
 | `released`     | that run no longer uses the handle. The sandbox goes on         | `heldMs`                        |
+| `detached`     | you let go of the handle. The sandbox goes on                   | `heldMs`                        |
 | `disposed`     | the provider answered the request to end the sandbox            | `outcome`, `lifetimeMs`, `used` |
 
 Each event also has `sandboxId`, `provider`, `owner`, `runId`, `parentRunId`, and
@@ -714,6 +789,11 @@ never needed the sandbox of a lazy handle reports neither. You can
 therefore use one listener for both and add up `lifetimeMs`. `first-used` comes
 once per sandbox, from the run or the handle that caused it. A run that moves to
 another login can report more than one `reused` and `released`.
+
+**Other workers.** After `attachSandbox()`, the events have the `sandboxId` of the
+first worker. `lifetimeMs` counts from the first start, also if the sandbox was
+stopped between, and `first-used` and `used` are about the new handle. If two
+workers destroy one sandbox, use the first `disposed` with a known outcome.
 
 **Outcome of the cleanup:**
 

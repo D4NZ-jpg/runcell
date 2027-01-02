@@ -4688,6 +4688,7 @@ function installRuntimeMocks(scripts: StreamScript[] = []): TestState {
     )),
     FifoQueue: (await importOriginal<typeof import('@local/harness-pi-raw')>())
       .FifoQueue,
+    HARNESS_ID: 'pi',
     PI_SILENT_TURN_ABORT_REASON: Symbol.for('runcell.pi.silent-turn-abort'),
     createPi(settings: unknown) {
       state.piSettings.push(settings);
