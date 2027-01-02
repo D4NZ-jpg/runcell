@@ -11,8 +11,15 @@ import {
   type SandboxOption,
   type SandboxProvider,
 } from './sandbox.js';
+import {
+  observeSandbox,
+  trackSandbox,
+  type SandboxObserver,
+  type TrackedSandbox,
+} from './sandbox-events.js';
 import { assertSafeWorkspacePath } from './paths.js';
 import { shellQuote } from './shell.js';
+import type { AgentEvents } from './types.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
@@ -128,16 +135,12 @@ export interface VirtualSandboxOptions {
   env?: Record<string, string>;
 }
 
-/**
- * Destroy a sandbox session, or stop it when it has no `destroy`.
- * `@ai-sdk/harness` now types `destroy` as required, but `type: 'custom'`
- * providers are user code that may predate that, so the fallback stays.
- */
-export function disposeSandboxSession(session: {
-  readonly stop: () => PromiseLike<void>;
-  readonly destroy?: () => PromiseLike<void>;
-}): Promise<void> {
-  return Promise.resolve(session.destroy ? session.destroy() : session.stop());
+export interface CreateSandboxOptions {
+  /**
+   * Reports the start, the disposal, and your own first use of the sandbox. The
+   * runs on it report to the `onSandbox` of their own `events`.
+   */
+  events?: Pick<AgentEvents, 'onSandbox'>;
 }
 
 /**
@@ -149,12 +152,14 @@ export function disposeSandboxSession(session: {
  */
 export async function createSandbox(
   option: SandboxOption = { type: 'virtual' },
+  { events }: CreateSandboxOptions = {},
 ): Promise<Sandbox> {
   const config = resolveSandboxConfig(option);
   return createHandleFromProvider(
     createSandboxProvider(config),
     config,
     config.type === 'virtual',
+    events?.onSandbox,
   );
 }
 
@@ -164,6 +169,7 @@ export async function createSandbox(
  */
 interface SandboxInternals {
   reusedSession: HarnessV1NetworkSandboxSession;
+  tracked: TrackedSandbox;
   sessionToken: string;
   fileCallLimits: FileCallLimits;
   /** `grep` in this sandbox is just-bash's own; see `PiSessionSettings`. */
@@ -207,10 +213,15 @@ async function createHandleFromProvider(
   provider: SandboxProvider,
   config: SandboxConfig,
   stopGrepEarly: boolean,
+  onSandbox?: AgentEvents['onSandbox'],
 ): Promise<Sandbox> {
   const fileCallLimits = fileCallLimitsFor(config);
   const sessionToken = randomUUID();
-  const session = await provider.createSession({ sessionId: sessionToken });
+  const tracked = trackSandbox(config.type, 'caller');
+  const observer = observeSandbox(tracked, onSandbox);
+  const session = await observer
+    .observeStart(provider)
+    .createSession({ sessionId: sessionToken });
   try {
     // Match the working directory the harness composes for this session, so
     // the handle and later agent runs operate on exactly the same files.
@@ -230,16 +241,18 @@ async function createHandleFromProvider(
       capabilitiesFor(config),
       workDir,
       fileCallLimits.reads,
+      observer,
     );
     internalsRegistry.set(sandbox, {
       reusedSession: guardSession(session),
+      tracked,
       sessionToken,
       fileCallLimits,
       stopGrepEarly,
     });
     return sandbox;
   } catch (error) {
-    await disposeSandboxSession(session).catch(() => undefined);
+    await observer.dispose(session).catch(() => undefined);
     throw error;
   }
 }
@@ -373,6 +386,7 @@ class SessionSandbox implements Sandbox {
   private readonly session: HarnessV1NetworkSandboxSession;
   private readonly workDir: string;
   private readonly maxConcurrentReads: number;
+  private readonly observer: SandboxObserver;
   private readonly locks = new Map<string, Promise<unknown>>();
   private destroyed = false;
   private destroyPromise: Promise<void> | undefined;
@@ -382,15 +396,17 @@ class SessionSandbox implements Sandbox {
     capabilities: SandboxCapabilities,
     workDir: string,
     maxConcurrentReads: number,
+    observer: SandboxObserver,
   ) {
     this.session = session;
     this.id = session.id;
     this.capabilities = capabilities;
     this.workDir = workDir;
     this.maxConcurrentReads = maxConcurrentReads;
+    this.observer = observer;
     if (capabilities.ports) {
       this.exposeUrl = async (port: number) => {
-        this.assertActive();
+        this.beginUse();
         return (await this.session.getPortEndpoint({ port })).url;
       };
     }
@@ -399,7 +415,7 @@ class SessionSandbox implements Sandbox {
   exposeUrl?: (port: number) => Promise<string>;
 
   async exec(command: string, options: ExecOptions = {}): Promise<ExecResult> {
-    this.assertActive();
+    this.beginUse();
     const result = await this.session.run({
       command,
       workingDirectory: options.cwd ?? this.workDir,
@@ -414,12 +430,12 @@ class SessionSandbox implements Sandbox {
   }
 
   async readFile(filePath: string): Promise<Uint8Array | null> {
-    this.assertActive();
+    this.beginUse();
     return this.session.readBinaryFile({ path: this.resolve(filePath) });
   }
 
   async readTextFile(filePath: string): Promise<string | null> {
-    this.assertActive();
+    this.beginUse();
     return this.session.readTextFile({ path: this.resolve(filePath) });
   }
 
@@ -427,7 +443,7 @@ class SessionSandbox implements Sandbox {
     filePath: string,
     content: Uint8Array | string,
   ): Promise<void> {
-    this.assertActive();
+    this.beginUse();
     const target = this.resolve(filePath);
     if (typeof content === 'string') {
       await this.session.writeTextFile({ path: target, content });
@@ -437,7 +453,7 @@ class SessionSandbox implements Sandbox {
   }
 
   async remove(filePath: string): Promise<void> {
-    this.assertActive();
+    this.beginUse();
     const result = await this.session.run({
       command: `rm -rf -- ${shellQuote(this.resolve(filePath))}`,
     });
@@ -447,7 +463,7 @@ class SessionSandbox implements Sandbox {
   }
 
   async snapshot(): Promise<SandboxSnapshot> {
-    this.assertActive();
+    this.beginUse();
     // NUL-separated so names with whitespace or newlines survive intact. Large
     // files are listed again after an empty record: they are read one at a
     // time, so that concurrent reads do not hold many of them in memory.
@@ -524,9 +540,14 @@ class SessionSandbox implements Sandbox {
     this.destroyPromise ??= (() => {
       this.destroyed = true;
       internalsRegistry.delete(this);
-      return disposeSandboxSession(this.session);
+      return this.observer.dispose(this.session);
     })();
     return this.destroyPromise;
+  }
+
+  private beginUse(): void {
+    this.assertActive();
+    this.observer.used();
   }
 
   private assertActive(): void {

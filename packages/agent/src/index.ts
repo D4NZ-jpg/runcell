@@ -83,7 +83,9 @@ export type {
   ExecOptions,
   ExecResult,
   VirtualSandboxOptions,
+  CreateSandboxOptions,
 } from './sandbox-handle.js';
+export type { SandboxEvent } from './sandbox-events.js';
 
 export { createThread, threadFromJSON } from './thread.js';
 export type {

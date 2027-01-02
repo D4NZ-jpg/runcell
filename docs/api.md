@@ -252,12 +252,15 @@ for the route-handler pattern.
 
 ## Sandboxes
 
-### `createSandbox(option?: SandboxOption): Promise<Sandbox>`
+### `createSandbox(option?: SandboxOption, options?: CreateSandboxOptions): Promise<Sandbox>`
 
 Creates a caller-owned sandbox handle on any backend (`virtual`, `host`,
 `vercel`, or `custom`). The option defaults to `{ type: 'virtual' }`. Pass the
 same handle to multiple `agent.run()` calls to share one live provider session
 and workspace. Runcell does not destroy caller-owned handles.
+
+`options.events.onSandbox` reports the start and the disposal of the sandbox. See
+[Sandbox events](./sandboxes.md#sandbox-events).
 
 If provider session creation succeeds but workspace setup fails, runcell
 destroys the session before rejecting.
@@ -536,8 +539,9 @@ through `onError` like other model errors.
 
 The optional callbacks are `onText`, `onToolCall`, `onToolResult`,
 `onFileChange`, `onRepair`, `onFinish`, `onError`, `onCredentialFallback`,
-`onCredentialSelected`, `onModelRequest`, `onEngineEvent`, and `onConcurrency`
-([concurrency events](./concurrency.md#monitoring)). Callbacks registered at the agent and run levels both
+`onCredentialSelected`, `onModelRequest`, `onEngineEvent`, `onConcurrency`
+([concurrency events](./concurrency.md#monitoring)), and `onSandbox`
+([sandbox events](./sandboxes.md#sandbox-events)). Callbacks registered at the agent and run levels both
 fire. See
 [Files, tools, and events](./files-tools-events.md).
 

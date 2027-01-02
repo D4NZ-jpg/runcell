@@ -87,9 +87,14 @@ import {
 } from './sandbox.js';
 import {
   createReusedSandboxProvider,
-  disposeSandboxSession,
   getSandboxInternals,
 } from './sandbox-handle.js';
+import { safeEmit } from './safe-emit.js';
+import {
+  observeSandbox,
+  trackSandbox,
+  type TrackedSandbox,
+} from './sandbox-events.js';
 import {
   knownWorkingDirectory,
   rememberWorkingDirectory,
@@ -829,7 +834,8 @@ async function runAttemptInWorkDir({
   await assertFileCredentialsPresent(credentials, runAttempt.priorUsage);
 
   const {
-    provider: sandboxProvider,
+    provider,
+    tracked,
     sessionId: pinnedSessionId,
     ownsSandbox,
     outlivesRun,
@@ -840,6 +846,14 @@ async function runAttemptInWorkDir({
     ownWorkingDirectory: ownDirectory,
     eagerStart = false,
   } = resolveRunSandbox({ config, runOptions, workDirName });
+  const sandboxObserver = observeSandbox(
+    tracked,
+    events?.onSandbox,
+    runContext,
+  );
+  const sandboxProvider = ownsSandbox
+    ? sandboxObserver.observeStart(provider)
+    : provider;
   const expectedDirectory =
     directoryKey === undefined
       ? statedWorkingDirectory
@@ -909,6 +923,9 @@ async function runAttemptInWorkDir({
       workDirName === undefined && pinnedSessionId === undefined,
     )),
     stopGrepEarly,
+    onSandboxUse: () => {
+      if (!startingSandbox?.failure) sandboxObserver.used();
+    },
     ...(expectedDirectory === undefined
       ? {}
       : {
@@ -1017,6 +1034,7 @@ async function runAttemptInWorkDir({
     runContext.sandboxFailure = sandboxFailure.signal;
     startingSandbox = startSandbox({
       provider: sandboxProvider,
+      disposeSession: sandboxObserver.dispose,
       sessionId,
       workingDirectory: expectedDirectory,
       ownWorkDir:
@@ -1057,12 +1075,14 @@ async function runAttemptInWorkDir({
         resume: pinnedSessionId !== undefined && resumeFrom !== undefined,
         // Only a `vercel` sandbox with an id that is new has such a key.
         isVercelWithNewId: directoryKey !== undefined,
+        disposeSession: sandboxObserver.dispose,
         ...(runOptions.signal ? { abortSignal: runOptions.signal } : {}),
       });
     } catch (error) {
       runAttempt.progress.sandboxFailed = !runOptions.signal?.aborted;
       throw error;
     }
+    if (!ownsSandbox) sandboxObserver.reused();
     if (directoryKey !== undefined) {
       rememberWorkingDirectory(
         directoryKey,
@@ -1106,11 +1126,15 @@ async function runAttemptInWorkDir({
   };
   // The harness never stops or destroys a sandbox it was handed, so runcell
   // disposes the sandboxes it owns.
-  const disposeOwnedSandbox = async () => {
+  const endSandboxUse = async () => {
+    if (!ownsSandbox) {
+      sandboxObserver.released();
+      return;
+    }
     await bestEffort(async () => {
       if (startingSandbox) await startingSandbox.dispose();
-      else if (ownsSandbox && sandboxSession) {
-        await disposeSandboxSession(sandboxSession);
+      else if (sandboxSession) {
+        await sandboxObserver.dispose(sandboxSession);
       }
     });
   };
@@ -1139,7 +1163,7 @@ async function runAttemptInWorkDir({
   } catch (error) {
     await concurrency?.dispose();
     if (resumeFrom) await removeJournal(Promise.resolve(resumeFrom));
-    await disposeOwnedSandbox();
+    await endSandboxUse();
     // An abort fails the run as during the turn. Pi reads the journal of a
     // resumed thread after `onSession`; an abort there throws the reason itself.
     const abortReason: unknown = runOptions.signal?.reason;
@@ -1458,7 +1482,7 @@ async function runAttemptInWorkDir({
     } else {
       await bestEffort(() => session.destroy());
     }
-    await disposeOwnedSandbox();
+    await endSandboxUse();
   }
 }
 
@@ -1720,30 +1744,10 @@ function mergeEvents(
       run.onCredentialSelected,
     ),
     onConcurrency: both(agent.onConcurrency, run.onConcurrency),
+    onSandbox: both(agent.onSandbox, run.onSandbox),
     onModelRequest: both(agent.onModelRequest, run.onModelRequest),
     onEngineEvent: both(agent.onEngineEvent, run.onEngineEvent),
   };
-}
-
-/**
- * Invoke an event callback per the {@link AgentEvents} contract: callbacks are
- * best-effort, so a throwing listener never breaks the run.
- */
-function safeEmit<TArgs extends unknown[]>(
-  listener: ((...args: TArgs) => void) | undefined,
-  ...args: TArgs
-): void {
-  try {
-    const result = listener?.(...args) as unknown;
-    if (result !== undefined) {
-      // An async listener is still best-effort: observe its rejection so it
-      // cannot surface as an unhandled rejection. Promise.resolve adopts
-      // promises from other realms, which instanceof would miss.
-      void Promise.resolve(result).catch(() => undefined);
-    }
-  } catch {
-    // Intentionally swallowed.
-  }
 }
 
 /**
@@ -2021,11 +2025,13 @@ async function acquireSandboxSession(
     sessionId,
     resume,
     isVercelWithNewId,
+    disposeSession,
     abortSignal,
   }: {
     sessionId: string;
     resume: boolean;
     isVercelWithNewId: boolean;
+    disposeSession: (session: HarnessV1NetworkSandboxSession) => Promise<void>;
     abortSignal?: AbortSignal;
   },
 ): Promise<HarnessV1NetworkSandboxSession> {
@@ -2040,7 +2046,7 @@ async function acquireSandboxSession(
       return await unlessAborted(creation, abortSignal);
     } catch (error) {
       if (abortSignal.aborted) {
-        creation.then(disposeSandboxSession).catch(() => undefined);
+        creation.then(disposeSession).catch(() => undefined);
       }
       throw error;
     }
@@ -2071,6 +2077,7 @@ export function resolveRunSandbox({
   workDirName?: string | undefined;
 }): {
   provider: SandboxProvider;
+  tracked: TrackedSandbox;
   sessionId: string | undefined;
   ownsSandbox: boolean;
   /** Whether the workspace files can still exist after the run. */
@@ -2096,6 +2103,7 @@ export function resolveRunSandbox({
   if (reused) {
     return {
       provider: createReusedSandboxProvider(reused),
+      tracked: reused.tracked,
       sessionId: reused.sessionToken,
       ownsSandbox: false,
       outlivesRun: true,
@@ -2107,6 +2115,7 @@ export function resolveRunSandbox({
   const sandboxConfig = runSandboxConfig({ config, runOptions });
   return {
     provider: createSandboxProvider(sandboxConfig, workDirName),
+    tracked: trackSandbox(sandboxConfig.type, 'run'),
     sessionId: runOptions.sessionId,
     ownsSandbox: true,
     outlivesRun:
